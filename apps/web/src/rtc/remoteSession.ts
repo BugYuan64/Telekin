@@ -14,6 +14,7 @@ import {
   POINTER_CHANNEL_LABEL,
   clampNormalized,
   type ControlMessage,
+  type CursorShapeKind,
   type HostTelemetry,
   type IceServerConfig,
   type MouseButtonKind,
@@ -33,6 +34,7 @@ export interface ConnectionStats {
   videoHeight: number;
   bitrateKbps: number;
   packetsLost: number;
+  packetsLostDelta: number;
   hostTelemetry: HostTelemetry | null;
 }
 
@@ -63,8 +65,10 @@ export class RemoteSessionController {
   private remoteDescriptionReady = false;
   private statsTimer: number | null = null;
   private lastVideoBytes = 0;
+  private lastPacketsLost = 0;
   private lastStatsTimestamp = 0;
   private lastHostTelemetry: HostTelemetry | null = null;
+  private cursorShapeListener: ((shape: CursorShapeKind) => void) | null = null;
   private controlRttMs: number | null = null;
   private clipboardSeq = 0;
   private disposed = false;
@@ -158,6 +162,17 @@ export class RemoteSessionController {
     });
   }
 
+  /** 发送指针锁定模式下的相对鼠标像素位移增量 `(dx, dy)`。 */
+  public sendMouseMoveRelative(dx: number, dy: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    if (dx === 0 && dy === 0) return;
+    this.sendPointer({
+      type: 'mouse_move_relative',
+      dx,
+      dy,
+    });
+  }
+
   /** 发送滚轮增量。 */
   public sendMouseWheel(deltaX: number, deltaY: number): void {
     this.sendPointer({
@@ -201,6 +216,27 @@ export class RemoteSessionController {
     this.sendControl({ type: 'shortcut', codes });
   }
 
+  /** 向远端系统直接注入 Unicode 文本（不覆盖远端剪贴板）。 */
+  public sendTextInput(text: string): boolean {
+    if (!text) return false;
+    return this.sendControl({ type: 'text_input', text });
+  }
+
+  /** 同步大小写/数字/滚动锁定键状态至远端 Windows。 */
+  public sendLockKeysSync(capsLock: boolean, numLock: boolean, scrollLock: boolean): boolean {
+    return this.sendControl({
+      type: 'lock_keys_sync',
+      caps_lock: capsLock,
+      num_lock: numLock,
+      scroll_lock: scrollLock,
+    });
+  }
+
+  /** 注册远端 Windows 光标形态变更监听器，供视口即时同步 CSS 光标。 */
+  public setCursorShapeListener(listener: ((shape: CursorShapeKind) => void) | null): void {
+    this.cursorShapeListener = listener;
+  }
+
   /** 推送文本至被控端 Windows 剪贴板。 */
   public sendClipboard(text: string): boolean {
     this.clipboardSeq += 1;
@@ -229,6 +265,7 @@ export class RemoteSessionController {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cursorShapeListener = null;
     this.releaseAllKeys();
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
@@ -323,6 +360,8 @@ export class RemoteSessionController {
             audio_active: msg.audio_active,
             bitrate_kbps: msg.bitrate_kbps,
           };
+        } else if (msg.type === 'cursor_shape') {
+          this.cursorShapeListener?.(msg.shape);
         } else if (msg.type === 'pong_control') {
           this.controlRttMs = Math.max(0, Date.now() - msg.ts_ms);
         }
@@ -344,6 +383,7 @@ export class RemoteSessionController {
       videoHeight: this.lastHostTelemetry?.height ?? 0,
       bitrateKbps: 0,
       packetsLost: 0,
+      packetsLostDelta: 0,
       hostTelemetry: this.lastHostTelemetry,
     });
   }
@@ -418,6 +458,9 @@ export class RemoteSessionController {
             ? rawType
             : 'unknown';
 
+        const packetsLostDelta = Math.max(0, packetsLost - this.lastPacketsLost);
+        this.lastPacketsLost = packetsLost;
+
         this.callbacks.onStats({
           connectionState: this.pc.connectionState,
           iceState: this.pc.iceConnectionState,
@@ -428,6 +471,7 @@ export class RemoteSessionController {
           videoHeight,
           bitrateKbps,
           packetsLost,
+          packetsLostDelta,
           hostTelemetry: this.lastHostTelemetry,
         });
       } catch {

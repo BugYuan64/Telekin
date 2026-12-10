@@ -1,126 +1,123 @@
-/**
- * 远程桌面交互视口与控制工作台组件。
- *
- * 职责：
- * - 渲染 WebRTC H.264 视频与 Opus 系统音频流，自动处理 `object-fit: contain` 黑边坐标映射；
- * - 支持桌面端键鼠全功能控制（5 键鼠标、滚轮、标准物理键码、失焦防粘键与全屏）；
- * - 支持手机/平板双触控模式（直触模式 / 虚拟触控板模式）与一键输入法文本粘贴；
- * - 提供实时遥测 HUD（ICE 路径 P2P/TURN、RTT、FPS、分辨率、码率）、画质/显示器调节与双向剪贴板抽屉。
- */
+/** Owns the remote media stage, session input, touch gestures, and control drawers. */
 
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Clipboard,
-  Copy,
-  Hand,
-  KeyRound,
-  Maximize2,
-  Minimize2,
-  MousePointer2,
-  PhoneOff,
-  RefreshCw,
-  Send,
-  Sliders,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Copy, Hand, MousePointer2, Send, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 import {
-  clampNormalized,
-  type HostSummary,
-  type MouseButtonKind,
-  type StreamConfig,
+  clampNormalized, loadRemoteInputPreferences, saveRemoteInputPreferences,
+  type CursorShapeKind, type HostSummary, type MouseButtonKind, type RemoteInputPreferences, type StreamConfig,
 } from '../../protocol/messages';
 import type { ConnectionStats, RemoteSessionController } from '../../rtc/remoteSession';
+import { RemoteDraggableBall } from './RemoteDraggableBall';
+import { RemoteFloatingHud, type RemoteDrawer } from './RemoteFloatingHud';
+import {
+  clampPanOffset,
+  computeScaledVideoRect,
+  computeTransformedPointToNormalized,
+  createAdaptiveQualityState,
+  cursorShapeToCss,
+  evaluateAdaptiveQuality,
+  normalizeWheelDelta,
+  type AdaptiveQualityTarget,
+  QUALITY_PRESETS,
+  type QualityPreset,
+  type VideoBox,
+  type ViewScaleMode,
+} from './RemoteInputMath';
 
+export { clientPointToNormalized, computeContainedVideoRect } from './RemoteInputMath';
 export type TouchMode = 'direct' | 'trackpad';
 
-interface VideoBox {
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-}
+type Point = { x: number; y: number };
+type LockKeyStates = [capsLock: boolean, numLock: boolean, scrollLock: boolean];
+type ViewTransform = { zoom: number; pan: Point };
+type TouchTrack = {
+  start: Point;
+  last: Point;
+  moved: boolean;
+  fingerCount: number;
+  longPressTimer?: number;
+  pinch?: { initialDistance: number; distance: number; active: boolean };
+};
 
-/**
- * 计算 `object-fit: contain` 下 `<video>` 真实画面渲染矩形，
- * 确保任意窗口比例下点击位置都精确映射到远程桌面 `[0, 1]` 归一化坐标。
- */
-export function computeContainedVideoRect(
-  containerWidth: number,
-  containerHeight: number,
-  videoWidth: number,
-  videoHeight: number,
-): VideoBox {
-  if (containerWidth <= 0 || containerHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) {
-    return { left: 0, top: 0, width: Math.max(1, containerWidth), height: Math.max(1, containerHeight) };
-  }
-  const containerRatio = containerWidth / containerHeight;
-  const videoRatio = videoWidth / videoHeight;
-  if (containerRatio > videoRatio) {
-    const height = containerHeight;
-    const width = height * videoRatio;
-    return { left: (containerWidth - width) / 2, top: 0, width, height };
-  }
-  const width = containerWidth;
-  const height = width / videoRatio;
-  return { left: 0, top: (containerHeight - height) / 2, width, height };
-}
-
-/** 将客户端指针坐标 `(clientX, clientY)` 转换为 `<video>` 实际画面内的归一化坐标。 */
-export function clientPointToNormalized(
-  clientX: number,
-  clientY: number,
-  elementRect: DOMRect,
-  videoWidth: number,
-  videoHeight: number,
-): { x: number; y: number } {
-  const box = computeContainedVideoRect(
-    elementRect.width,
-    elementRect.height,
-    videoWidth,
-    videoHeight,
-  );
-  const localX = clientX - elementRect.left - box.left;
-  const localY = clientY - elementRect.top - box.top;
-  return {
-    x: clampNormalized(localX / box.width),
-    y: clampNormalized(localY / box.height),
-  };
-}
-
-/** 将浏览器鼠标按键编号转换为远程输入协议使用的名称。 */
-function browserButtonToKind(button: number): MouseButtonKind {
-  switch (button) {
-    case 0:
-      return 'left';
-    case 1:
-      return 'middle';
-    case 2:
-      return 'right';
-    case 3:
-      return 'back';
-    case 4:
-      return 'forward';
-    default:
-      return 'left';
-  }
-}
-
-const QUICK_SHORTCUTS: Array<{ label: string; codes: string[] }> = [
+const OBJECT_FIT = { fit: 'contain', fill: 'cover', native: 'none' } as const;
+const INITIAL_TRANSFORM: ViewTransform = { zoom: 1, pan: { x: 0, y: 0 } };
+const INPUT_PREF_SLIDERS = [
+  { key: 'pointerSensitivity', label: COPY.remote.pointerSensitivityLabel, testId: 'pref-pointer-sensitivity' },
+  { key: 'wheelSpeed', label: COPY.remote.wheelSpeedLabel, testId: 'pref-wheel-speed' },
+] as const;
+const INPUT_PREF_TOGGLES = [
+  { key: 'naturalScroll', label: COPY.remote.naturalScrollToggle, testId: 'pref-natural-scroll' },
+  { key: 'hideLocalCursor', label: COPY.remote.hideLocalCursorToggle, testId: 'pref-hide-local-cursor' },
+  { key: 'adaptiveQuality', label: COPY.remote.adaptiveQualityToggle, testId: 'pref-adaptive-quality' },
+  { key: 'fullscreenEdgeReveal', label: COPY.remote.fullscreenEdgeRevealToggle, testId: 'pref-fullscreen-edge-reveal' },
+] as const;
+const LOCK_KEYS = ['CapsLock', 'NumLock', 'ScrollLock'] as const;
+const FULLSCREEN_KEYS = ['Escape', 'AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight'];
+const MOUSE_BUTTONS: readonly MouseButtonKind[] = ['left', 'middle', 'right', 'back', 'forward'];
+const STICKY_MODIFIERS = [
+  { label: 'Ctrl', code: 'ControlLeft' },
+  { label: 'Alt', code: 'AltLeft' },
+  { label: 'Shift', code: 'ShiftLeft' },
+  { label: 'Win', code: 'MetaLeft' },
+];
+const QUICK_KEYS = [
+  { label: 'Esc', code: 'Escape' },
+  { label: 'Tab', code: 'Tab' },
+  { label: 'Del', code: 'Delete' },
+  { label: '↑', code: 'ArrowUp' },
+  { label: '↓', code: 'ArrowDown' },
+  { label: '←', code: 'ArrowLeft' },
+  { label: '→', code: 'ArrowRight' },
+];
+const QUICK_SHORTCUTS = [
   { label: 'Win', codes: ['MetaLeft'] },
   { label: 'Alt+Tab', codes: ['AltLeft', 'Tab'] },
   { label: 'Win+D', codes: ['MetaLeft', 'KeyD'] },
   { label: 'Ctrl+C', codes: ['ControlLeft', 'KeyC'] },
   { label: 'Ctrl+V', codes: ['ControlLeft', 'KeyV'] },
   { label: COPY.remote.shortcutTaskManager, codes: ['ControlLeft', 'ShiftLeft', 'Escape'] },
-  { label: 'Esc', codes: ['Escape'] },
+  { label: COPY.remote.shortcutLockScreen, codes: ['MetaLeft', 'KeyL'] },
+  { label: COPY.remote.shortcutTaskView, codes: ['MetaLeft', 'Tab'] },
+  { label: COPY.remote.shortcutCloseWindow, codes: ['AltLeft', 'F4'] },
+  { label: COPY.remote.shortcutUndo, codes: ['ControlLeft', 'KeyZ'] },
+  { label: COPY.remote.shortcutSelectAll, codes: ['ControlLeft', 'KeyA'] },
+  { label: COPY.remote.shortcutRefresh, codes: ['F5'] },
+  { label: QUICK_KEYS[0].label, codes: [QUICK_KEYS[0].code] },
 ];
+
+/** Returns either the first point or the midpoint and distance of the first two touches. */
+function measureTouches(touches: React.TouchList) {
+  const first = touches[0];
+  const second = touches[1];
+  if (!second) return { point: { x: first.clientX, y: first.clientY }, distance: 0 };
+  return {
+    point: { x: (first.clientX + second.clientX) / 2, y: (first.clientY + second.clientY) / 2 },
+    distance: Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY),
+  };
+}
+
+/** Shares wheel speed and direction between native wheel and two-finger scroll. */
+function applyWheelPreferences(deltaX: number, deltaY: number, deltaMode: number, prefs: RemoteInputPreferences) {
+  const scale = prefs.wheelSpeed * (prefs.naturalScroll ? -1 : 1);
+  return normalizeWheelDelta(deltaX * scale, deltaY * scale, deltaMode);
+}
+
+/** Measures the stage padding box used by the absolutely positioned video frame. */
+function measureStage(stage: HTMLDivElement): VideoBox {
+  const rect = stage.getBoundingClientRect();
+  return {
+    left: rect.left + stage.clientLeft,
+    top: rect.top + stage.clientTop,
+    width: stage.clientWidth,
+    height: stage.clientHeight,
+  };
+}
 
 interface RemoteViewportProps {
   host: HostSummary | null;
-  sessionState: 'idle' | 'authenticating' | 'negotiating' | 'connected' | 'failed' | 'closed';
+  sessionState: keyof typeof COPY.sessionState;
   sessionController: RemoteSessionController | null;
   mediaStream: MediaStream | null;
   stats: ConnectionStats | null;
@@ -132,287 +129,548 @@ interface RemoteViewportProps {
   onDisconnect: () => void;
 }
 
-/** 渲染远程媒体、遥测与控制工具，通过可用会话转发键鼠和触控输入。 */
+/** Renders the stream and forwards stage input through the active session controller. */
 export const RemoteViewport: React.FC<RemoteViewportProps> = ({
-  host,
-  sessionState,
-  sessionController,
-  mediaStream,
-  stats,
-  remoteClipboardText,
-  remoteClipboardNotice,
-  defaultStreamConfig,
-  errorMessage,
-  onGoDevices,
-  onDisconnect,
+  host, sessionState, sessionController, mediaStream, stats, remoteClipboardText,
+  remoteClipboardNotice, defaultStreamConfig, errorMessage, onGoDevices, onDisconnect,
 }) => {
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const lastMoveSentAtRef = useRef<number>(0);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const touchTrackRef = useRef<TouchTrack | null>(null);
+  const transformRef = useRef(INITIAL_TRANSFORM);
+  const virtualCursorRef = useRef<Point>({ x: 0.5, y: 0.5 });
+  const lastDirectPointRef = useRef<Point>({ x: 0.5, y: 0.5 });
+  const suppressedKeysRef = useRef(new Set<string>());
+  const pressedKeysRef = useRef(new Set<string>());
+  const stickyModifiersRef = useRef<ReadonlySet<string>>(new Set());
+  const dragLockedRef = useRef(false);
+  const lastMoveSentAtRef = useRef(-Infinity);
+  const lockKeysRef = useRef<LockKeyStates>([false, false, false]);
+  const lastSyncedLockKeysRef = useRef<LockKeyStates | null>(null);
+  const lockKeysSyncedForFocusRef = useRef(false);
 
   const [audioMuted, setAudioMuted] = useState(false);
   const [audioVolume, setAudioVolume] = useState(0.85);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'none' | 'clipboard' | 'quality' | 'shortcuts'>('none');
+  const [isPointerLocked, setIsPointerLocked] = useState(false);
+  const [pointerLockUnsupported, setPointerLockUnsupported] = useState(false);
+  const [showPointerLockHint, setShowPointerLockHint] = useState(false);
+  const [hudCollapsed, setHudCollapsed] = useState(false);
+  const [inputPrefs, setInputPrefs] = useState(loadRemoteInputPreferences);
+  const [remoteCursorShape, setRemoteCursorShape] = useState<CursorShapeKind>('default');
+  const [adaptiveDegraded, setAdaptiveDegraded] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<{ message: string } | null>(null);
+  const [drawerTab, setDrawerTab] = useState<RemoteDrawer | 'none'>('none');
   const [touchMode, setTouchMode] = useState<TouchMode>('direct');
+  const [rightClickMode, setRightClickMode] = useState(false);
   const [dragLocked, setDragLocked] = useState(false);
+  const [stickyModifiers, setStickyModifiers] = useState<ReadonlySet<string>>(stickyModifiersRef.current);
+  const [viewScaleMode, setViewScaleMode] = useState<ViewScaleMode>('fit');
+  const [{ zoom, pan }, setTransform] = useState(INITIAL_TRANSFORM);
+  const [virtualCursor, setVirtualCursor] = useState(virtualCursorRef.current);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const [videoSize, setVideoSize] = useState({ width: 0, height: 0 });
 
-  // 虚拟触控板光标状态（0..1 归一化坐标）
-  const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
-  const touchTrackRef = useRef<{
-    lastX: number;
-    lastY: number;
-    startX: number;
-    startY: number;
-    moved: boolean;
-    fingerCount: number;
-    longPressTimer: number | null;
-  }>({
-    lastX: 0,
-    lastY: 0,
-    startX: 0,
-    startY: 0,
-    moved: false,
-    fingerCount: 0,
-    longPressTimer: null,
-  });
-
-  // 剪贴板面板状态
   const [clipboardDraft, setClipboardDraft] = useState('');
   const [clipboardStatus, setClipboardStatus] = useState<string | null>(null);
   const [mobileTextDraft, setMobileTextDraft] = useState('');
 
-  // 画质参数表单状态
   const [fps, setFps] = useState(defaultStreamConfig.fps);
   const [bitrateKbps, setBitrateKbps] = useState(defaultStreamConfig.bitrate_kbps);
   const [maxWidth, setMaxWidth] = useState(defaultStreamConfig.max_width ?? 1920);
-  const [monitorIndex, setMonitorIndex] = useState(defaultStreamConfig.monitor_index ?? 0);
+  const [monitorDraft, setMonitorDraft] = useState<number>();
+  const reportedMonitor = stats?.hostTelemetry?.monitor_index
+    ?? defaultStreamConfig.monitor_index ?? host?.monitors[0]?.index ?? 0;
+  const monitorIndex = monitorDraft ?? reportedMonitor;
+  const streamConfigRef = useRef<StreamConfig>({ fps, bitrate_kbps: bitrateKbps, max_width: maxWidth });
+
+  const userTargetRef = useRef<AdaptiveQualityTarget>({ fps, bitrateKbps, maxWidth });
+  const adaptiveStateRef = useRef(createAdaptiveQualityState());
+  const adaptiveSampleRef = useRef<ConnectionStats | null>(null);
+
+  const hasStage = Boolean(host) || sessionState !== 'idle';
+  const isCompactViewport = stageSize.width > 0 ? stageSize.width <= 960
+    : typeof window !== 'undefined' && window.innerWidth <= 960;
+  const hideLocalCursor = isPointerLocked || inputPrefs.hideLocalCursor;
 
   useEffect(() => {
-    if (remoteClipboardText) {
-      setClipboardDraft(remoteClipboardText);
-    }
+    saveRemoteInputPreferences(inputPrefs);
+  }, [inputPrefs]);
+
+  useEffect(() => {
+    setRemoteCursorShape('default');
+    lastSyncedLockKeysRef.current = null;
+    lockKeysSyncedForFocusRef.current = false;
+    sessionController?.setCursorShapeListener(setRemoteCursorShape);
+    return () => sessionController?.setCursorShapeListener(null);
+  }, [sessionController]);
+
+  useEffect(() => {
+    if (!sessionNotice) return;
+    const timer = window.setTimeout(() => setSessionNotice(null), 3000);
+    return () => window.clearTimeout(timer);
+  }, [sessionNotice]);
+
+  const resetAdaptiveQuality = useCallback(() => {
+    adaptiveStateRef.current = createAdaptiveQualityState();
+    setAdaptiveDegraded(false);
+  }, []);
+
+  useEffect(() => {
+    const config = {
+      fps: defaultStreamConfig.fps,
+      bitrate_kbps: defaultStreamConfig.bitrate_kbps,
+      max_width: defaultStreamConfig.max_width ?? 1920,
+      monitor_index: defaultStreamConfig.monitor_index,
+    };
+    streamConfigRef.current = config;
+    userTargetRef.current = { fps: config.fps, bitrateKbps: config.bitrate_kbps, maxWidth: config.max_width };
+    adaptiveSampleRef.current = null;
+    resetAdaptiveQuality();
+    setSessionNotice(null);
+    setFps(config.fps);
+    setBitrateKbps(config.bitrate_kbps);
+    setMaxWidth(config.max_width);
+    setMonitorDraft(config.monitor_index);
+  }, [sessionController, defaultStreamConfig.fps, defaultStreamConfig.bitrate_kbps,
+    defaultStreamConfig.max_width, defaultStreamConfig.monitor_index, resetAdaptiveQuality]);
+  const videoWidth = videoSize.width || stats?.videoWidth || 1920;
+  const videoHeight = videoSize.height || stats?.videoHeight || 1080;
+  const activePreset = QUALITY_PRESETS.find((preset) => (
+    preset.fps === fps && preset.bitrateKbps === bitrateKbps && preset.maxWidth === maxWidth
+  ))?.id;
+
+  useEffect(() => {
+    if (remoteClipboardText) setClipboardDraft(remoteClipboardText);
   }, [remoteClipboardText]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    if (!mediaStream) {
-      video.srcObject = null;
-      return;
-    }
+    setVideoSize({ width: 0, height: 0 });
     video.srcObject = mediaStream;
-    video.volume = audioVolume;
-    video.muted = audioMuted;
-    video
-      .play()
-      .then(() => setAudioBlocked(false))
+    if (!mediaStream) return;
+    let cancelled = false;
+    video.play()
+      .then(() => { if (!cancelled) setAudioBlocked(false); })
       .catch(() => {
-        // 浏览器阻止带音频自动播放时，自动先静音启播并提示用户一键解锁声音
+        if (cancelled) return;
         video.muted = true;
         setAudioMuted(true);
         setAudioBlocked(true);
         video.play().catch(() => undefined);
       });
-  }, [mediaStream]);
+    return () => { cancelled = true; };
+  }, [mediaStream, hasStage]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     video.muted = audioMuted;
     video.volume = audioVolume;
-  }, [audioMuted, audioVolume]);
+  }, [audioMuted, audioVolume, hasStage]);
+
+  /** Updates zoom and pan together so pointer math sees the latest gesture sample. */
+  const updateTransform = useCallback((nextZoom: number, nextPan: Point) => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const scale = Math.max(1, Math.min(4, nextZoom));
+    const clamped = clampPanOffset(nextPan.x, nextPan.y, stage.clientWidth, stage.clientHeight, scale);
+    transformRef.current = { zoom: scale, pan: clamped };
+    setTransform(transformRef.current);
+  }, []);
 
   useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    const onWindowBlur = () => {
-      sessionController?.releaseAllKeys();
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    window.addEventListener('blur', onWindowBlur);
-    return () => {
-      document.removeEventListener('fullscreenchange', onFsChange);
-      window.removeEventListener('blur', onWindowBlur);
-    };
+    const stage = stageRef.current;
+    if (!stage) return;
+    const observer = new ResizeObserver(() => {
+      setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+      const current = transformRef.current;
+      updateTransform(current.zoom, current.pan);
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [hasStage, updateTransform]);
+
+  /** Releases physical keys when focus leaves the stage while preserving intentional sticky holds. */
+  const releasePhysicalKeys = () => {
+    for (const code of pressedKeysRef.current) {
+      if (!stickyModifiersRef.current.has(code)) sessionController?.sendKeyEvent(code, false);
+    }
+    pressedKeysRef.current.clear();
+    suppressedKeysRef.current.clear();
+    lockKeysSyncedForFocusRef.current = false;
+  };
+
+  /** Clears local sticky/drag state and releases all remotely held inputs. */
+  const releaseInputs = useCallback(() => {
+    sessionController?.releaseAllKeys();
+    stickyModifiersRef.current = new Set();
+    setStickyModifiers(stickyModifiersRef.current);
+    pressedKeysRef.current.clear();
+    dragLockedRef.current = false;
+    setDragLocked(false);
+    suppressedKeysRef.current.clear();
+    window.clearTimeout(touchTrackRef.current?.longPressTimer);
+    touchTrackRef.current = null;
+    lockKeysSyncedForFocusRef.current = false;
   }, [sessionController]);
 
-  // 绑定非被动滚轮事件，避免远程滚动触发外层页面滚动
+  /** Exits pointer lock only when the current workspace owns it. */
+  const exitPointerLock = useCallback(() => {
+    if (stageRef.current && document.pointerLockElement === stageRef.current) {
+      document.exitPointerLock?.();
+    }
+  }, []);
+
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el || !sessionController) return;
+    const workspace = workspaceRef.current;
+    const stage = stageRef.current;
+    if (!workspace || !stage) return;
+    const { keyboard } = navigator as Navigator & {
+      keyboard?: { lock?: (keys: string[]) => Promise<void>; unlock?: () => void };
+    };
+    let ownsFullscreen = false;
+    let ownsPointerLock = document.pointerLockElement === stage;
+    const onFullscreenChange = () => {
+      const fullscreen = document.fullscreenElement === workspace;
+      setIsFullscreen(fullscreen);
+      if (fullscreen) {
+        keyboard?.lock?.(FULLSCREEN_KEYS).catch(() => undefined);
+      } else if (ownsFullscreen) {
+        keyboard?.unlock?.();
+        exitPointerLock();
+      }
+      ownsFullscreen = fullscreen;
+    };
+    const onPointerLockChange = () => {
+      const locked = document.pointerLockElement === stage;
+      setIsPointerLocked(locked);
+      setShowPointerLockHint(locked);
+      if (ownsPointerLock && !locked) releaseInputs();
+      ownsPointerLock = locked;
+    };
+    const onPointerLockError = () => {
+      if (document.activeElement === stage) setPointerLockUnsupported(true);
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    document.addEventListener('pointerlockerror', onPointerLockError);
+    window.addEventListener('blur', releaseInputs);
+    onFullscreenChange();
+    setIsPointerLocked(ownsPointerLock);
+    setShowPointerLockHint(ownsPointerLock);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      document.removeEventListener('pointerlockerror', onPointerLockError);
+      window.removeEventListener('blur', releaseInputs);
+      if (document.pointerLockElement === stage) document.exitPointerLock?.();
+      if (ownsFullscreen) keyboard?.unlock?.();
+      releaseInputs();
+    };
+  }, [exitPointerLock, hasStage, releaseInputs]);
+
+  useEffect(() => {
+    if (sessionState === 'closed' || sessionState === 'failed') {
+      releaseInputs();
+      exitPointerLock();
+    }
+  }, [exitPointerLock, releaseInputs, sessionState]);
+
+  // A non-passive listener lets Ctrl+Wheel reach Windows without zooming the local page.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !sessionController) return;
+    const onTouchStart = (e: TouchEvent) => {
+      // Stop compatibility mouse events after a touch has already sent its own click.
+      e.preventDefault();
+    };
+    stage.addEventListener('touchstart', onTouchStart, { passive: false });
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      sessionController.sendMouseWheel(e.deltaX, e.deltaY);
+      const { deltaX, deltaY } = applyWheelPreferences(e.deltaX, e.deltaY, e.deltaMode, inputPrefs);
+      sessionController.sendMouseWheel(deltaX, deltaY);
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [sessionController]);
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      stage.removeEventListener('wheel', onWheel);
+      stage.removeEventListener('touchstart', onTouchStart);
+    };
+  }, [hasStage, inputPrefs, sessionController]);
 
-  /** 基于媒体实际画面映射指针坐标，视频节点缺失时回退到中心。 */
+  /** Converts a browser point to stream coordinates using the stage transform. */
   const computeCoords = (clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    if (!stage) return { x: 0.5, y: 0.5 };
+    const current = transformRef.current;
     const video = videoRef.current;
-    if (!video) return { x: 0.5, y: 0.5 };
-    const rect = video.getBoundingClientRect();
-    return clientPointToNormalized(
-      clientX,
-      clientY,
-      rect,
-      video.videoWidth || stats?.videoWidth || 1920,
-      video.videoHeight || stats?.videoHeight || 1080,
+    return computeTransformedPointToNormalized(
+      clientX, clientY, measureStage(stage), video?.videoWidth || videoWidth, video?.videoHeight || videoHeight,
+      viewScaleMode, current.zoom, current.pan.x, current.pan.y,
     );
   };
 
-  /** 限制高频移动事件的发送速率，并转发归一化坐标。 */
+  /** Focuses the stage before requesting relative mouse input and surfaces browser rejection. */
+  const togglePointerLock = async () => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    if (document.pointerLockElement === stage) {
+      exitPointerLock();
+      return;
+    }
+    if (!stage.requestPointerLock) {
+      setPointerLockUnsupported(true);
+      return;
+    }
+    setPointerLockUnsupported(false);
+    stage.focus({ preventScroll: true });
+    try {
+      await stage.requestPointerLock();
+    } catch {
+      setPointerLockUnsupported(true);
+    }
+  };
+
+  /** Samples absolute motion at up to 120 Hz and forwards every relative delta to the controller. */
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!sessionController) return;
+    if (isPointerLocked) {
+      const sensitivity = inputPrefs.pointerSensitivity;
+      sessionController.sendMouseMoveRelative(e.movementX * sensitivity, e.movementY * sensitivity);
+      return;
+    }
     const now = performance.now();
-    // 120Hz 发送节流，兼顾丝滑跟手与 DataChannel 带宽
-    if (now - lastMoveSentAtRef.current < 8) return;
+    if (now - lastMoveSentAtRef.current < 1000 / 120) return;
     lastMoveSentAtRef.current = now;
-    const { x, y } = computeCoords(e.clientX, e.clientY);
-    sessionController.sendMouseMove(x, y);
+    const point = computeCoords(e.clientX, e.clientY);
+    lastDirectPointRef.current = point;
+    sessionController.sendMouseMove(point.x, point.y);
   };
 
-  /** 聚焦视口，并将按下事件与点击位置一并发送。 */
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!sessionController) return;
+  /** Sends mouse buttons with absolute coordinates only outside pointer lock. */
+  const handleMouseButton = (e: React.MouseEvent<HTMLDivElement>, pressed: boolean) => {
+    const button = MOUSE_BUTTONS[e.button];
+    if (!sessionController || !button) return;
     e.preventDefault();
-    stageRef.current?.focus();
-    const { x, y } = computeCoords(e.clientX, e.clientY);
-    sessionController.sendMouseButton(browserButtonToKind(e.button), true, x, y);
+    if (pressed) stageRef.current?.focus({ preventScroll: true });
+    if (isPointerLocked) {
+      sessionController.sendMouseButton(button, pressed);
+      return;
+    }
+    const point = computeCoords(e.clientX, e.clientY);
+    lastDirectPointRef.current = point;
+    sessionController.sendMouseButton(button, pressed, point.x, point.y);
   };
 
-  /** 将释放事件与当前指针位置一并发送。 */
-  const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!sessionController) return;
-    e.preventDefault();
-    const { x, y } = computeCoords(e.clientX, e.clientY);
-    sessionController.sendMouseButton(browserButtonToKind(e.button), false, x, y);
+  /** Sends the absolute lock states and keeps a snapshot for deduplication. */
+  const syncLockKeys = () => {
+    const latest = lockKeysRef.current;
+    if (!sessionController?.sendLockKeysSync(...latest)) return false;
+    lastSyncedLockKeysRef.current = latest;
+    return true;
   };
 
-  /** 拦截视口内的默认快捷键，仅发送首次物理按键按下事件。 */
+  const handleSyncLockKeys = () => {
+    if (syncLockKeys()) setSessionNotice({ message: COPY.remote.syncLockKeysDone });
+  };
+
+  /** Releases remote input and returns the local stage to its default gesture state. */
+  const handleResetInput = () => {
+    releaseInputs();
+    setRightClickMode(false);
+    exitPointerLock();
+    updateTransform(INITIAL_TRANSFORM.zoom, INITIAL_TRANSFORM.pan);
+  };
+
+  /** Keeps the pointer-lock chord local and forwards ordinary key repeats. */
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!sessionController) return;
+    if (!sessionController || e.target !== e.currentTarget) return;
     e.preventDefault();
-    if (!e.repeat) {
+    const lockKeyPressed = LOCK_KEYS.some((key) => key === e.code);
+    const latest: LockKeyStates = [
+      e.getModifierState('CapsLock'), e.getModifierState('NumLock'), e.getModifierState('ScrollLock'),
+    ];
+    lockKeysRef.current = latest;
+    if (!lockKeysSyncedForFocusRef.current || lockKeyPressed) {
+      const last = lastSyncedLockKeysRef.current;
+      lockKeysSyncedForFocusRef.current = Boolean(last && latest.every((value, index) => value === last[index]))
+        || syncLockKeys();
+      // A forwarded lock-key press would toggle the state we just synchronized.
+      if (lockKeyPressed && lockKeysSyncedForFocusRef.current) return;
+    }
+    if (e.ctrlKey && e.altKey && e.code === 'KeyL') {
+      if (!e.repeat) {
+        suppressedKeysRef.current.add(e.code);
+        void togglePointerLock();
+      }
+      return;
+    }
+    if (isPointerLocked && e.code === 'Escape') {
+      suppressedKeysRef.current.add(e.code);
+      exitPointerLock();
+      return;
+    }
+    if (!suppressedKeysRef.current.has(e.code)) {
+      pressedKeysRef.current.add(e.code);
       sessionController.sendKeyEvent(e.code, true);
     }
   };
 
-  /** 转发物理键释放，防止远端保持按下状态。 */
+  /** Releases a physical key unless a local shortcut or a sticky modifier still owns it. */
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!sessionController) return;
+    if (!sessionController || e.target !== e.currentTarget) return;
     e.preventDefault();
-    sessionController.sendKeyEvent(e.code, false);
-  };
-
-  /** 取消尚未触发的长按右键计时器。 */
-  const clearTouchLongPress = () => {
-    if (touchTrackRef.current.longPressTimer !== null) {
-      window.clearTimeout(touchTrackRef.current.longPressTimer);
-      touchTrackRef.current.longPressTimer = null;
+    if (pressedKeysRef.current.delete(e.code) && !stickyModifiersRef.current.has(e.code)) {
+      sessionController.sendKeyEvent(e.code, false);
     }
+    suppressedKeysRef.current.delete(e.code);
   };
 
-  /** 记录手势起点与指头数，直触单指长按时模拟右击。 */
+  /** Applies a sticky modifier until toggled again or input is released. */
+  const toggleStickyModifier = (code: string) => {
+    if (!sessionController) return;
+    const next = new Set(stickyModifiersRef.current);
+    const pressed = !next.delete(code);
+    if (pressed) next.add(code);
+    if (pressed || !pressedKeysRef.current.has(code)) sessionController.sendKeyEvent(code, pressed);
+    stickyModifiersRef.current = next;
+    setStickyModifiers(next);
+  };
+
+  /** Skips already-held modifiers so a shortcut does not release a sticky modifier remotely. */
+  const sendShortcut = (codes: string[]) => {
+    const unheldCodes = codes.filter((code) => !stickyModifiersRef.current.has(code) && !pressedKeysRef.current.has(code));
+    sessionController?.sendShortcut(unheldCodes);
+  };
+
+  /** Emits a paired button press and release at a normalized touch or cursor position. */
+  const sendClick = (button: MouseButtonKind, point: Point) => {
+    sessionController?.sendMouseButton(button, true, point.x, point.y);
+    sessionController?.sendMouseButton(button, false, point.x, point.y);
+  };
+
+  /** Begins a touch sequence or upgrades it to a two-finger gesture. */
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!sessionController || e.touches.length === 0) return;
-    clearTouchLongPress();
-    const t = e.touches[0];
-    touchTrackRef.current = {
-      lastX: t.clientX,
-      lastY: t.clientY,
-      startX: t.clientX,
-      startY: t.clientY,
-      moved: false,
+    const previous = touchTrackRef.current;
+    window.clearTimeout(previous?.longPressTimer);
+    const { point, distance } = measureTouches(e.touches);
+    const track: TouchTrack = {
+      start: point,
+      last: point,
+      moved: previous?.moved ?? false,
       fingerCount: e.touches.length,
-      longPressTimer: null,
+      pinch: e.touches.length >= 2 ? { initialDistance: distance, distance, active: false } : undefined,
     };
-
-    if (touchMode === 'direct' && e.touches.length === 1) {
-      const { x, y } = computeCoords(t.clientX, t.clientY);
-      sessionController.sendMouseMove(x, y);
-      touchTrackRef.current.longPressTimer = window.setTimeout(() => {
-        if (!touchTrackRef.current.moved) {
-          sessionController.sendMouseButton('right', true, x, y);
-          sessionController.sendMouseButton('right', false, x, y);
-          touchTrackRef.current.moved = true;
-        }
+    touchTrackRef.current = track;
+    if (touchMode !== 'direct' || track.fingerCount !== 1) return;
+    const pos = computeCoords(point.x, point.y);
+    lastDirectPointRef.current = pos;
+    sessionController.sendMouseMove(pos.x, pos.y);
+    if (!dragLockedRef.current) {
+      track.longPressTimer = window.setTimeout(() => {
+        if (touchTrackRef.current !== track || track.moved || dragLockedRef.current) return;
+        sendClick('right', pos);
+        track.moved = true;
       }, 450);
     }
   };
 
-  /** 区分直触移动、触控板相对移动和双指滚动。 */
-  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!sessionController || e.touches.length === 0) return;
-    const t = e.touches[0];
-    const dx = t.clientX - touchTrackRef.current.lastX;
-    const dy = t.clientY - touchTrackRef.current.lastY;
-    if (
-      Math.hypot(t.clientX - touchTrackRef.current.startX, t.clientY - touchTrackRef.current.startY) >
-      8
-    ) {
-      touchTrackRef.current.moved = true;
-      clearTouchLongPress();
-    }
-    touchTrackRef.current.lastX = t.clientX;
-    touchTrackRef.current.lastY = t.clientY;
-
-    // 双指滑动映射为滚轮滚动
-    if (e.touches.length >= 2) {
-      sessionController.sendMouseWheel(-dx * 2.5, -dy * 2.5);
-      return;
-    }
-
-    if (touchMode === 'direct') {
-      const { x, y } = computeCoords(t.clientX, t.clientY);
-      sessionController.sendMouseMove(x, y);
-    } else {
-      const el = stageRef.current;
-      const w = el?.clientWidth || 800;
-      const h = el?.clientHeight || 450;
-      setVirtualCursor((prev) => {
-        const next = {
-          x: clampNormalized(prev.x + (dx * 1.35) / w),
-          y: clampNormalized(prev.y + (dy * 1.35) / h),
-        };
-        sessionController.sendMouseMove(next.x, next.y);
-        return next;
+  /** Anchors pinch zoom to the previous midpoint and uses parallel motion for pan or wheel. */
+  const moveTwoFingers = (track: TouchTrack, point: Point, distance: number) => {
+    const stage = stageRef.current;
+    const pinch = track.pinch;
+    if (!stage || !pinch) return;
+    const current = transformRef.current;
+    const dx = point.x - track.last.x;
+    const dy = point.y - track.last.y;
+    const pinchStarted = !pinch.active && Math.abs(distance - pinch.initialDistance) > 10;
+    if (pinch.active || pinchStarted) {
+      const reference = pinchStarted ? pinch.initialDistance : pinch.distance;
+      const nextZoom = Math.max(1, Math.min(4, current.zoom * distance / Math.max(1, reference)));
+      const ratio = nextZoom / current.zoom;
+      const rect = measureStage(stage);
+      const anchorX = track.last.x - rect.left - rect.width / 2;
+      const anchorY = track.last.y - rect.top - rect.height / 2;
+      updateTransform(nextZoom, {
+        x: dx + anchorX - (anchorX - current.pan.x) * ratio,
+        y: dy + anchorY - (anchorY - current.pan.y) * ratio,
       });
-    }
-  };
-
-  /** 将未发生移动的单指和双指点按分别转换为左击和右击。 */
-  const handleTouchEnd = () => {
-    if (!sessionController) return;
-    clearTouchLongPress();
-    const { moved, fingerCount, startX, startY } = touchTrackRef.current;
-    if (!moved) {
-      if (fingerCount >= 2) {
-        const pos =
-          touchMode === 'direct' ? computeCoords(startX, startY) : virtualCursor;
-        sessionController.sendMouseButton('right', true, pos.x, pos.y);
-        sessionController.sendMouseButton('right', false, pos.x, pos.y);
-      } else if (fingerCount === 1) {
-        const pos =
-          touchMode === 'direct' ? computeCoords(startX, startY) : virtualCursor;
-        sessionController.sendMouseButton('left', true, pos.x, pos.y);
-        sessionController.sendMouseButton('left', false, pos.x, pos.y);
+      pinch.active = true;
+      track.moved = true;
+    } else if (track.moved || Math.hypot(point.x - track.start.x, point.y - track.start.y) > 8) {
+      track.moved = true;
+      if (current.zoom > 1.05) {
+        updateTransform(current.zoom, { x: current.pan.x + dx, y: current.pan.y + dy });
+      } else {
+        const { deltaX, deltaY } = applyWheelPreferences(-dx * 2.5, -dy * 2.5, 0, inputPrefs);
+        sessionController?.sendMouseWheel(deltaX, deltaY);
       }
     }
+    pinch.distance = distance;
   };
 
-  /** 请求进入或退出全屏，忽略浏览器拒绝或缺少支持。 */
-  const toggleFullscreen = () => {
-    const el = stageRef.current;
-    if (!el) return;
-    if (!document.fullscreenElement) {
-      el.requestFullscreen?.().catch(() => undefined);
+  /** Forwards one-finger motion against the same video geometry used for clicks. */
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const track = touchTrackRef.current;
+    const stage = stageRef.current;
+    if (!sessionController || !stage || !track || !e.touches.length || e.touches.length !== track.fingerCount) return;
+    const { point, distance } = measureTouches(e.touches);
+    if (track.pinch) {
+      moveTwoFingers(track, point, distance);
     } else {
+      if (Math.hypot(point.x - track.start.x, point.y - track.start.y) > 8) {
+        track.moved = true;
+        window.clearTimeout(track.longPressTimer);
+      }
+      if (touchMode === 'direct') {
+        const pos = computeCoords(point.x, point.y);
+        lastDirectPointRef.current = pos;
+        sessionController.sendMouseMove(pos.x, pos.y);
+      } else {
+        const box = computeScaledVideoRect(stage.clientWidth, stage.clientHeight, videoWidth, videoHeight, viewScaleMode);
+        const current = virtualCursorRef.current;
+        const scale = transformRef.current.zoom;
+        const sensitivity = 1.35 * inputPrefs.pointerSensitivity;
+        const next = {
+          x: clampNormalized(current.x + (point.x - track.last.x) * sensitivity / (box.width * scale)),
+          y: clampNormalized(current.y + (point.y - track.last.y) * sensitivity / (box.height * scale)),
+        };
+        virtualCursorRef.current = next;
+        setVirtualCursor(next);
+        sessionController.sendMouseMove(next.x, next.y);
+      }
+    }
+    track.last = point;
+  };
+
+  /** Completes a tap only when all fingers lift, or cancels without synthesizing a click. */
+  const finishTouch = (remainingFingers: number, cancelled: boolean) => {
+    const track = touchTrackRef.current;
+    if (!track) return;
+    window.clearTimeout(track.longPressTimer);
+    if (remainingFingers && !cancelled) return;
+    touchTrackRef.current = null;
+    if (cancelled) {
+      if (dragLockedRef.current) releaseInputs();
+      return;
+    }
+    if (track.moved || dragLockedRef.current) return;
+    const point = touchMode === 'direct' ? computeCoords(track.start.x, track.start.y) : virtualCursorRef.current;
+    sendClick(track.fingerCount >= 2 || rightClickMode ? 'right' : 'left', point);
+  };
+
+  /** Requests fullscreen for the workspace, including its HUD, drawers, and touch controls. */
+  const toggleFullscreen = () => {
+    const workspace = workspaceRef.current;
+    if (!workspace) return;
+    if (document.fullscreenElement === workspace) {
       document.exitFullscreen?.().catch(() => undefined);
+    } else {
+      workspace.requestFullscreen?.().catch(() => undefined);
     }
   };
 
@@ -460,35 +718,102 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
   };
 
-  /** 先发送输入法文本，再延迟发送远程粘贴快捷键。 */
+  /** Sends the draft as Unicode through the reliable control channel. */
+  const handleDirectText = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (sessionController?.sendTextInput(mobileTextDraft)) setMobileTextDraft('');
+  };
+
+  /** Uses the ordered control channel to update the clipboard before pasting. */
   const handleMobilePasteText = () => {
-    if (!sessionController || !mobileTextDraft) return;
-    sessionController.sendClipboard(mobileTextDraft);
-    window.setTimeout(() => {
-      sessionController.sendShortcut(['ControlLeft', 'KeyV']);
-    }, 60);
+    if (!mobileTextDraft || !sessionController?.sendClipboard(mobileTextDraft)) return;
+    sendShortcut(['ControlLeft', 'KeyV']);
     setMobileTextDraft('');
   };
 
-  /** 将当前画质、显示器和音频配置提交给已有会话。 */
-  const handleApplyQuality = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!sessionController) return;
-    sessionController.updateStreamConfig({
-      fps,
-      bitrate_kbps: bitrateKbps,
-      max_width: maxWidth,
-      monitor_index: monitorIndex,
-      audio_enabled: !audioMuted,
+  /** Sends the selected values and carries forward the last accepted stream configuration. */
+  const applyStreamConfig = useCallback((config: StreamConfig) => {
+    const next = { ...config, audio_enabled: !audioMuted };
+    if (!sessionController?.updateStreamConfig(next)) return false;
+    streamConfigRef.current = next;
+    return true;
+  }, [audioMuted, sessionController]);
+
+  /** Processes each stats sample once, retaining the current level if a send fails. */
+  useEffect(() => {
+    if (sessionState !== 'connected' || !sessionController) return;
+    const applyTarget = (target: AdaptiveQualityTarget) => applyStreamConfig({
+      fps: target.fps, bitrate_kbps: target.bitrateKbps, max_width: target.maxWidth, monitor_index: monitorIndex,
+    });
+    const current = adaptiveStateRef.current;
+    if (!inputPrefs.adaptiveQuality) {
+      adaptiveSampleRef.current = stats;
+      if (current.level === 0 || applyTarget(userTargetRef.current)) resetAdaptiveQuality();
+      return;
+    }
+    if (!stats || adaptiveSampleRef.current === stats) return;
+    adaptiveSampleRef.current = stats;
+    const decision = evaluateAdaptiveQuality(current, stats, userTargetRef.current);
+    if (decision.changed && !applyTarget(decision.target)) return;
+    adaptiveStateRef.current = decision.nextState;
+    if (decision.changed) {
+      setAdaptiveDegraded(decision.isDegraded);
+      if (decision.direction === 'up' && !decision.isDegraded) {
+        setSessionNotice({ message: COPY.remote.adaptiveQualityRecovered });
+      } else if (decision.direction === 'down') {
+        setSessionNotice((current) => current?.message === COPY.remote.adaptiveQualityRecovered ? null : current);
+      }
+    }
+  }, [applyStreamConfig, inputPrefs.adaptiveQuality, monitorIndex, resetAdaptiveQuality, sessionController, sessionState, stats]);
+
+  /** Keeps manual quality selections as the baseline for later adaptive changes. */
+  const applyManualQuality = (target: AdaptiveQualityTarget, monitor: number) => {
+    userTargetRef.current = target;
+    adaptiveSampleRef.current = stats;
+    resetAdaptiveQuality();
+    setSessionNotice((current) => current?.message === COPY.remote.adaptiveQualityRecovered ? null : current);
+    applyStreamConfig({
+      fps: target.fps, bitrate_kbps: target.bitrateKbps, max_width: target.maxWidth, monitor_index: monitor,
     });
   };
 
-  /** 同步切换触控板拖拽状态和远程鼠标左键状态。 */
+  /** Applies the drawer form, including edits made since the last quick selection. */
+  const handleApplyQuality = (e: React.FormEvent) => {
+    e.preventDefault();
+    applyManualQuality({ fps, bitrateKbps, maxWidth }, monitorIndex);
+  };
+
+  /** Syncs the quality fields and applies the preset immediately. */
+  const selectPreset = (preset: QualityPreset) => {
+    setFps(preset.fps);
+    setBitrateKbps(preset.bitrateKbps);
+    setMaxWidth(preset.maxWidth);
+    applyManualQuality({
+      fps: preset.fps, bitrateKbps: preset.bitrateKbps, maxWidth: preset.maxWidth,
+    }, streamConfigRef.current.monitor_index ?? reportedMonitor);
+  };
+
+  /** Switches the monitor without implicitly submitting unrelated quality edits. */
+  const selectMonitor = (index: number) => {
+    setMonitorDraft(index);
+    applyStreamConfig({ ...streamConfigRef.current, monitor_index: index });
+  };
+
+  /** Holds the left button across touch events and releases it at the last remote position. */
   const toggleDragLock = () => {
     if (!sessionController) return;
-    const next = !dragLocked;
+    const next = !dragLockedRef.current;
+    const point = touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
+    dragLockedRef.current = next;
     setDragLocked(next);
-    sessionController.sendMouseButton('left', next, virtualCursor.x, virtualCursor.y);
+    sessionController.sendMouseButton('left', next, point.x, point.y);
+  };
+
+  /** Releases input before closing the session. */
+  const disconnect = () => {
+    releaseInputs();
+    exitPointerLock();
+    onDisconnect();
   };
 
   if (!host && sessionState === 'idle') {
@@ -523,93 +848,72 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     );
   }
 
-  const iceTone =
-    stats?.icePath === 'host' || stats?.icePath === 'srflx' || stats?.icePath === 'prflx'
-      ? 'ok'
-      : stats?.icePath === 'relay'
-        ? 'warn'
-        : 'accent';
-
-  const hasVideoFrame = (stats?.videoWidth ?? 0) > 0 || (videoRef.current?.videoWidth ?? 0) > 0;
+  const hasVideoFrame = (stats?.videoWidth ?? 0) > 0 || videoSize.width > 0;
+  const videoBox = computeScaledVideoRect(stageSize.width, stageSize.height, videoWidth, videoHeight, viewScaleMode);
+  const clickPoint = () => touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
 
   return (
-    <div className="remote-workspace">
-      <div className="remote-toolbar">
-        <div className="remote-toolbar-group">
-          <strong>{host?.display_name ?? host?.host_id ?? COPY.remote.pageTitle}</strong>
-          <span className="pill" data-tone={sessionState === 'connected' ? 'ok' : 'warn'}>
-            {COPY.sessionState[sessionState]}
-          </span>
-          <span className="pill" data-tone={iceTone} data-testid="ice-path-pill">
-            {COPY.icePath[stats?.icePath ?? 'unknown']}
-          </span>
-          <span className="pill mono" data-testid="telemetry-pill">
-            {stats?.rttMs != null ? `${stats.rttMs} ms` : '-- ms'} · {stats?.videoFps ?? 0} FPS ·{' '}
-            {stats?.videoWidth ?? 0}×{stats?.videoHeight ?? 0} · {stats?.bitrateKbps ?? 0} kbps
-          </span>
-          {stats?.hostTelemetry?.encoder && (
-            <span className="pill mono">{stats.hostTelemetry.encoder}</span>
-          )}
+    <div
+      ref={workspaceRef}
+      className="remote-workspace"
+      data-fullscreen={isFullscreen}
+      style={isFullscreen ? {
+        backgroundColor: 'var(--bg-canvas)', boxSizing: 'border-box', overflow: 'auto', padding: '44px 8px 8px',
+      } : undefined}
+      onBlur={(e) => {
+        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) releaseInputs();
+      }}
+    >
+      <RemoteFloatingHud
+        host={host}
+        sessionState={sessionState}
+        stats={stats}
+        monitorIndex={streamConfigRef.current.monitor_index ?? reportedMonitor}
+        activePreset={activePreset}
+        viewScaleMode={viewScaleMode}
+        zoom={zoom}
+        isFullscreen={isFullscreen}
+        isPointerLocked={isPointerLocked}
+        adaptiveDegraded={adaptiveDegraded}
+        fullscreenEdgeReveal={inputPrefs.fullscreenEdgeReveal}
+        onCollapsedChange={setHudCollapsed}
+        audioMuted={audioMuted}
+        drawerTab={drawerTab}
+        onMonitorSelect={selectMonitor}
+        onPresetSelect={selectPreset}
+        onScaleModeChange={setViewScaleMode}
+        onZoomChange={(nextZoom) => updateTransform(nextZoom, nextZoom === 1 ? INITIAL_TRANSFORM.pan : pan)}
+        onPointerLockToggle={togglePointerLock}
+        onAudioToggle={() => (audioMuted ? unlockAudio() : setAudioMuted(true))}
+        onDrawerToggle={(drawer) => setDrawerTab((current) => current === drawer ? 'none' : drawer)}
+        onRequestKeyframe={() => sessionController?.requestKeyframe()}
+        onFullscreenToggle={toggleFullscreen}
+        onDisconnect={disconnect}
+      />
+
+      {isPointerLocked && showPointerLockHint && (
+        <button
+          type="button"
+          className="btn btn-sm pill"
+          style={{ alignSelf: 'center' }}
+          onClick={() => setShowPointerLockHint(false)}
+        >
+          {COPY.remote.pointerLockHint}
+          <X size={14} aria-hidden="true" />
+        </button>
+      )}
+
+      {pointerLockUnsupported && (
+        <div className="alert-banner" data-tone="warn" role="status">
+          <span>{COPY.remote.pointerLockUnsupported}</span>
         </div>
+      )}
 
-        <div className="remote-toolbar-group">
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => (audioMuted ? unlockAudio() : setAudioMuted(true))}
-            aria-label={audioMuted ? COPY.remote.audioOff : COPY.remote.audioOn}
-          >
-            {audioMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-            <span>{audioMuted ? COPY.remote.audioOff : COPY.remote.audioOn}</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setDrawerTab((t) => (t === 'clipboard' ? 'none' : 'clipboard'))}
-          >
-            <Clipboard size={15} />
-            <span>{COPY.remote.clipboardTitle}</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setDrawerTab((t) => (t === 'quality' ? 'none' : 'quality'))}
-          >
-            <Sliders size={15} />
-            <span>{COPY.remote.qualityTitle}</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setDrawerTab((t) => (t === 'shortcuts' ? 'none' : 'shortcuts'))}
-          >
-            <KeyRound size={15} />
-            <span>{COPY.remote.shortcutsTitle}</span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => sessionController?.requestKeyframe()}
-            title={COPY.remote.requestKeyframe}
-          >
-            <RefreshCw size={15} />
-          </button>
-
-          <button type="button" className="btn btn-sm" onClick={toggleFullscreen}>
-            {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
-            <span>{isFullscreen ? COPY.remote.exitFullscreen : COPY.remote.fullscreen}</span>
-          </button>
-
-          <button type="button" className="btn btn-sm btn-danger" onClick={onDisconnect}>
-            <PhoneOff size={15} />
-            <span>{COPY.remote.disconnect}</span>
-          </button>
+      {sessionNotice && (
+        <div className="alert-banner" data-tone="ok" role="status">
+          <span>{sessionNotice.message}</span>
         </div>
-      </div>
+      )}
 
       {errorMessage && (
         <div className="alert-banner" data-tone="danger">
@@ -626,48 +930,84 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         </div>
       )}
 
-      <div className="remote-body">
-        <div
-          ref={stageRef}
-          className="viewport-stage"
-          tabIndex={0}
-          onMouseMove={handleMouseMove}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
-          onContextMenu={(e) => e.preventDefault()}
-          onKeyDown={handleKeyDown}
-          onKeyUp={handleKeyUp}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          data-testid="remote-viewport"
-        >
-          <video
-            ref={videoRef}
-            className="viewport-video"
-            autoPlay
-            playsInline
-            data-testid="remote-video"
-          />
-
-          {touchMode === 'trackpad' && sessionState === 'connected' && (
+      <div className="remote-body" style={isFullscreen ? { minHeight: 'min(260px, 45dvh)' } : undefined}>
+        <div className="remote-stage-layout" style={{ position: 'relative', display: 'flex', flex: 1, minWidth: 0 }}>
+          <div
+            ref={stageRef}
+            className="viewport-stage"
+            tabIndex={0}
+            data-hide-local-cursor={hideLocalCursor ? 'true' : 'false'}
+            style={{ cursor: hideLocalCursor ? 'none' : cursorShapeToCss(remoteCursorShape) }}
+            onMouseMove={handleMouseMove}
+            onMouseDown={(e) => handleMouseButton(e, true)}
+            onMouseUp={(e) => handleMouseButton(e, false)}
+            onContextMenu={(e) => e.preventDefault()}
+            onKeyDown={handleKeyDown}
+            onKeyUp={handleKeyUp}
+            onBlur={releasePhysicalKeys}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={(e) => finishTouch(e.touches.length, false)}
+            onTouchCancel={() => finishTouch(0, true)}
+            data-pointer-locked={isPointerLocked}
+            data-testid="remote-viewport"
+          >
             <div
-              className="virtual-cursor"
+              className="viewport-video-frame"
               style={{
-                left: `${virtualCursor.x * 100}%`,
-                top: `${virtualCursor.y * 100}%`,
+                position: 'absolute', inset: 0, transformOrigin: 'center', pointerEvents: 'none',
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               }}
-            />
-          )}
-
-          {(!mediaStream || !hasVideoFrame) && (
-            <div className="viewport-overlay-center">
-              <div className="waiting-radar" aria-hidden="true" />
-              <strong style={{ fontSize: 15 }}>{COPY.sessionState[sessionState]}</strong>
-              <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                {COPY.remote.waitingVideo}
-              </span>
+            >
+              <video
+                ref={videoRef}
+                className="viewport-video"
+                autoPlay
+                playsInline
+                style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
+                onResize={(e) => {
+                  const { videoWidth: width, videoHeight: height } = e.currentTarget;
+                  setVideoSize({ width, height });
+                }}
+                data-scale-mode={viewScaleMode}
+                data-testid="remote-video"
+              />
             </div>
+
+            {touchMode === 'trackpad' && sessionState === 'connected' && !isPointerLocked && (
+              <div
+                className="virtual-cursor"
+                style={{
+                  left: stageSize.width / 2 + pan.x + (videoBox.left + virtualCursor.x * videoBox.width - stageSize.width / 2) * zoom,
+                  top: stageSize.height / 2 + pan.y + (videoBox.top + virtualCursor.y * videoBox.height - stageSize.height / 2) * zoom,
+                }}
+              />
+            )}
+
+            {(!mediaStream || !hasVideoFrame) && (
+              <div className="viewport-overlay-center">
+                <div className="waiting-radar" aria-hidden="true" />
+                <strong style={{ fontSize: 15 }}>{COPY.sessionState[sessionState]}</strong>
+                <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                  {COPY.remote.waitingVideo}
+                </span>
+              </div>
+            )}
+          </div>
+          {hasStage && (isCompactViewport || (isFullscreen && hudCollapsed)) && (
+            <RemoteDraggableBall
+              touchMode={touchMode}
+              rightClickMode={rightClickMode}
+              dragLocked={dragLocked}
+              onTouchModeToggle={() => setTouchMode((current) => current === 'direct' ? 'trackpad' : 'direct')}
+              onRightClickModeToggle={() => setRightClickMode((current) => !current)}
+              onDragLockToggle={toggleDragLock}
+              onSyncLockKeys={handleSyncLockKeys}
+              onResetInput={handleResetInput}
+              onOpenQuality={() => setDrawerTab('quality')}
+              onOpenShortcuts={() => setDrawerTab('shortcuts')}
+              onDisconnect={disconnect}
+            />
           )}
         </div>
 
@@ -731,6 +1071,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                     <option value={30}>{COPY.remote.fpsOption30}</option>
                     <option value={45}>{COPY.remote.fpsOption45}</option>
                     <option value={60}>{COPY.remote.fpsOption60}</option>
+                    <option value={90}>{COPY.remote.fpsOption90}</option>
+                    <option value={120}>{COPY.remote.fpsOption120}</option>
                   </select>
                 </div>
 
@@ -742,8 +1084,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                     id="q-bitrate"
                     type="range"
                     min={800}
-                    max={12000}
-                    step={400}
+                    max={50000}
+                    step={100}
                     value={bitrateKbps}
                     onChange={(e) => setBitrateKbps(Number(e.target.value))}
                     style={{ width: '100%' }}
@@ -763,6 +1105,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                     <option value={1280}>{COPY.remote.resolution720p}</option>
                     <option value={1920}>{COPY.remote.resolution1080p}</option>
                     <option value={2560}>{COPY.remote.resolution2k}</option>
+                    <option value={3840}>{COPY.remote.resolution4k}</option>
                     <option value={0}>{COPY.remote.resolutionNative}</option>
                   </select>
                 </div>
@@ -776,7 +1119,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                       id="q-monitor"
                       className="select"
                       value={monitorIndex}
-                      onChange={(e) => setMonitorIndex(Number(e.target.value))}
+                      onChange={(e) => setMonitorDraft(Number(e.target.value))}
                     >
                       {host.monitors.map((m) => (
                         <option key={m.index} value={m.index}>
@@ -806,6 +1149,41 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                 <button type="submit" className="btn btn-primary btn-sm">
                   {COPY.remote.applyQuality}
                 </button>
+
+                <div className="input-prefs-card" data-testid="input-prefs-card">
+                  <h3 className="card-title">{COPY.remote.inputSettingsTitle}</h3>
+                  {INPUT_PREF_SLIDERS.map(({ key, label, testId }) => (
+                    <label key={key} className="input-prefs-slider">
+                      <span>{label} <span className="mono">{inputPrefs[key].toFixed(1)}×</span></span>
+                      <input
+                        type="range"
+                        min={0.4}
+                        max={3.0}
+                        step={0.1}
+                        value={inputPrefs[key]}
+                        data-testid={testId}
+                        onChange={(e) => {
+                          const value = e.currentTarget.valueAsNumber;
+                          setInputPrefs((current) => ({ ...current, [key]: value }));
+                        }}
+                      />
+                    </label>
+                  ))}
+                  {INPUT_PREF_TOGGLES.map(({ key, label, testId }) => (
+                    <label key={key} className="input-prefs-toggle">
+                      <input
+                        type="checkbox"
+                        checked={inputPrefs[key]}
+                        data-testid={testId}
+                        onChange={(e) => {
+                          const checked = e.currentTarget.checked;
+                          setInputPrefs((current) => ({ ...current, [key]: checked }));
+                        }}
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
               </form>
             )}
 
@@ -818,7 +1196,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                       key={sc.label}
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => sessionController?.sendShortcut(sc.codes)}
+                      onClick={() => sendShortcut(sc.codes)}
                     >
                       {sc.label}
                     </button>
@@ -826,27 +1204,35 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => sessionController?.releaseAllKeys()}
+                    onClick={releaseInputs}
                   >
                     {COPY.remote.releaseKeys}
                   </button>
+                  <button type="button" className="btn btn-sm" onClick={handleSyncLockKeys} data-testid="sync-lock-keys-btn">
+                    {COPY.remote.syncLockKeys}
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={handleResetInput} data-testid="reset-input-btn">
+                    {COPY.remote.resetInput}
+                  </button>
                 </div>
 
-                <div className="form-stack" style={{ marginTop: 8 }}>
+                <form className="form-stack" style={{ marginTop: 8 }} onSubmit={handleDirectText}>
                   <input
                     className="input"
                     value={mobileTextDraft}
                     onChange={(e) => setMobileTextDraft(e.target.value)}
                     placeholder={COPY.remote.sendTextPlaceholder}
+                    aria-label={COPY.remote.sendTextPlaceholder}
                   />
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={handleMobilePasteText}
-                  >
-                    {COPY.remote.sendAndPaste}
-                  </button>
-                </div>
+                  <div className="remote-toolbar-group">
+                    <button type="submit" className="btn btn-sm btn-primary" data-testid="direct-text-send-btn">
+                      {COPY.remote.sendDirectText}
+                    </button>
+                    <button type="button" className="btn btn-sm" onClick={handleMobilePasteText}>
+                      {COPY.remote.sendAndPaste}
+                    </button>
+                  </div>
+                </form>
               </>
             )}
           </aside>
@@ -876,50 +1262,63 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               {COPY.remote.touchModeTrackpad}
             </button>
           </div>
-          {touchMode === 'trackpad' && (
-            <span className="field-hint" style={{ marginTop: 0 }}>
-              {COPY.remote.touchPadHint}
-            </span>
-          )}
+          <span className="field-hint" style={{ marginTop: 0 }}>
+            {touchMode === 'trackpad' ? COPY.remote.touchPadHint : COPY.remote.directTouchHint}
+          </span>
         </div>
 
         <div className="remote-toolbar-group">
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              sessionController?.sendMouseButton('left', true, virtualCursor.x, virtualCursor.y);
-              sessionController?.sendMouseButton('left', false, virtualCursor.x, virtualCursor.y);
-            }}
-          >
+          <button type="button" className="btn btn-sm" onClick={() => sendClick('left', clickPoint())}>
             {COPY.remote.leftClick}
           </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              sessionController?.sendMouseButton('right', true, virtualCursor.x, virtualCursor.y);
-              sessionController?.sendMouseButton('right', false, virtualCursor.x, virtualCursor.y);
-            }}
-          >
+          <button type="button" className="btn btn-sm" onClick={() => sendClick('right', clickPoint())}>
             {COPY.remote.rightClick}
           </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              sessionController?.sendMouseButton('middle', true, virtualCursor.x, virtualCursor.y);
-              sessionController?.sendMouseButton('middle', false, virtualCursor.x, virtualCursor.y);
-            }}
-          >
+          <button type="button" className="btn btn-sm" onClick={() => sendClick('middle', clickPoint())}>
             {COPY.remote.middleClick}
           </button>
           <button
             type="button"
+            className={rightClickMode ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
+            aria-pressed={rightClickMode}
+            data-testid="right-click-mode-btn"
+            onClick={() => setRightClickMode(!rightClickMode)}
+          >
+            {rightClickMode ? COPY.remote.rightClickModeActive : COPY.remote.rightClickMode}
+          </button>
+          <button
+            type="button"
             className={dragLocked ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
+            aria-pressed={dragLocked}
             onClick={toggleDragLock}
           >
             {COPY.remote.dragLock}
+          </button>
+        </div>
+
+        <div className="remote-toolbar-group" role="group" aria-label={COPY.remote.stickyModifiersAria}>
+          {STICKY_MODIFIERS.map(({ label, code }) => {
+            const pressed = stickyModifiers.has(code);
+            return (
+              <button
+                key={code}
+                type="button"
+                className={pressed ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
+                aria-pressed={pressed}
+                title={pressed ? `${label} ${COPY.remote.stickyActiveSuffix}` : label}
+                onClick={() => toggleStickyModifier(code)}
+              >
+                {label}
+              </button>
+            );
+          })}
+          {QUICK_KEYS.map(({ label, code }) => (
+            <button key={code} type="button" className="btn btn-sm" onClick={() => sendShortcut([code])}>
+              {label}
+            </button>
+          ))}
+          <button type="button" className="btn btn-sm" onClick={releaseInputs}>
+            {COPY.remote.releaseKeys}
           </button>
         </div>
       </div>

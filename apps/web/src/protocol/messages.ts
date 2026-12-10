@@ -125,6 +125,20 @@ export type SignalingMessage =
 
 export type MouseButtonKind = 'left' | 'right' | 'middle' | 'back' | 'forward';
 export type ClipboardSource = 'host' | 'client';
+export type CursorShapeKind =
+  | 'default'
+  | 'text'
+  | 'pointer'
+  | 'move'
+  | 'wait'
+  | 'progress'
+  | 'crosshair'
+  | 'ew_resize'
+  | 'ns_resize'
+  | 'nwse_resize'
+  | 'nesw_resize'
+  | 'not_allowed'
+  | 'hidden';
 
 export interface StreamConfig {
   fps: number;
@@ -136,6 +150,7 @@ export interface StreamConfig {
 
 export type PointerMessage =
   | { type: 'mouse_move'; x: number; y: number }
+  | { type: 'mouse_move_relative'; dx: number; dy: number }
   | { type: 'mouse_wheel'; delta_x: number; delta_y: number };
 
 export interface HostTelemetry {
@@ -160,6 +175,14 @@ export type ControlMessage =
   | { type: 'key_event'; code: string; pressed: boolean }
   | { type: 'release_all_keys' }
   | { type: 'shortcut'; codes: string[] }
+  | { type: 'text_input'; text: string }
+  | {
+      type: 'lock_keys_sync';
+      caps_lock: boolean;
+      num_lock: boolean;
+      scroll_lock: boolean;
+    }
+  | { type: 'cursor_shape'; shape: CursorShapeKind }
   | { type: 'clipboard_sync'; text: string; seq: number; source: ClipboardSource }
   | ({ type: 'stream_config' } & StreamConfig)
   | { type: 'request_keyframe' }
@@ -191,9 +214,26 @@ export interface LocalHostSettings {
   minimizeToTray: boolean;
 }
 
+/** 持久化在本地的远程键鼠手感、光标和弱网自适应偏好。 */
+export interface RemoteInputPreferences {
+  /** 指针/相对鼠标/触控板灵敏度倍率（0.4 ~ 3.0）。 */
+  pointerSensitivity: number;
+  /** 滚轮速度倍率（0.4 ~ 3.0）。 */
+  wheelSpeed: number;
+  /** 是否反转滚轮方向（自然滚动）。 */
+  naturalScroll: boolean;
+  /** 是否隐藏本地浏览器光标，仅依赖远端画面光标以避免双光标重影。 */
+  hideLocalCursor: boolean;
+  /** 是否启用弱网自适应降码与恢复。 */
+  adaptiveQuality: boolean;
+  /** 全屏收起悬浮工具栏时，鼠标触及顶部热区是否自动唤出工具栏。 */
+  fullscreenEdgeReveal: boolean;
+}
+
 const LOCAL_HOST_STORAGE_KEY = 'telekin.localHost.v1';
 const SETTINGS_STORAGE_KEY = 'telekin.settings.v1';
 const AUTH_STORAGE_KEY = 'telekin.auth.v1';
+const REMOTE_INPUT_STORAGE_KEY = 'telekin.remoteInput.v1';
 
 /** 返回默认网页客户端连接与画质配置。 */
 export function createDefaultClientSettings(): ClientSettings {
@@ -292,8 +332,8 @@ export function loadLocalHostSettings(storage?: Pick<Storage, 'getItem'>): Local
     return {
       hostId: typeof parsed.hostId === 'string' ? parsed.hostId : defaults.hostId,
       displayName: typeof parsed.displayName === 'string' ? parsed.displayName : defaults.displayName,
-      fps: readHostInteger(parsed.fps, defaults.fps, 5, 60),
-      bitrateKbps: readHostInteger(parsed.bitrateKbps, defaults.bitrateKbps, 300, 20_000),
+      fps: readHostInteger(parsed.fps, defaults.fps, 5, 120),
+      bitrateKbps: readHostInteger(parsed.bitrateKbps, defaults.bitrateKbps, 300, 50_000),
       maxWidth: readHostInteger(parsed.maxWidth, defaults.maxWidth),
       monitorIndex: readHostInteger(parsed.monitorIndex, defaults.monitorIndex),
       encoder:
@@ -384,11 +424,11 @@ export function loadClientSettings(): ClientSettings {
           : defaults.clientName,
       defaultFps:
         typeof parsed.defaultFps === 'number' && Number.isFinite(parsed.defaultFps)
-          ? Math.min(60, Math.max(5, Math.round(parsed.defaultFps)))
+          ? Math.min(120, Math.max(5, Math.round(parsed.defaultFps)))
           : defaults.defaultFps,
       defaultBitrateKbps:
         typeof parsed.defaultBitrateKbps === 'number' && Number.isFinite(parsed.defaultBitrateKbps)
-          ? Math.min(20000, Math.max(300, Math.round(parsed.defaultBitrateKbps)))
+          ? Math.min(50000, Math.max(300, Math.round(parsed.defaultBitrateKbps)))
           : defaults.defaultBitrateKbps,
       defaultMaxWidth:
         typeof parsed.defaultMaxWidth === 'number' && Number.isFinite(parsed.defaultMaxWidth)
@@ -412,6 +452,65 @@ export function saveClientSettings(settings: ClientSettings): void {
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {
     // 忽略受限环境存储失败
+  }
+}
+
+/** 返回默认的远程键鼠手感、光标与弱网自适应偏好。 */
+export function createDefaultRemoteInputPreferences(): RemoteInputPreferences {
+  return {
+    pointerSensitivity: 1.0,
+    wheelSpeed: 1.0,
+    naturalScroll: false,
+    hideLocalCursor: false,
+    adaptiveQuality: true,
+    fullscreenEdgeReveal: true,
+  };
+}
+
+/** 将倍率偏好安全裁剪到 `[min, max]` 并保留两位小数。 */
+function readPreferenceMultiplier(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const clamped = Math.min(max, Math.max(min, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+/** 安全加载本地持久化的远程键鼠与弱网自适应偏好。 */
+export function loadRemoteInputPreferences(
+  storage?: Pick<Storage, 'getItem'>,
+): RemoteInputPreferences {
+  const defaults = createDefaultRemoteInputPreferences();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(REMOTE_INPUT_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<RemoteInputPreferences> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      pointerSensitivity: readPreferenceMultiplier(parsed.pointerSensitivity, defaults.pointerSensitivity, 0.4, 3.0),
+      wheelSpeed: readPreferenceMultiplier(parsed.wheelSpeed, defaults.wheelSpeed, 0.4, 3.0),
+      naturalScroll: typeof parsed.naturalScroll === 'boolean' ? parsed.naturalScroll : defaults.naturalScroll,
+      hideLocalCursor: typeof parsed.hideLocalCursor === 'boolean' ? parsed.hideLocalCursor : defaults.hideLocalCursor,
+      adaptiveQuality: typeof parsed.adaptiveQuality === 'boolean' ? parsed.adaptiveQuality : defaults.adaptiveQuality,
+      fullscreenEdgeReveal:
+        typeof parsed.fullscreenEdgeReveal === 'boolean'
+          ? parsed.fullscreenEdgeReveal
+          : defaults.fullscreenEdgeReveal,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 持久化远程键鼠与弱网自适应偏好。 */
+export function saveRemoteInputPreferences(
+  prefs: RemoteInputPreferences,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    store?.setItem(REMOTE_INPUT_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // 忽略受限存储异常
   }
 }
 

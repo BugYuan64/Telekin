@@ -23,11 +23,12 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
   - 服务端双重强制执行**「同一账号一次只能控制一台设备」**与**「一台设备同时只能被一个控制端控制」**：同控制端切机支持显式确认后断开旧会话并切换；若目标设备已被其他控制端占用，直接拒绝并返回 `host_busy`（即使携带 `force_switch` 也不允许抢占），直至原控制端释放。
 - **Rust Windows 被控端 (`telekin-host`)**：
   - 使用邮箱与密码登录信令服务并**自动将本机绑定至该账号下**，登录成功后自动缓存本地会话令牌供后续重启免密重连；
-  - Per-Monitor V2 DPI 感知、DXGI Desktop Duplication 抓屏（自动回退 GDI `BitBlt`，另含 `--test-pattern`）、FFmpeg 自动硬件 H.264 编码（`h264_amf` / `h264_nvenc` / `h264_qsv` / `h264_mf` / `libx264`）、WASAPI Loopback 48kHz Opus 音频、`SendInput` 多屏键鼠注入与断连防卡键、Win32 双向剪贴板同步。
+  - Per-Monitor V2 DPI 感知、DXGI Desktop Duplication / GDI `BitBlt` 抓屏并实时合成 Windows 系统光标（含彩色/Alpha 与经典异或光标，静止帧同样重绘光标）、120ms 轻量级系统光标形态推送（13 类形态）、FFmpeg 自动硬件 H.264 编码（最高 120 FPS / 50 Mbps，`h264_amf` / `h264_nvenc` / `h264_qsv` / `h264_mf` / `libx264`）、WASAPI Loopback 48kHz Opus 音频、`SendInput` 多屏绝对/相对鼠标位移（含亚像素余量累积）、键盘长按连发、Caps/Num/ScrollLock 状态同步、Win32 `KEYEVENTF_UNICODE` 直接文本输入（不覆盖剪贴板）与断连防卡键、Win32 双向剪贴板同步。
 - **React + TypeScript 网页控制端 (`apps/web`)**：
   - 邮箱注册与登录界面、登录态持久化与退出登录；
   - 本账号名下绑定设备目录（顶部状态概览 KPI、可折叠绑定命令指南与四态设备卡：本端控制中 / 已被其他控制端占用并锁定 / 在线可连 / 离线已绑定），支持一键连接、解绑设备、同端切机确认条与细腻的视图/卡片/弹窗交互动效；
-  - PC 键鼠与手机直触/触控板双模式、系统音频播放、双向剪贴板面板、实时 RTT/FPS/分辨率/码率/ICE 路径 HUD、自定义 STUN/TURN、固定图标列可折叠/隐藏侧栏及亮暗双主题语义令牌编辑器。
+  - 高阶远程控屏与键鼠/触控体验：可折叠全屏悬浮 HUD（支持顶部边缘移入自动唤出）、多显示器一键切换、4 档画质预设（流畅/均衡/超清/原画高刷 120 FPS）、适应窗口/铺满裁剪/1:1 原画与 1×–4× 缩放平移、弱网自适应降码与自动恢复、Pointer Lock 相对鼠标与全屏系统键透传（`navigator.keyboard.lock()`）、远端光标形态同步与防双光标重影开关、持久化键鼠灵敏度/滚轮速度/自然滚动偏好、锁定键同步与一键重置键鼠、移动端双指捏合缩放/滚轮、右键点按模式、拖拽锁定、粘滞修饰键（`Ctrl`/`Alt`/`Shift`/`Win`）、不覆盖剪贴板的直输 Unicode 文本以及可拖拽贴边快捷悬浮球；
+  - 系统音频播放、双向剪贴板面板、实时 RTT/FPS/分辨率/码率/ICE 路径 HUD、自定义 STUN/TURN、固定图标列可折叠/隐藏侧栏及亮暗双主题语义令牌编辑器。
 - **Tauri v2 跨端原生客户端 (`apps/web/src-tauri`)**：
   - **Windows 控/被控一体桌面端**：进程内直接嵌入 `telekin-host`，登录后在「我的设备」顶部一键开启/停止本机被控服务（复用当前登录令牌，无需重复输入密码），支持系统托盘常驻、关闭主窗口最小化到托盘保持在线、硬件编码/显示器环境检测及防本机自连保护；
   - **Android 手机控制端**：基于同一套 React 前端打包零 Windows 依赖的轻量原生壳，支持 ARM64 + ARMv7 通用签名 APK、WebRTC 音频与局域网/公网信令连接；
@@ -91,7 +92,7 @@ Telekin/
                 ├── auth/AuthView.tsx
                 ├── shell/AppShell.tsx
                 ├── devices/ (DevicesView.tsx, LocalHostPanel.tsx)
-                ├── remote/RemoteViewport.tsx
+                ├── remote/ (RemoteViewport.tsx, RemoteFloatingHud.tsx, RemoteDraggableBall.tsx, RemoteInputMath.ts)
                 └── settings/SettingsView.tsx
 ```
 

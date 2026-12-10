@@ -1305,6 +1305,11 @@ textarea:focus-visible {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 5%, transparent);
 }
 
+/* Override the host-reported cursor while local cursor hiding is enabled. */
+.viewport-stage[data-hide-local-cursor='true'] {
+  cursor: none !important;
+}
+
 .viewport-video {
   width: 100%;
   height: 100%;
@@ -1366,6 +1371,38 @@ textarea:focus-visible {
   animation: telekin-slide-in-right 210ms var(--ease-out-expo) both;
 }
 
+/* Separate input preferences from stream quality controls in the drawer. */
+.input-prefs-card {
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.input-prefs-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.input-prefs-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.input-prefs-toggle input[type='checkbox'] {
+  margin-top: 2px;
+  accent-color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
 @media (max-width: 960px) {
   .remote-body {
     flex-direction: column;
@@ -1394,6 +1431,359 @@ textarea:focus-visible {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   flex-shrink: 0;
+}
+
+/* Keep the fullscreen canvas edge-to-edge and layer the session controls above it. */
+.remote-workspace[data-fullscreen='true'] {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  width: 100%;
+  height: 100%;
+  gap: 0;
+  overflow: hidden;
+  isolation: isolate;
+  background-color: var(--media-stage-bg);
+}
+
+.remote-workspace[data-fullscreen='true'] .remote-body {
+  position: relative;
+  flex-direction: row;
+}
+
+.remote-workspace[data-fullscreen='true'] .viewport-stage {
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.remote-workspace[data-fullscreen='true'] .remote-side-drawer {
+  position: absolute;
+  z-index: 7;
+  inset-block: min(18vh, 88px) 12px;
+  inset-inline-end: max(12px, env(safe-area-inset-right));
+  width: min(320px, calc(100% - 24px));
+  max-height: none;
+  overscroll-behavior: contain;
+}
+
+.remote-workspace[data-fullscreen='true'] .touch-controls-bar {
+  z-index: 8;
+  max-height: 35%;
+  overflow-y: auto;
+  margin: 0 max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+
+/* The reveal strip tracks the top edge of the fullscreen workspace. */
+.remote-edge-reveal-zone {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 14px;
+  z-index: 25;
+  background: transparent;
+}
+
+.remote-workspace:is(:fullscreen, [data-fullscreen='true']) > .remote-edge-reveal-zone {
+  position: absolute;
+}
+
+/* Stack quick actions above the draggable handle. */
+.remote-draggable-ball {
+  position: absolute;
+  z-index: 18;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  touch-action: none;
+  user-select: none;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--bg-surface) 84%, transparent);
+  backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 38%, var(--border-subtle));
+  color: var(--text-primary);
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--shadow-tint) 55%, transparent);
+  transition: border-color 160ms ease, color 160ms ease;
+}
+
+.remote-draggable-ball:is(:hover, :active, [aria-expanded='true']) {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.remote-ball-menu {
+  position: absolute;
+  z-index: 19;
+  min-width: 184px;
+  max-width: min(240px, calc(100vw - 32px));
+  padding: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 16px 40px color-mix(in srgb, var(--shadow-tint) 60%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  animation: telekin-view-enter 160ms var(--ease-out-expo) both;
+}
+
+.remote-ball-menu button {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.remote-floating-hud,
+.remote-hud-capsule {
+  border: 1px solid var(--border-subtle);
+  background-color: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  box-shadow: 0 8px 24px var(--shadow-tint);
+  backdrop-filter: blur(14px);
+}
+
+.remote-floating-hud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 16px;
+}
+
+.remote-hud-capsule,
+.remote-floating-hud > button[aria-expanded] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  color: var(--text-primary);
+}
+
+.remote-workspace[data-fullscreen='true'] > .remote-hud-capsule {
+  position: absolute;
+  z-index: 10;
+  top: max(8px, env(safe-area-inset-top));
+  left: 50%;
+  translate: -50% 0;
+}
+
+.remote-workspace[data-fullscreen='true'] .remote-floating-hud {
+  position: absolute;
+  z-index: 10;
+  inset: max(8px, env(safe-area-inset-top)) 8px auto;
+  margin-inline: auto;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  max-height: 45%;
+  justify-content: center;
+  overflow-y: auto;
+  transition: padding 160ms ease, border-radius 160ms ease, background-color 160ms ease;
+}
+
+.remote-floating-hud > .remote-toolbar {
+  flex: 1 1 100%;
+  min-width: 0;
+  border: 0;
+  background-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.remote-workspace[data-fullscreen='true'] .remote-floating-hud > .remote-toolbar {
+  animation: telekin-theme-fade-in 160ms ease both;
+}
+
+.remote-workspace[data-fullscreen='true'] .remote-floating-hud:is([data-collapsed='true'], :has(> button[aria-expanded='false'])) {
+  padding: 0;
+  border-radius: 999px;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.remote-floating-hud > button[aria-expanded='false'] {
+  background-color: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(14px);
+}
+
+.remote-workspace[data-fullscreen='true'] .remote-floating-hud[data-collapsed='true'] > :not(.remote-hud-capsule, button[aria-expanded]) {
+  display: none;
+}
+
+.viewport-stage[data-pointer-locked='true'] {
+  cursor: none;
+}
+
+/* Center the intrinsic video so the rendered crop matches pointer mapping. */
+.viewport-video-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.viewport-video[data-scale-mode='fit'] {
+  object-fit: contain;
+}
+
+.viewport-video[data-scale-mode='fill'] {
+  object-fit: cover;
+}
+
+.viewport-video[data-scale-mode='native'] {
+  flex: none;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  object-fit: none;
+}
+
+.viewport-floating-banner {
+  position: absolute;
+  z-index: 7;
+  inset-block-end: 12px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 5px 10px;
+  translate: -50% 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--bg-surface) 90%, transparent);
+  color: var(--text-primary);
+  backdrop-filter: blur(14px);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
+  pointer-events: none;
+}
+
+.viewport-floating-banner[data-placement='top'] {
+  inset-block: 12px auto;
+}
+
+.remote-workspace[data-fullscreen='true'] .viewport-floating-banner[data-placement='top'] {
+  inset-block-start: max(48px, calc(env(safe-area-inset-top) + 40px));
+}
+
+/* Let controls wrap within each group when the workspace gets narrow. */
+.monitor-switcher,
+.preset-switcher,
+.zoom-controls,
+.sticky-modifier-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.monitor-switcher,
+.preset-switcher,
+.zoom-controls {
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  background-color: color-mix(in srgb, var(--bg-elevated) 65%, transparent);
+}
+
+.monitor-switcher .btn,
+.preset-switcher .btn,
+.zoom-controls .btn,
+.sticky-key-btn {
+  border-radius: 999px;
+}
+
+.sticky-key-btn[data-active='true'] {
+  border-color: var(--accent-primary);
+  background-color: var(--accent-primary);
+  color: var(--accent-foreground);
+}
+
+@media (max-width: 899px) {
+  .remote-floating-hud,
+  .monitor-switcher,
+  .preset-switcher,
+  .zoom-controls,
+  .sticky-modifier-bar {
+    row-gap: 6px;
+  }
+
+  .remote-floating-hud .remote-toolbar-group {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .sticky-modifier-bar {
+    flex: 1 1 100%;
+  }
+
+  .remote-workspace[data-fullscreen='true'] .remote-side-drawer {
+    inset-block: auto 8px;
+    max-height: min(65%, calc(100% - 56px));
+  }
+}
+
+@media (max-width: 720px) {
+  .remote-toolbar {
+    overflow-x: hidden;
+    padding: 6px 8px;
+    gap: 7px;
+  }
+
+  .remote-toolbar .pill {
+    max-width: 100%;
+    white-space: normal;
+    height: auto;
+    padding-block: 3px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .remote-toolbar .segmented {
+    max-width: 100%;
+  }
+
+  .remote-side-drawer {
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .remote-workspace:is(:fullscreen, [data-fullscreen='true']) .remote-side-drawer {
+    inset-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
+    width: auto;
+  }
+
+  .touch-controls-bar {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-workspace[data-fullscreen='true'] .remote-floating-hud {
+    transition-duration: 100ms;
+  }
+
+  .remote-workspace[data-fullscreen='true'] .remote-floating-hud > .remote-toolbar {
+    animation-duration: 100ms;
+  }
 }
 
 /* ==================== 设置与主题令牌工坊 ==================== */

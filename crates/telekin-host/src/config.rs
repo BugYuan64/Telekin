@@ -15,6 +15,12 @@ use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use telekin_protocol::{validate_email, validate_host_id};
 
+/// 启动配置、运行期画质调整和信令能力通告共用的视频帧率上限。
+pub(crate) const MAX_STREAM_FPS: u32 = 120;
+
+/// 启动配置与运行期画质调整共用的视频码率上限，单位为 kbps。
+pub(crate) const MAX_STREAM_BITRATE_KBPS: u32 = 50_000;
+
 /// 视频硬件/软件编码器偏好。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -65,10 +71,10 @@ pub struct HostCli {
     /// 展示名称。
     #[arg(long, env = "TELEKIN_DISPLAY_NAME")]
     pub display_name: Option<String>,
-    /// 目标视频帧率（5~60）。
+    /// 目标视频帧率（5~120）。
     #[arg(long, env = "TELEKIN_FPS")]
     pub fps: Option<u32>,
-    /// 目标码率（kbps，300~20000）。
+    /// 目标码率（kbps，300~50000）。
     #[arg(long, env = "TELEKIN_BITRATE_KBPS")]
     pub bitrate_kbps: Option<u32>,
     /// 最大输出宽度（0 表示原始分辨率）。
@@ -384,8 +390,8 @@ impl HostConfig {
         }
 
         validate_host_id(&cfg.host_id).map_err(|e| e.to_string())?;
-        cfg.fps = cfg.fps.clamp(5, 60);
-        cfg.bitrate_kbps = cfg.bitrate_kbps.clamp(300, 20_000);
+        cfg.fps = cfg.fps.clamp(5, MAX_STREAM_FPS);
+        cfg.bitrate_kbps = cfg.bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS);
         if cfg.display_name.trim().is_empty() {
             cfg.display_name = cfg.host_id.clone();
         }

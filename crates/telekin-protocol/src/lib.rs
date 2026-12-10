@@ -22,8 +22,8 @@ pub use auth::{
     validate_password,
 };
 pub use control::{
-    CONTROL_CHANNEL_LABEL, ClipboardSource, ControlMessage, MouseButtonKind, POINTER_CHANNEL_LABEL,
-    PointerMessage, StreamConfig, clamp_normalized_coord,
+    CONTROL_CHANNEL_LABEL, ClipboardSource, ControlMessage, CursorShapeKind, MouseButtonKind,
+    POINTER_CHANNEL_LABEL, PointerMessage, StreamConfig, clamp_normalized_coord,
 };
 pub use ice::{IceServerConfig, default_ice_servers};
 pub use signaling::{

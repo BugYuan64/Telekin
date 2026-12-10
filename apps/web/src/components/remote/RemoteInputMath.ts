@@ -1,0 +1,217 @@
+/** Pure geometry, cursor mapping, and adaptive quality rules for the remote viewport. */
+
+import { clampNormalized, type CursorShapeKind } from '../../protocol/messages';
+
+export type ViewScaleMode = 'fit' | 'fill' | 'native';
+export type QualityPresetId = 'smooth' | 'balanced' | 'ultra' | 'nativeHighFps';
+
+export interface QualityPreset extends AdaptiveQualityTarget {
+  id: QualityPresetId;
+}
+
+export interface VideoBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export const QUALITY_PRESETS: readonly QualityPreset[] = [
+  { id: 'smooth', fps: 30, bitrateKbps: 2000, maxWidth: 1280 },
+  { id: 'balanced', fps: 60, bitrateKbps: 6000, maxWidth: 1920 },
+  { id: 'ultra', fps: 60, bitrateKbps: 15000, maxWidth: 2560 },
+  { id: 'nativeHighFps', fps: 120, bitrateKbps: 25000, maxWidth: 0 },
+];
+
+/** Returns the centered, letterboxed video rectangle in container coordinates. */
+export function computeContainedVideoRect(
+  containerWidth: number,
+  containerHeight: number,
+  videoWidth: number,
+  videoHeight: number,
+): VideoBox {
+  return computeScaledVideoRect(containerWidth, containerHeight, videoWidth, videoHeight, 'fit');
+}
+
+/** Returns the centered object-fit rectangle, including clipped portions in fill and native modes. */
+export function computeScaledVideoRect(
+  containerWidth: number,
+  containerHeight: number,
+  videoWidth: number,
+  videoHeight: number,
+  scaleMode: ViewScaleMode,
+): VideoBox {
+  if (![containerWidth, containerHeight, videoWidth, videoHeight].every(
+    (dimension) => Number.isFinite(dimension) && dimension > 0,
+  )) {
+    return {
+      left: 0,
+      top: 0,
+      width: Number.isFinite(containerWidth) ? Math.max(1, containerWidth) : 1,
+      height: Number.isFinite(containerHeight) ? Math.max(1, containerHeight) : 1,
+    };
+  }
+
+  const widthRatio = containerWidth / videoWidth;
+  const heightRatio = containerHeight / videoHeight;
+  const scale = scaleMode === 'native' ? 1 : scaleMode === 'fill'
+    ? Math.max(widthRatio, heightRatio)
+    : Math.min(widthRatio, heightRatio);
+  const width = videoWidth * scale;
+  const height = videoHeight * scale;
+  return { left: (containerWidth - width) / 2, top: (containerHeight - height) / 2, width, height };
+}
+
+/** Clamps each translation to the extra space created by scaling about the container center. */
+export function clampPanOffset(
+  panX: number,
+  panY: number,
+  containerWidth: number,
+  containerHeight: number,
+  zoom: number,
+): { x: number; y: number } {
+  if (!Number.isFinite(zoom) || zoom <= 1) return { x: 0, y: 0 };
+  const maxPanX = Number.isFinite(containerWidth) ? Math.max(0, containerWidth) * (zoom - 1) / 2 : 0;
+  const maxPanY = Number.isFinite(containerHeight) ? Math.max(0, containerHeight) * (zoom - 1) / 2 : 0;
+  return {
+    x: Number.isNaN(panX) ? 0 : Math.min(maxPanX, Math.max(-maxPanX, panX)),
+    y: Number.isNaN(panY) ? 0 : Math.min(maxPanY, Math.max(-maxPanY, panY)),
+  };
+}
+
+/** Reverses stage-centered translate/scale, then clamps the point to the displayed video bounds. */
+export function computeTransformedPointToNormalized(
+  clientX: number,
+  clientY: number,
+  stageRect: VideoBox,
+  videoWidth: number,
+  videoHeight: number,
+  scaleMode: ViewScaleMode,
+  zoom: number,
+  panX: number,
+  panY: number,
+): { x: number; y: number } {
+  const box = computeScaledVideoRect(stageRect.width, stageRect.height, videoWidth, videoHeight, scaleMode);
+  const centerX = stageRect.width / 2;
+  const centerY = stageRect.height / 2;
+  const scale = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const localX = centerX + (clientX - stageRect.left - centerX - panX) / scale;
+  const localY = centerY + (clientY - stageRect.top - centerY - panY) / scale;
+  return {
+    x: clampNormalized((localX - box.left) / box.width),
+    y: clampNormalized((localY - box.top) / box.height),
+  };
+}
+
+/** Maps a client point against a contained video without any zoom or pan. */
+export function clientPointToNormalized(
+  clientX: number,
+  clientY: number,
+  elementRect: DOMRect,
+  videoWidth: number,
+  videoHeight: number,
+): { x: number; y: number } {
+  return computeTransformedPointToNormalized(clientX, clientY, elementRect, videoWidth, videoHeight, 'fit', 1, 0, 0);
+}
+
+/** Converts browser wheel units to Windows deltas while preserving fractional trackpad motion. */
+export function normalizeWheelDelta(
+  deltaX: number,
+  deltaY: number,
+  deltaMode: number,
+): { deltaX: number; deltaY: number } {
+  const scale = deltaMode === 1 ? 40 : deltaMode === 2 ? 360 : 1.2;
+  return {
+    deltaX: Number.isFinite(deltaX * scale) ? deltaX * scale : 0,
+    deltaY: Number.isFinite(deltaY * scale) ? deltaY * scale : 0,
+  };
+}
+
+export interface AdaptiveQualityTarget {
+  fps: number;
+  bitrateKbps: number;
+  maxWidth: number;
+}
+
+export interface AdaptiveQualitySample {
+  rttMs: number | null;
+  packetsLostDelta: number;
+  videoFps: number;
+}
+
+export interface AdaptiveQualityState {
+  level: number;
+  badStreak: number;
+  goodStreak: number;
+}
+
+export interface AdaptiveQualityDecision {
+  nextState: AdaptiveQualityState;
+  changed: boolean;
+  direction: 'down' | 'up' | 'none';
+  target: AdaptiveQualityTarget;
+  isDegraded: boolean;
+}
+
+/** Maps the remote protocol's cursor names to CSS cursor values. */
+export function cursorShapeToCss(shape: CursorShapeKind): string {
+  return shape === 'hidden' ? 'none' : shape.replace('_', '-');
+}
+
+/** Starts each session and manual quality selection at the user's full target. */
+export function createAdaptiveQualityState(): AdaptiveQualityState {
+  return { level: 0, badStreak: 0, goodStreak: 0 };
+}
+
+/** Derives a temporary stream target from the user's selected quality. */
+export function computeAdaptiveTarget(userTarget: AdaptiveQualityTarget, level: number): AdaptiveQualityTarget {
+  if (level <= 0) return { ...userTarget };
+  const widthLimit = level === 1 ? 1920 : 1280;
+  const fpsLimit = level === 1 ? Math.round(userTarget.fps * 0.7) : 24;
+  return {
+    fps: Math.max(15, Math.min(userTarget.fps, fpsLimit)),
+    bitrateKbps: Math.max(800, Math.round(userTarget.bitrateKbps * (level === 1 ? 0.55 : 0.3))),
+    maxWidth: userTarget.maxWidth === 0 ? widthLimit : Math.min(userTarget.maxWidth, widthLimit),
+  };
+}
+
+/** Steps down after sustained packet loss or latency and recovers gradually on healthy samples. */
+export function evaluateAdaptiveQuality(
+  state: AdaptiveQualityState,
+  sample: AdaptiveQualitySample,
+  userTarget: AdaptiveQualityTarget,
+): AdaptiveQualityDecision {
+  const isBad = sample.packetsLostDelta >= 15 || (
+    sample.rttMs != null && sample.rttMs >= 180 && sample.videoFps > 0
+    && sample.videoFps < Math.max(12, userTarget.fps * 0.65)
+  );
+  const isGood = sample.packetsLostDelta <= 2 && (sample.rttMs == null || sample.rttMs < 110);
+  const nextState = { level: state.level, badStreak: 0, goodStreak: 0 };
+  let direction: AdaptiveQualityDecision['direction'] = 'none';
+
+  if (isBad) {
+    const nextBad = state.badStreak + 1;
+    if (nextBad >= 2 && state.level < 2) {
+      nextState.level += 1;
+      direction = 'down';
+    } else {
+      nextState.badStreak = Math.min(nextBad, 2);
+    }
+  } else if (isGood && state.level > 0) {
+    const nextGood = state.goodStreak + 1;
+    if (nextGood >= 12) {
+      nextState.level -= 1;
+      direction = 'up';
+    } else {
+      nextState.goodStreak = nextGood;
+    }
+  }
+
+  return {
+    nextState,
+    changed: direction !== 'none',
+    direction,
+    target: computeAdaptiveTarget(userTarget, nextState.level),
+    isDegraded: nextState.level > 0,
+  };
+}

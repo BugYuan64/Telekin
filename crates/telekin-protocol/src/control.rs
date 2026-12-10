@@ -31,12 +31,31 @@ pub enum ClipboardSource {
     Client,
 }
 
+/// 远端 Windows 系统光标形态分类，供控制端同步原生 CSS 光标并避免双光标重影。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShapeKind {
+    Default,
+    Text,
+    Pointer,
+    Move,
+    Wait,
+    Progress,
+    Crosshair,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+    NotAllowed,
+    Hidden,
+}
+
 /// 运行时串流画质与设备参数调整请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamConfig {
-    /// 目标视频帧率（被控端会裁剪到 `5..=60` 合理区间）。
+    /// 目标视频帧率（被控端会裁剪到 `5..=120` 合理区间）。
     pub fps: u32,
-    /// 目标视频码率（kbps，被控端裁剪到 `300..=20000` 区间）。
+    /// 目标视频码率（kbps，被控端裁剪到 `300..=50000` 区间）。
     pub bitrate_kbps: u32,
     /// 切换目标显示器索引（省略则保持当前显示器）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,7 +74,9 @@ pub struct StreamConfig {
 pub enum PointerMessage {
     /// 鼠标移动到屏幕归一化坐标 `(x, y)`，范围 `0.0..=1.0`。
     MouseMove { x: f64, y: f64 },
-    /// 滚轮滚动增量（正值向下/向右，遵循浏览器 WheelEvent 方向并在被控端映射为 Win32 方向）。
+    /// 指针锁定模式下的鼠标相对像素位移增量 `(dx, dy)`（用于 3D/FPS 视角与无限拖动）。
+    MouseMoveRelative { dx: f64, dy: f64 },
+    /// 滚轮滚动增量（正值向下/向右，遵循标准像素增量并在被控端映射为 Win32 方向）。
     MouseWheel { delta_x: f64, delta_y: f64 },
 }
 
@@ -78,6 +99,16 @@ pub enum ControlMessage {
     ReleaseAllKeys,
     /// 一键发送组合快捷键（例如 `["ControlLeft", "KeyC"]`、`["MetaLeft", "KeyD"]`）。
     Shortcut { codes: Vec<String> },
+    /// 直接向远端系统注入 Unicode 文本（基于 Win32 `KEYEVENTF_UNICODE`，不覆盖远端剪贴板）。
+    TextInput { text: String },
+    /// 同步控制端与被控端的大小写/数字/滚动锁定键状态，防止中英文输入大小写颠倒。
+    LockKeysSync {
+        caps_lock: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+    },
+    /// 被控端推送当前 Windows 系统光标形态变化。
+    CursorShape { shape: CursorShapeKind },
     /// 双向剪贴板纯文本同步。
     ClipboardSync {
         text: String,
@@ -132,5 +163,37 @@ mod tests {
         let encoded = serde_json::to_string(&clip).expect("serialize");
         let decoded: ControlMessage = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(clip, decoded);
+
+        let rel = PointerMessage::MouseMoveRelative { dx: -12.5, dy: 7.25 };
+        let rel_decoded: PointerMessage =
+            serde_json::from_str(&serde_json::to_string(&rel).expect("serialize rel"))
+                .expect("deserialize rel");
+        assert_eq!(rel, rel_decoded);
+
+        let text = ControlMessage::TextInput {
+            text: "你好 Telekin!".to_string(),
+        };
+        let text_decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&text).expect("serialize text"))
+                .expect("deserialize text");
+        assert_eq!(text, text_decoded);
+
+        let locks = ControlMessage::LockKeysSync {
+            caps_lock: true,
+            num_lock: true,
+            scroll_lock: false,
+        };
+        let locks_decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&locks).expect("serialize locks"))
+                .expect("deserialize locks");
+        assert_eq!(locks, locks_decoded);
+
+        let cursor = ControlMessage::CursorShape {
+            shape: CursorShapeKind::Text,
+        };
+        let cursor_decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&cursor).expect("serialize cursor"))
+                .expect("deserialize cursor");
+        assert_eq!(cursor, cursor_decoded);
     }
 }

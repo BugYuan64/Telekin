@@ -196,7 +196,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               id="set-fps"
               type="number"
               min={5}
-              max={60}
+              max={120}
               className="input mono"
               value={draft.defaultFps}
               onChange={(e) => setDraft({ ...draft, defaultFps: Number(e.target.value) })}
@@ -211,7 +211,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               id="set-bitrate"
               type="number"
               min={300}
-              max={20000}
+              max={50000}
               step={100}
               className="input mono"
               value={draft.defaultBitrateKbps}

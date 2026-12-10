@@ -162,7 +162,7 @@ impl HostAgent<'_> {
             video_codecs: vec!["H264".to_string()],
             audio: config.audio_enabled,
             clipboard: config.clipboard_enabled,
-            max_fps: 60,
+            max_fps: crate::config::MAX_STREAM_FPS,
         };
 
         let auth_msg = if let Some(token) = config.access_token.clone().filter(|t| !t.is_empty()) {

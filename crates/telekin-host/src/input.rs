@@ -4,8 +4,10 @@
 //! - 将控制端归一化坐标 `(0.0..=1.0)` 精确映射到目标显示器在 Windows 虚拟桌面中的绝对坐标；
 //! - 将 Web 标准 `KeyboardEvent.code` 物理键码转换为 Win32 虚拟键码与硬件扫描码；
 //! - 跟踪仍按下的键鼠输入，供失焦释放请求、会话断开和注入器析构时清理；
+//! - 同步 Caps Lock、Num Lock 和 Scroll Lock 的开关状态；
 //! - 支持 `disabled` 观摩模式，并在切屏后按新的显示器坐标映射指针。
 //!
+//! 相对指针位移保留亚像素余量，Unicode 文本通过键盘事件输入。
 //! 使用 `telekin_protocol` 的键鼠数据和显示器描述，通过 Win32 `SendInput` 注入。
 //! DataChannel 的消息解析、输入路由和断连处理由 WebRTC 会话负责。
 
@@ -53,7 +55,10 @@ pub fn map_normalized_to_virtual_desktop(
     let norm_x = ((pixel_x - desktop.left as f64) / (desk_w - 1.0)).clamp(0.0, 1.0);
     let norm_y = ((pixel_y - desktop.top as f64) / (desk_h - 1.0)).clamp(0.0, 1.0);
 
-    ((norm_x * 65535.0).round() as i32, (norm_y * 65535.0).round() as i32)
+    (
+        (norm_x * 65535.0).round() as i32,
+        (norm_y * 65535.0).round() as i32,
+    )
 }
 
 /// 将 Web `KeyboardEvent.code` 映射为 Win32 虚拟键码、扫描码和扩展键标记。未知键码返回 `None`。
@@ -181,12 +186,29 @@ pub fn map_web_code_to_win_key(code: &str) -> Option<WinKeyMapping> {
     }
 }
 
+/// 按 Caps Lock、Num Lock、Scroll Lock 的顺序返回需要切换的物理键码。
+pub fn lock_key_toggles_needed(
+    current: (bool, bool, bool),
+    desired: (bool, bool, bool),
+) -> Vec<&'static str> {
+    [
+        ("CapsLock", current.0, desired.0),
+        ("NumLock", current.1, desired.1),
+        ("ScrollLock", current.2, desired.2),
+    ]
+    .into_iter()
+    .filter_map(|(code, current, desired)| (current != desired).then_some(code))
+    .collect()
+}
+
 /// 维护单个远程会话的目标显示器与仍按下的键鼠状态，供主动释放和析构清理。
 pub struct InputInjector {
     disabled: bool,
     active_monitor: MonitorInfo,
     pressed_keys: HashSet<String>,
     pressed_buttons: HashSet<u8>,
+    rel_rem_x: f64,
+    rel_rem_y: f64,
 }
 
 impl InputInjector {
@@ -197,6 +219,8 @@ impl InputInjector {
             active_monitor,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            rel_rem_x: 0.0,
+            rel_rem_y: 0.0,
         }
     }
 
@@ -214,6 +238,18 @@ impl InputInjector {
         let (abs_x, abs_y) =
             map_normalized_to_virtual_desktop(nx, ny, &self.active_monitor, desktop);
         platform::send_mouse_move(abs_x, abs_y);
+    }
+
+    /// 注入相对位移并保留小数余量，观摩模式或无效坐标直接跳过。
+    pub fn move_mouse_relative(&mut self, dx: f64, dy: f64) {
+        if self.disabled || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let step_x = accumulate_relative_delta(&mut self.rel_rem_x, dx);
+        let step_y = accumulate_relative_delta(&mut self.rel_rem_y, dy);
+        if step_x != 0 || step_y != 0 {
+            platform::send_mouse_move_relative(step_x, step_y);
+        }
     }
 
     /// 更新按键跟踪并注入按下或抬起事件。两个归一化坐标均给出时先移动再点击。
@@ -259,7 +295,8 @@ impl InputInjector {
         }
     }
 
-    /// 更新已知物理键的按下状态并注入事件，观摩模式和未知键码直接跳过。
+    /// 注入物理键事件，观摩模式和未知键码直接跳过。
+    /// 长按退格键、方向键等产生的每次按下均转发，集合只为 `release_all` 去重。
     pub fn key_event(&mut self, code: &str, pressed: bool) {
         if self.disabled {
             return;
@@ -273,6 +310,43 @@ impl InputInjector {
             self.pressed_keys.remove(code);
         }
         platform::send_key(mapping, pressed);
+    }
+
+    /// 在 Windows 上按下并释放状态不同的锁定键，观摩模式下跳过注入。
+    pub fn sync_lock_keys(&mut self, caps_lock: bool, num_lock: bool, scroll_lock: bool) {
+        if self.disabled {
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = (caps_lock, num_lock, scroll_lock);
+        #[cfg(windows)]
+        {
+            let current = platform::query_lock_key_states();
+            for code in lock_key_toggles_needed(current, (caps_lock, num_lock, scroll_lock)) {
+                if let Some(mapping) = map_web_code_to_win_key(code) {
+                    platform::send_key(mapping, true);
+                    platform::send_key(mapping, false);
+                }
+            }
+        }
+    }
+
+    /// 通过键盘事件输入至多 4096 个 UTF-16 单元，观摩模式和空文本直接跳过。
+    pub fn type_unicode_text(&mut self, text: &str) {
+        if self.disabled || text.is_empty() {
+            return;
+        }
+        for action in unicode_text_actions(text) {
+            match action {
+                TextAction::Unicode(unit) => platform::send_unicode_unit(unit),
+                TextAction::Key(key) => {
+                    if let Some(mapping) = map_web_code_to_win_key(key) {
+                        platform::send_key(mapping, true);
+                        platform::send_key(mapping, false);
+                    }
+                }
+            }
+        }
     }
 
     /// 过滤未知键码后依次按下组合键，再逆序释放，组合键使用独立的按下和释放序列。
@@ -297,6 +371,8 @@ impl InputInjector {
 
     /// 清空已按下的输入记录并补发抬起事件，防止控制端失焦或断连时卡键。观摩模式仅清空记录。
     pub fn release_all(&mut self) {
+        self.rel_rem_x = 0.0;
+        self.rel_rem_y = 0.0;
         if self.disabled {
             self.pressed_keys.clear();
             self.pressed_buttons.clear();
@@ -322,6 +398,58 @@ impl Drop for InputInjector {
     fn drop(&mut self) {
         self.release_all();
     }
+}
+
+/// 将有限位移限制在单轴 ±2000 像素，向零取整并积累未注入的部分。
+fn accumulate_relative_delta(remainder: &mut f64, delta: f64) -> i32 {
+    let total = *remainder + delta.clamp(-2000.0, 2000.0);
+    let step = total.trunc() as i32;
+    *remainder = total - f64::from(step);
+    step
+}
+
+/// 文本输入产生的 UTF-16 单元或完整的物理按键动作。
+#[derive(Debug, PartialEq, Eq)]
+enum TextAction {
+    Unicode(u16),
+    Key(&'static str),
+}
+
+/// 按原始 UTF-16 长度计数，合并 CRLF 并在字符边界截断，保留完整代理对。
+fn unicode_text_actions(text: &str) -> impl Iterator<Item = TextAction> + '_ {
+    let mut chars = text.chars().peekable();
+    let mut budget = 4096;
+    std::iter::from_fn(move || {
+        if budget == 0 {
+            return None;
+        }
+        let ch = chars.next()?;
+        let crlf = ch == '\r' && chars.peek() == Some(&'\n');
+        let len = ch.len_utf16() + usize::from(crlf);
+        if len > budget {
+            budget = 0;
+            return None;
+        }
+        budget -= len;
+        if crlf {
+            chars.next();
+        }
+        Some(match ch {
+            '\r' | '\n' => [Some(TextAction::Key("Enter")), None],
+            '\t' => [Some(TextAction::Key("Tab")), None],
+            ch if ch.is_control() => [None, None],
+            ch => {
+                let mut units = [0; 2];
+                let encoded = ch.encode_utf16(&mut units);
+                [
+                    Some(TextAction::Unicode(encoded[0])),
+                    encoded.get(1).copied().map(TextAction::Unicode),
+                ]
+            }
+        })
+    })
+    .flatten()
+    .flatten()
 }
 
 /// 将协议鼠标按键转换为可存入按下集合的固定 ID。
@@ -363,12 +491,12 @@ mod platform {
 
     use telekin_protocol::MouseButtonKind;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
-        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
-        MOUSEINPUT, SendInput, VIRTUAL_KEY,
+        GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+        MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -399,14 +527,24 @@ mod platform {
 
     /// 将绝对坐标按完整虚拟桌面范围提交给 `SendInput`，忽略 API 返回值。
     pub fn send_mouse_move(abs_x: i32, abs_y: i32) {
+        send_mouse_motion(abs_x, abs_y, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+    }
+
+    /// 提交相对位移，由 Windows 按相对鼠标事件处理。
+    pub fn send_mouse_move_relative(dx: i32, dy: i32) {
+        send_mouse_motion(dx, dy, MOUSE_EVENT_FLAGS(0));
+    }
+
+    /// 根据坐标标记提交绝对位置或相对位移，忽略 API 返回值。
+    fn send_mouse_motion(x: i32, y: i32, coordinate_flags: MOUSE_EVENT_FLAGS) {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: abs_x,
-                    dy: abs_y,
+                    dx: x,
+                    dy: y,
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwFlags: MOUSEEVENTF_MOVE | coordinate_flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -474,6 +612,32 @@ mod platform {
         }
     }
 
+    /// 一次提交 UTF-16 单元的按下与抬起事件，忽略 API 返回值。
+    pub fn send_unicode_unit(unit: u16) {
+        let inputs = [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        unsafe {
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// 读取 Caps Lock、Num Lock、Scroll Lock 的低位开关状态。
+    pub(super) fn query_lock_key_states() -> (bool, bool, bool) {
+        let [caps_lock, num_lock, scroll_lock] = [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL]
+            .map(|vk| unsafe { GetKeyState(i32::from(vk.0)) & 1 != 0 });
+        (caps_lock, num_lock, scroll_lock)
+    }
+
     /// 按 Win32 键映射设置扩展键和抬起标记并注入，忽略 API 返回值。
     pub fn send_key(mapping: WinKeyMapping, pressed: bool) {
         let mut flags = KEYBD_EVENT_FLAGS(0);
@@ -513,6 +677,10 @@ mod platform {
     }
     /// 在非 Windows 平台忽略指针移动。
     pub fn send_mouse_move(_abs_x: i32, _abs_y: i32) {}
+    /// 在非 Windows 平台忽略相对位移。
+    pub fn send_mouse_move_relative(_dx: i32, _dy: i32) {}
+    /// 在非 Windows 平台忽略 Unicode 输入。
+    pub fn send_unicode_unit(_unit: u16) {}
     /// 在非 Windows 平台忽略鼠标按键。
     pub fn send_mouse_button(_button: MouseButtonKind, _pressed: bool) {}
     /// 在非 Windows 平台忽略滚轮事件。
@@ -524,6 +692,33 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_key_toggles_include_only_mismatches() {
+        assert!(lock_key_toggles_needed((true, false, true), (true, false, true)).is_empty());
+        assert_eq!(
+            lock_key_toggles_needed((true, false, false), (false, false, true)),
+            ["CapsLock", "ScrollLock"]
+        );
+        assert_eq!(
+            lock_key_toggles_needed((false, true, false), (true, false, true)),
+            ["CapsLock", "NumLock", "ScrollLock"]
+        );
+    }
+
+    #[test]
+    fn maps_all_lock_keys() {
+        for (code, vk, scan, extended) in [
+            ("CapsLock", 0x14, 0x3A, false),
+            ("NumLock", 0x90, 0x45, true),
+            ("ScrollLock", 0x91, 0x46, false),
+        ] {
+            assert_eq!(
+                map_web_code_to_win_key(code),
+                Some(WinKeyMapping { vk, scan, extended })
+            );
+        }
+    }
 
     #[test]
     fn maps_single_and_multi_monitor_coordinates() {
@@ -542,7 +737,10 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        assert_eq!(map_normalized_to_virtual_desktop(0.0, 0.0, &primary, single_desk), (0, 0));
+        assert_eq!(
+            map_normalized_to_virtual_desktop(0.0, 0.0, &primary, single_desk),
+            (0, 0)
+        );
         assert_eq!(
             map_normalized_to_virtual_desktop(1.0, 1.0, &primary, single_desk),
             (65535, 65535)
@@ -567,6 +765,49 @@ mod tests {
         let (x0, y0) = map_normalized_to_virtual_desktop(0.0, 0.5, &left_monitor, dual_desk);
         assert_eq!(x0, 0);
         assert!((y0 - 32768).abs() <= 1);
+    }
+
+    #[test]
+    fn relative_mouse_accumulates_fractional_deltas() {
+        let mut remainder = 0.0;
+        assert_eq!(accumulate_relative_delta(&mut remainder, 0.75), 0);
+        assert_eq!(remainder, 0.75);
+        assert_eq!(accumulate_relative_delta(&mut remainder, 0.5), 1);
+        assert_eq!(remainder, 0.25);
+        assert_eq!(accumulate_relative_delta(&mut remainder, -1.5), -1);
+        assert_eq!(remainder, -0.25);
+        assert_eq!(accumulate_relative_delta(&mut remainder, -9000.0), -2000);
+        assert_eq!(remainder, -0.25);
+        assert_eq!(accumulate_relative_delta(&mut remainder, 9000.0), 1999);
+        assert_eq!(remainder, 0.75);
+    }
+
+    #[test]
+    fn unicode_text_splitting_handles_cjk_and_newlines() {
+        use TextAction::{Key, Unicode};
+
+        assert_eq!(
+            unicode_text_actions("中文\r\n😀\n\t！").collect::<Vec<_>>(),
+            [
+                Unicode(0x4e2d),
+                Unicode(0x6587),
+                Key("Enter"),
+                Unicode(0xd83d),
+                Unicode(0xde00),
+                Key("Enter"),
+                Key("Tab"),
+                Unicode(0xff01),
+            ]
+        );
+        assert_eq!(unicode_text_actions(&"中".repeat(4097)).count(), 4096);
+        assert_eq!(
+            unicode_text_actions(&("a".repeat(4095) + "😀")).count(),
+            4095
+        );
+        assert_eq!(
+            unicode_text_actions(&("a".repeat(4094) + "😀")).count(),
+            4096
+        );
     }
 
     #[test]

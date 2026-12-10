@@ -6,17 +6,18 @@
 //! - 驱动桌面采集 -> H.264 编码 -> RTP 推流，响应 RTCP PLI 与运行期画质/显示器热切换；
 //! - 驱动 WASAPI 系统音频 -> Opus 推流；
 //! - 解析 `pointer` / `control` 双 DataChannel，执行键鼠注入、双向剪贴板同步与遥测上报；
+//! - 同步控制端的锁定键状态，并通过控制通道上报主机光标形状；
 //! - 在会话结束时通知后台任务退出、关闭 PeerConnection，并释放仍按下的键鼠输入。
 //!
 //! 通过 Tokio 调度采集、编码和数据通道任务。上层信令负责账号认证、会话路由和重连。
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use telekin_protocol::{
-    CONTROL_CHANNEL_LABEL, ClipboardSource, ControlMessage, IceServerConfig, MonitorInfo,
-    POINTER_CHANNEL_LABEL, PointerMessage, SignalingMessage, StreamConfig,
+    CONTROL_CHANNEL_LABEL, ClipboardSource, ControlMessage, CursorShapeKind, IceServerConfig,
+    MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, SignalingMessage, StreamConfig,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -25,6 +26,7 @@ use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -43,7 +45,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use crate::audio::SystemAudioPipeline;
 use crate::capture::create_frame_source;
 use crate::clipboard::ClipboardBridge;
-use crate::config::HostConfig;
+use crate::config::{HostConfig, MAX_STREAM_BITRATE_KBPS, MAX_STREAM_FPS};
 use crate::encoder::{
     EncoderParams, H264EncoderPipe, ResolvedEncoder, compute_output_dimensions,
 };
@@ -57,6 +59,7 @@ struct LiveStreamState {
     max_width: u32,
     monitor_index: u32,
     audio_enabled: bool,
+    /// 视频参数发生变化或显式请求关键帧时递增，供视频管线判断是否重建。
     generation: u64,
 }
 
@@ -370,6 +373,9 @@ impl HostRtcSession {
                                 let mut guard = input_for_msg.lock().await;
                                 match parsed {
                                     PointerMessage::MouseMove { x, y } => guard.move_mouse(x, y),
+                                    PointerMessage::MouseMoveRelative { dx, dy } => {
+                                        guard.move_mouse_relative(dx, dy);
+                                    }
                                     PointerMessage::MouseWheel { delta_x, delta_y } => {
                                         guard.mouse_wheel(delta_x, delta_y);
                                     }
@@ -411,11 +417,23 @@ impl HostRtcSession {
                                     ControlMessage::KeyEvent { code, pressed } => {
                                         input_for_msg.lock().await.key_event(&code, pressed);
                                     }
+                                    ControlMessage::LockKeysSync {
+                                        caps_lock,
+                                        num_lock,
+                                        scroll_lock,
+                                    } => {
+                                        input_for_msg.lock().await.sync_lock_keys(
+                                            caps_lock, num_lock, scroll_lock,
+                                        );
+                                    }
                                     ControlMessage::ReleaseAllKeys => {
                                         input_for_msg.lock().await.release_all();
                                     }
                                     ControlMessage::Shortcut { codes } => {
                                         input_for_msg.lock().await.shortcut(&codes);
+                                    }
+                                    ControlMessage::TextInput { text } => {
+                                        input_for_msg.lock().await.type_unicode_text(&text);
                                     }
                                     ControlMessage::ClipboardSync { text, .. } => {
                                         if let Err(err) = clip_for_msg.apply_remote_text(&text) {
@@ -429,25 +447,36 @@ impl HostRtcSession {
                                         audio_enabled,
                                         max_width,
                                     }) => {
-                                        let next_fps = fps.clamp(5, 60);
-                                        let next_bitrate = bitrate_kbps.clamp(300, 20_000);
-                                        if let Some(mon_idx) = monitor_index {
-                                            let mon = select_monitor(&monitors_for_msg, mon_idx);
-                                            input_for_msg.lock().await.set_active_monitor(mon);
-                                        }
-                                        cfg_tx_for_msg.send_modify(|s| {
+                                        let next_fps = fps.clamp(5, MAX_STREAM_FPS);
+                                        let next_bitrate = bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS);
+                                        let monitor_index = monitor_index.map(|idx| {
+                                            select_monitor(&monitors_for_msg, idx)
+                                        });
+                                        let monitor_index = if let Some(monitor) = monitor_index {
+                                            let index = monitor.index;
+                                            input_for_msg.lock().await.set_active_monitor(monitor);
+                                            Some(index)
+                                        } else {
+                                            None
+                                        };
+                                        cfg_tx_for_msg.send_if_modified(|s| {
+                                            let next_monitor = monitor_index.unwrap_or(s.monitor_index);
+                                            let next_width = max_width.unwrap_or(s.max_width);
+                                            let next_audio = audio_enabled.unwrap_or(s.audio_enabled);
+                                            let video_changed = s.fps != next_fps
+                                                || s.bitrate_kbps != next_bitrate
+                                                || s.max_width != next_width
+                                                || s.monitor_index != next_monitor;
+                                            let audio_changed = s.audio_enabled != next_audio;
                                             s.fps = next_fps;
                                             s.bitrate_kbps = next_bitrate;
-                                            if let Some(idx) = monitor_index {
-                                                s.monitor_index = idx;
+                                            s.max_width = next_width;
+                                            s.monitor_index = next_monitor;
+                                            s.audio_enabled = next_audio;
+                                            if video_changed {
+                                                s.generation = s.generation.wrapping_add(1);
                                             }
-                                            if let Some(a) = audio_enabled {
-                                                s.audio_enabled = a;
-                                            }
-                                            if let Some(mw) = max_width {
-                                                s.max_width = mw;
-                                            }
-                                            s.generation = s.generation.wrapping_add(1);
+                                            video_changed || audio_changed
                                         });
                                     }
                                     ControlMessage::RequestKeyframe => {
@@ -463,7 +492,8 @@ impl HostRtcSession {
                                         }
                                     }
                                     ControlMessage::HostTelemetry { .. }
-                                    | ControlMessage::PongControl { .. } => {}
+                                    | ControlMessage::PongControl { .. }
+                                    | ControlMessage::CursorShape { .. } => {}
                                 }
                             })
                         }));
@@ -572,6 +602,46 @@ impl HostRtcSession {
                                 if let Ok(raw) = serde_json::to_string(&msg) {
                                     let _ = dc.send_text(raw).await;
                                 }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 9. 光标形状变化或控制通道更换时推送，发送失败则在下次轮询重试。
+        {
+            let test_pattern = config.test_pattern;
+            let mut sd_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(120));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_sent: Option<(CursorShapeKind, Weak<RTCDataChannel>)> = None;
+                loop {
+                    tokio::select! {
+                        changed = sd_rx.changed() => {
+                            if changed.is_err() || *sd_rx.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            let dc = control_dc_slot.lock().await.clone();
+                            let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) else {
+                                continue;
+                            };
+                            let shape = if test_pattern {
+                                CursorShapeKind::Default
+                            } else {
+                                crate::capture::detect_windows_cursor_shape()
+                            };
+                            if last_sent.as_ref().is_some_and(|(previous_shape, previous_dc)| {
+                                *previous_shape == shape
+                                    && previous_dc.upgrade().is_some_and(|previous_dc| Arc::ptr_eq(&previous_dc, &dc))
+                            }) {
+                                continue;
+                            }
+                            if let Ok(raw) = serde_json::to_string(&ControlMessage::CursorShape { shape })
+                                && dc.send_text(raw).await.is_ok()
+                            {
+                                last_sent = Some((shape, Arc::downgrade(&dc)));
                             }
                         }
                     }
@@ -756,9 +826,11 @@ async fn run_video_pipeline(
                         break;
                     }
                 }
-                _ = live_rx.changed() => {
-                    // 参数变化或收到 PLI 关键帧请求，结束当前代编码器并立刻重建
-                    break;
+                changed = live_rx.changed() => {
+                    // 音频开关共享此通知，只有视频配置代数变化才重建编码器。
+                    if changed.is_err() || live_rx.borrow_and_update().generation != state.generation {
+                        break;
+                    }
                 }
                 maybe_au = au_rx.recv() => {
                     let Some(au_bytes) = maybe_au else {

@@ -37,8 +37,8 @@ const encoderLabels: Record<HostEncoderPreference, string> = {
   x264: copy.encoderX264,
 };
 const qualityFields = [
-  { key: 'fps', label: copy.fpsLabel, min: 5, max: 60 },
-  { key: 'bitrateKbps', label: copy.bitrateLabel, min: 300, max: 20_000 },
+  { key: 'fps', label: copy.fpsLabel, min: 5, max: 120 },
+  { key: 'bitrateKbps', label: copy.bitrateLabel, min: 300, max: 50_000 },
   { key: 'maxWidth', label: copy.maxWidthLabel, min: 0, max: 0xffffffff },
 ] as const;
 
