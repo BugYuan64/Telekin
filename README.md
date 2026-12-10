@@ -2,9 +2,19 @@
 
 Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **WebRTC P2P 打洞（ICE / STUN / TURN）+ 邮箱账号设备自动绑定 + 同账号单设备控制与单被控端互斥独占** 架构，服务端与 Windows 被控端使用 Rust，网页控制端使用 React/TypeScript。
 
+## 客户端下载（GitHub Releases）
+
+可直接从 [Telekin Releases (v0.2.0)](https://github.com/BugYuan64/Telekin/releases/tag/v0.2.0) 单独下载各平台客户端安装包：
+
+| 平台 | 客户端形态 | 直接下载链接 |
+| --- | --- | --- |
+| **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [Telekin-v0.2.0-Windows-x64-setup.exe](https://github.com/BugYuan64/Telekin/releases/download/v0.2.0/Telekin-v0.2.0-Windows-x64-setup.exe) |
+| **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [Telekin-v0.2.0-Windows-x64.msi](https://github.com/BugYuan64/Telekin/releases/download/v0.2.0/Telekin-v0.2.0-Windows-x64.msi) |
+| **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [Telekin-v0.2.0-Android-universal.apk](https://github.com/BugYuan64/Telekin/releases/download/v0.2.0/Telekin-v0.2.0-Android-universal.apk) |
+
 ## 功能与演进阶段
 
-### 已实现（阶段一：网页版增强 MVP + 邮箱账号体系）
+### 已实现（阶段一 + 阶段二：Web 端 + Windows 控/被控一体桌面端 + Android App）
 - **Rust 共享协议 (`telekin-protocol`, v2)**：邮箱/密码与设备标识校验、令牌 SHA-256 摘要、账号资料与绑定设备摘要（含在线/离线、当前占用控制端名称与控制态）、WebRTC 双 DataChannel 控制帧及 `already_controlling` / `host_busy` 互斥错误码。
 - **Rust 信令与账号服务端 (`telekin-signaling`)**：
   - 基于 **Argon2id** 的邮箱注册、登录、会话令牌签发/过期校验/主动注销与登录失败滑动窗口限流；
@@ -18,9 +28,12 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
   - 邮箱注册与登录界面、登录态持久化与退出登录；
   - 本账号名下绑定设备目录（顶部状态概览 KPI、可折叠绑定命令指南与四态设备卡：本端控制中 / 已被其他控制端占用并锁定 / 在线可连 / 离线已绑定），支持一键连接、解绑设备、同端切机确认条与细腻的视图/卡片/弹窗交互动效；
   - PC 键鼠与手机直触/触控板双模式、系统音频播放、双向剪贴板面板、实时 RTT/FPS/分辨率/码率/ICE 路径 HUD、自定义 STUN/TURN、固定图标列可折叠/隐藏侧栏及亮暗双主题语义令牌编辑器。
+- **Tauri v2 跨端原生客户端 (`apps/web/src-tauri`)**：
+  - **Windows 控/被控一体桌面端**：进程内直接嵌入 `telekin-host`，登录后在「我的设备」顶部一键开启/停止本机被控服务（复用当前登录令牌，无需重复输入密码），支持系统托盘常驻、关闭主窗口最小化到托盘保持在线、硬件编码/显示器环境检测及防本机自连保护；
+  - **Android 手机控制端**：基于同一套 React 前端打包零 Windows 依赖的轻量原生壳，支持 ARM64 + ARMv7 通用签名 APK、WebRTC 音频与局域网/公网信令连接；
+  - **GitHub Actions 双端自动发布 (`.github/workflows/release.yml`)**：推送 `v*` 标签自动并行构建 Windows NSIS/MSI 与 Android 已签名 APK 并发布带独立下载链接的 GitHub Release。
 
 ### 规划中（尚未实现）
-- **阶段二**：基于 **Tauri v2** 复用 `apps/web` 与 `telekin-protocol` 打包 Windows 桌面控制端与 Android App 控制端。
 - **阶段三**：Windows Service 锁屏/UAC 接管、IddCx 虚拟显示器驱动、H.265/AV1 与 4:4:4 色度采样扩展。
 
 ## 实际目录结构
@@ -28,6 +41,7 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
 ```text
 Telekin/
 ├── .gitignore
+├── .github/workflows/release.yml
 ├── Cargo.toml
 ├── README.md
 ├── 项目最终架构.md
@@ -59,10 +73,16 @@ Telekin/
         ├── package.json
         ├── tsconfig.json
         ├── vite.config.ts
+        ├── src-tauri/
+        │   ├── Cargo.toml, build.rs, tauri.conf.json
+        │   ├── capabilities/default.json
+        │   ├── icons/ (Windows/macOS/Android/iOS 全套应用图标)
+        │   └── src/ (lib.rs, main.rs, host_service.rs, tray.rs)
         └── src/
             ├── App.tsx, main.tsx, vite-env.d.ts
             ├── __tests__/core.test.ts
             ├── copy/zhCN.ts
+            ├── desktop/tauriBridge.ts
             ├── protocol/messages.ts
             ├── rtc/ (authApi.ts, signalingClient.ts, remoteSession.ts)
             ├── theme/themeStore.ts
@@ -70,7 +90,7 @@ Telekin/
             └── components/
                 ├── auth/AuthView.tsx
                 ├── shell/AppShell.tsx
-                ├── devices/DevicesView.tsx
+                ├── devices/ (DevicesView.tsx, LocalHostPanel.tsx)
                 ├── remote/RemoteViewport.tsx
                 └── settings/SettingsView.tsx
 ```
