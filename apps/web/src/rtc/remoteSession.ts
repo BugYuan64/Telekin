@@ -1,0 +1,438 @@
+/**
+ * 浏览器侧 WebRTC 远程会话控制器。
+ *
+ * 职责：
+ * - 创建并管理 `RTCPeerConnection`，协商 H.264 视频轨、Opus 音频轨与双 DataChannel；
+ * - 缓存远端在 `setRemoteDescription` 前到达的 Trickle ICE 候选；
+ * - 周期采集 `getStats()`（FPS、分辨率、码率、丢包、RTT 与 ICE 路径类型 P2P/TURN）；
+ * - 提供键鼠、滚轮、快捷键、画质调节、关键帧请求和剪贴板同步发送方法。
+ */
+
+import { COPY } from '../copy/zhCN';
+import {
+  CONTROL_CHANNEL_LABEL,
+  POINTER_CHANNEL_LABEL,
+  clampNormalized,
+  type ControlMessage,
+  type HostTelemetry,
+  type IceServerConfig,
+  type MouseButtonKind,
+  type PointerMessage,
+  type StreamConfig,
+} from '../protocol/messages';
+
+export type IcePathKind = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
+
+export interface ConnectionStats {
+  connectionState: RTCPeerConnectionState;
+  iceState: RTCIceConnectionState;
+  icePath: IcePathKind;
+  rttMs: number | null;
+  videoFps: number;
+  videoWidth: number;
+  videoHeight: number;
+  bitrateKbps: number;
+  packetsLost: number;
+  hostTelemetry: HostTelemetry | null;
+}
+
+export interface RemoteSessionCallbacks {
+  onSendOffer: (sessionId: string, sdp: string) => void;
+  onSendIceCandidate: (
+    sessionId: string,
+    candidate: string,
+    sdpMid: string | null,
+    sdpMlineIndex: number | null,
+  ) => void;
+  onMediaStream: (stream: MediaStream) => void;
+  onStats: (stats: ConnectionStats) => void;
+  onClipboardFromHost: (text: string, seq: number) => void;
+  onDataChannelReady: () => void;
+  onConnectionClosed: (reason: string) => void;
+}
+
+/** 持有单个 RTC 连接，向调用方回传媒体、状态、剪贴板与信令事件。 */
+export class RemoteSessionController {
+  public readonly sessionId: string;
+  private readonly pc: RTCPeerConnection;
+  private readonly pointerChannel: RTCDataChannel;
+  private readonly controlChannel: RTCDataChannel;
+  private readonly remoteStream: MediaStream;
+  private readonly callbacks: RemoteSessionCallbacks;
+  private readonly pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+  private remoteDescriptionReady = false;
+  private statsTimer: number | null = null;
+  private lastVideoBytes = 0;
+  private lastStatsTimestamp = 0;
+  private lastHostTelemetry: HostTelemetry | null = null;
+  private controlRttMs: number | null = null;
+  private clipboardSeq = 0;
+  private disposed = false;
+
+  /** 根据会话 ID 和 ICE 配置创建接收端连接与双数据通道，初始化失败时抛出浏览器异常。 */
+  constructor(
+    sessionId: string,
+    iceServers: IceServerConfig[],
+    callbacks: RemoteSessionCallbacks,
+  ) {
+    this.sessionId = sessionId;
+    this.callbacks = callbacks;
+    this.remoteStream = new MediaStream();
+
+    this.pc = new RTCPeerConnection({
+      iceServers: iceServers.map((s) => ({
+        urls: s.urls,
+        username: s.username,
+        credential: s.credential,
+      })),
+    });
+
+    // 显式声明仅接收音视频轨，确保浏览器生成的 SDP Offer 携带视频与音频媒体行
+    this.pc.addTransceiver('video', { direction: 'recvonly' });
+    this.pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    // 指针通道采用无序零重传，保证高频率光标移动不被旧包队头阻塞
+    this.pointerChannel = this.pc.createDataChannel(POINTER_CHANNEL_LABEL, {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+
+    // 控制通道采用可靠有序传输，确保按键、点击、剪贴板与画质设置准确送达
+    this.controlChannel = this.pc.createDataChannel(CONTROL_CHANNEL_LABEL, {
+      ordered: true,
+    });
+
+    this.bindPeerEvents();
+    this.bindChannelEvents();
+  }
+
+  /** 创建并转发 SDP Offer，协商失败或 SDP 为空时拒绝 Promise。 */
+  public async startOffer(): Promise<void> {
+    const offer = await this.pc.createOffer();
+    await this.pc.setLocalDescription(offer);
+    if (!offer.sdp) {
+      throw new Error(COPY.remote.offerEmptyError);
+    }
+    this.callbacks.onSendOffer(this.sessionId, offer.sdp);
+    this.startStatsLoop();
+  }
+
+  /** 应用 SDP Answer 并补放候选，SDP 失败时拒绝 Promise，单条候选错误可忽略。 */
+  public async handleRemoteAnswer(sdp: string): Promise<void> {
+    if (this.disposed) return;
+    await this.pc.setRemoteDescription({ type: 'answer', sdp });
+    this.remoteDescriptionReady = true;
+    while (this.pendingRemoteCandidates.length > 0) {
+      const candidate = this.pendingRemoteCandidates.shift();
+      if (candidate) {
+        await this.pc.addIceCandidate(candidate).catch(() => undefined);
+      }
+    }
+  }
+
+  /** 接收远端 ICE 候选，在远端 SDP 就绪前暂存，并忽略无法应用的候选。 */
+  public async addRemoteIceCandidate(
+    candidate: string,
+    sdpMid?: string | null,
+    sdpMlineIndex?: number | null,
+  ): Promise<void> {
+    if (this.disposed || !candidate) return;
+    const init: RTCIceCandidateInit = {
+      candidate,
+      sdpMid: sdpMid ?? undefined,
+      sdpMLineIndex: sdpMlineIndex ?? undefined,
+    };
+    if (!this.remoteDescriptionReady) {
+      this.pendingRemoteCandidates.push(init);
+      return;
+    }
+    await this.pc.addIceCandidate(init).catch(() => undefined);
+  }
+
+  /** 发送归一化光标位置 `(0..1, 0..1)`。 */
+  public sendMouseMove(x: number, y: number): void {
+    this.sendPointer({
+      type: 'mouse_move',
+      x: clampNormalized(x),
+      y: clampNormalized(y),
+    });
+  }
+
+  /** 发送滚轮增量。 */
+  public sendMouseWheel(deltaX: number, deltaY: number): void {
+    this.sendPointer({
+      type: 'mouse_wheel',
+      delta_x: Number.isFinite(deltaX) ? deltaX : 0,
+      delta_y: Number.isFinite(deltaY) ? deltaY : 0,
+    });
+  }
+
+  /** 发送鼠标按键按下/抬起，可选附带坐标以保证触控点击先落点再触发。 */
+  public sendMouseButton(
+    button: MouseButtonKind,
+    pressed: boolean,
+    x?: number,
+    y?: number,
+  ): void {
+    this.sendControl({
+      type: 'mouse_button',
+      button,
+      pressed,
+      ...(typeof x === 'number' && typeof y === 'number'
+        ? { x: clampNormalized(x), y: clampNormalized(y) }
+        : {}),
+    });
+  }
+
+  /** 发送标准 `KeyboardEvent.code` 按键事件。 */
+  public sendKeyEvent(code: string, pressed: boolean): void {
+    if (!code) return;
+    this.sendControl({ type: 'key_event', code, pressed });
+  }
+
+  /** 通知被控端立即释放全部按住的按键。 */
+  public releaseAllKeys(): void {
+    this.sendControl({ type: 'release_all_keys' });
+  }
+
+  /** 发送组合快捷键。 */
+  public sendShortcut(codes: string[]): void {
+    if (codes.length === 0) return;
+    this.sendControl({ type: 'shortcut', codes });
+  }
+
+  /** 推送文本至被控端 Windows 剪贴板。 */
+  public sendClipboard(text: string): boolean {
+    this.clipboardSeq += 1;
+    return this.sendControl({
+      type: 'clipboard_sync',
+      text,
+      seq: this.clipboardSeq,
+      source: 'client',
+    });
+  }
+
+  /** 运行时调整被控端帧率、码率、分辨率上限、显示器或音频开关。 */
+  public updateStreamConfig(config: StreamConfig): boolean {
+    return this.sendControl({
+      type: 'stream_config',
+      ...config,
+    });
+  }
+
+  /** 主动请求被控端立即发送 H.264 关键帧。 */
+  public requestKeyframe(): boolean {
+    return this.sendControl({ type: 'request_keyframe' });
+  }
+
+  /** 释放连接与定时采集器。 */
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.releaseAllKeys();
+    if (this.statsTimer !== null) {
+      window.clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+    try {
+      this.pointerChannel.close();
+      this.controlChannel.close();
+      this.pc.close();
+    } catch {
+      // 忽略已关闭资源的清理异常
+    }
+  }
+
+  /** 通过低延迟通道发送指针帧，通道未就绪或缓冲积压时丢弃。 */
+  private sendPointer(message: PointerMessage): void {
+    if (this.disposed || this.pointerChannel.readyState !== 'open') return;
+    // 若发送缓冲区积压，丢弃旧指针帧，避免堆积引入输入延迟
+    if (this.pointerChannel.bufferedAmount > 8192) return;
+    this.pointerChannel.send(JSON.stringify(message));
+  }
+
+  /** 通过可靠通道排队发送控制帧，连接已释放或通道未就绪时返回 false。 */
+  private sendControl(message: ControlMessage): boolean {
+    if (this.disposed || this.controlChannel.readyState !== 'open') return false;
+    this.controlChannel.send(JSON.stringify(message));
+    return true;
+  }
+
+  /** 转发本地 ICE 候选、合并远端媒体轨，并报告终止状态。 */
+  private bindPeerEvents(): void {
+    this.pc.onicecandidate = (event) => {
+      if (this.disposed || !event.candidate || !event.candidate.candidate) return;
+      this.callbacks.onSendIceCandidate(
+        this.sessionId,
+        event.candidate.candidate,
+        event.candidate.sdpMid,
+        event.candidate.sdpMLineIndex,
+      );
+    };
+
+    this.pc.ontrack = (event) => {
+      if (this.disposed) return;
+      if (event.streams && event.streams[0]) {
+        event.streams[0].getTracks().forEach((track) => {
+          if (!this.remoteStream.getTrackById(track.id)) {
+            this.remoteStream.addTrack(track);
+          }
+        });
+      } else if (!this.remoteStream.getTrackById(event.track.id)) {
+        this.remoteStream.addTrack(event.track);
+      }
+      this.callbacks.onMediaStream(this.remoteStream);
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      if (this.disposed) return;
+      this.emitQuickStats();
+      if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
+        this.callbacks.onConnectionClosed(COPY.remote.rtcStateClosed(this.pc.connectionState));
+      }
+    };
+
+    this.pc.oniceconnectionstatechange = () => {
+      if (this.disposed) return;
+      this.emitQuickStats();
+    };
+  }
+
+  /** 控制通道就绪后请求关键帧，并接收剪贴板、遥测和心跳响应。 */
+  private bindChannelEvents(): void {
+    this.controlChannel.onopen = () => {
+      if (this.disposed) return;
+      this.callbacks.onDataChannelReady();
+      this.requestKeyframe();
+    };
+
+    this.controlChannel.onmessage = (event) => {
+      if (this.disposed || typeof event.data !== 'string') return;
+      try {
+        const msg = JSON.parse(event.data) as ControlMessage;
+        if (msg.type === 'clipboard_sync' && msg.source === 'host') {
+          this.callbacks.onClipboardFromHost(msg.text, msg.seq);
+        } else if (msg.type === 'host_telemetry') {
+          this.lastHostTelemetry = {
+            capture_fps: msg.capture_fps,
+            encode_fps: msg.encode_fps,
+            encoder: msg.encoder,
+            width: msg.width,
+            height: msg.height,
+            monitor_index: msg.monitor_index,
+            audio_active: msg.audio_active,
+            bitrate_kbps: msg.bitrate_kbps,
+          };
+        } else if (msg.type === 'pong_control') {
+          this.controlRttMs = Math.max(0, Date.now() - msg.ts_ms);
+        }
+      } catch {
+        // 忽略非法控制帧
+      }
+    };
+  }
+
+  /** 在状态变化时立即发布连接概况，等待下一轮采样补齐指标。 */
+  private emitQuickStats(): void {
+    this.callbacks.onStats({
+      connectionState: this.pc.connectionState,
+      iceState: this.pc.iceConnectionState,
+      icePath: 'unknown',
+      rttMs: this.controlRttMs,
+      videoFps: 0,
+      videoWidth: this.lastHostTelemetry?.width ?? 0,
+      videoHeight: this.lastHostTelemetry?.height ?? 0,
+      bitrateKbps: 0,
+      packetsLost: 0,
+      hostTelemetry: this.lastHostTelemetry,
+    });
+  }
+
+  /** 启动周期性统计与心跳采样，忽略单次 getStats 读取失败。 */
+  private startStatsLoop(): void {
+    if (this.statsTimer !== null) return;
+    this.statsTimer = window.setInterval(async () => {
+      if (this.disposed) return;
+      if (this.controlChannel.readyState === 'open') {
+        this.sendControl({ type: 'ping_control', ts_ms: Date.now() });
+      }
+      try {
+        const report = await this.pc.getStats();
+        let videoFps = 0;
+        let videoWidth = this.lastHostTelemetry?.width ?? 0;
+        let videoHeight = this.lastHostTelemetry?.height ?? 0;
+        let bitrateKbps = 0;
+        let packetsLost = 0;
+        let rttMs: number | null = this.controlRttMs;
+        let selectedPairId: string | null = null;
+        let localCandidateId: string | null = null;
+        const candidateTypes = new Map<string, string>();
+
+        report.forEach((stat) => {
+          if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+            if (typeof stat.framesPerSecond === 'number') {
+              videoFps = Math.round(stat.framesPerSecond);
+            }
+            if (typeof stat.frameWidth === 'number' && stat.frameWidth > 0) {
+              videoWidth = stat.frameWidth;
+            }
+            if (typeof stat.frameHeight === 'number' && stat.frameHeight > 0) {
+              videoHeight = stat.frameHeight;
+            }
+            if (typeof stat.packetsLost === 'number') {
+              packetsLost = Math.max(0, stat.packetsLost);
+            }
+            if (typeof stat.bytesReceived === 'number' && typeof stat.timestamp === 'number') {
+              if (this.lastStatsTimestamp > 0 && stat.timestamp > this.lastStatsTimestamp) {
+                const deltaBytes = Math.max(0, stat.bytesReceived - this.lastVideoBytes);
+                const deltaSec = (stat.timestamp - this.lastStatsTimestamp) / 1000;
+                bitrateKbps = Math.round((deltaBytes * 8) / 1000 / deltaSec);
+              }
+              this.lastVideoBytes = stat.bytesReceived;
+              this.lastStatsTimestamp = stat.timestamp;
+            }
+          } else if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') {
+            selectedPairId = stat.selectedCandidatePairId;
+          } else if (stat.type === 'local-candidate' && typeof stat.candidateType === 'string') {
+            candidateTypes.set(stat.id, stat.candidateType);
+          }
+        });
+
+        report.forEach((stat) => {
+          if (
+            stat.type === 'candidate-pair' &&
+            (stat.id === selectedPairId || (stat.nominated && stat.state === 'succeeded'))
+          ) {
+            if (typeof stat.currentRoundTripTime === 'number') {
+              rttMs = Math.round(stat.currentRoundTripTime * 1000);
+            }
+            if (typeof stat.localCandidateId === 'string') {
+              localCandidateId = stat.localCandidateId;
+            }
+          }
+        });
+
+        const rawType = localCandidateId ? candidateTypes.get(localCandidateId) : undefined;
+        const icePath: IcePathKind =
+          rawType === 'host' || rawType === 'srflx' || rawType === 'prflx' || rawType === 'relay'
+            ? rawType
+            : 'unknown';
+
+        this.callbacks.onStats({
+          connectionState: this.pc.connectionState,
+          iceState: this.pc.iceConnectionState,
+          icePath,
+          rttMs,
+          videoFps,
+          videoWidth,
+          videoHeight,
+          bitrateKbps,
+          packetsLost,
+          hostTelemetry: this.lastHostTelemetry,
+        });
+      } catch {
+        // 忽略瞬时统计读取失败
+      }
+    }, 1000);
+  }
+}

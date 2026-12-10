@@ -1,0 +1,30 @@
+# Rust / Cargo
+/target/
+**/target/
+Cargo.lock
+
+# Node / Web
+node_modules/
+**/node_modules/
+apps/web/dist/
+apps/web/.vite/
+*.tsbuildinfo
+
+# Local config & secrets (keep *.example.* templates tracked)
+*.local.toml
+*.local.json
+.env
+.env.*
+!.env.example
+
+# Logs & temporary artifacts
+*.log
+/tmp/
+/.tmp/
+/.codex-briefs/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

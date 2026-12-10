@@ -1,0 +1,391 @@
+//! Windows 被控端配置解析与本地会话令牌缓存模块。
+//!
+//! 职责：
+//! - 支持从 TOML 配置文件、环境变量与命令行参数加载信令地址、邮箱/密码或令牌、设备标识及音视频参数；
+//! - 校验 `host_id` 与邮箱格式，对帧率/码率进行安全区间裁剪；
+//! - 管理本地持久化会话令牌文件（首次邮箱登录成功后自动保存，后续重启无需重复输入密码）。
+//!
+//! `clap` 读取启动参数和环境变量，`serde` 处理 TOML 配置与 JSON 缓存。协议库提供标识校验，
+//! 令牌签发和失效处理由信令层驱动。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
+use telekin_protocol::{validate_email, validate_host_id};
+
+/// 视频硬件/软件编码器偏好。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderPreference {
+    /// 自动探测可用硬件编码器（AMF -> NVENC -> QSV -> MF -> libx264）。
+    #[default]
+    Auto,
+    /// AMD AMF 硬件 H.264 编码。
+    Amf,
+    /// NVIDIA NVENC 硬件 H.264 编码。
+    Nvenc,
+    /// Intel Quick Sync 硬件 H.264 编码。
+    Qsv,
+    /// Windows Media Foundation H.264 编码。
+    Mf,
+    /// 软件 libx264 极速零延迟编码。
+    X264,
+}
+
+/// 由 `clap` 解析的启动参数，支持为指定选项从环境变量取值。
+#[derive(Debug, Parser)]
+#[command(name = "telekin-host", about = "Telekin Windows Rust 远程桌面被控端（邮箱账号自动绑定）")]
+pub struct HostCli {
+    /// 可选 TOML 配置文件路径。
+    #[arg(short, long, env = "TELEKIN_HOST_CONFIG")]
+    pub config: Option<PathBuf>,
+    /// 信令服务 WebSocket 地址（例如 `wss://<SIGNALING_HOST>/ws`）。
+    #[arg(long, env = "TELEKIN_SIGNALING_URL")]
+    pub signaling_url: Option<String>,
+    /// 账号登录邮箱（登录后自动绑定本机至该账号）。
+    #[arg(long, env = "TELEKIN_EMAIL")]
+    pub email: Option<String>,
+    /// 账号登录密码（首次登录或令牌失效时使用）。
+    #[arg(long, env = "TELEKIN_PASSWORD")]
+    pub password: Option<String>,
+    /// 若邮箱尚未注册，是否在首次启动时自动注册该账号。
+    #[arg(long)]
+    pub register: bool,
+    /// 直接提供已签发的访问令牌（跳过邮箱密码登录）。
+    #[arg(long, env = "TELEKIN_ACCESS_TOKEN")]
+    pub token: Option<String>,
+    /// 本地令牌缓存文件路径（用于断线或重启后免密自动重连）。
+    #[arg(long, env = "TELEKIN_TOKEN_FILE")]
+    pub token_file: Option<PathBuf>,
+    /// 被控端唯一标识。
+    #[arg(long, env = "TELEKIN_HOST_ID")]
+    pub host_id: Option<String>,
+    /// 展示名称。
+    #[arg(long, env = "TELEKIN_DISPLAY_NAME")]
+    pub display_name: Option<String>,
+    /// 目标视频帧率（5~60）。
+    #[arg(long, env = "TELEKIN_FPS")]
+    pub fps: Option<u32>,
+    /// 目标码率（kbps，300~20000）。
+    #[arg(long, env = "TELEKIN_BITRATE_KBPS")]
+    pub bitrate_kbps: Option<u32>,
+    /// 最大输出宽度（0 表示原始分辨率）。
+    #[arg(long, env = "TELEKIN_MAX_WIDTH")]
+    pub max_width: Option<u32>,
+    /// 默认捕获显示器索引。
+    #[arg(long, env = "TELEKIN_MONITOR")]
+    pub monitor_index: Option<u32>,
+    /// 编码器偏好。
+    #[arg(long, value_enum, env = "TELEKIN_ENCODER")]
+    pub encoder: Option<EncoderPreference>,
+    /// 禁用系统音频回采。
+    #[arg(long)]
+    pub no_audio: bool,
+    /// 禁用剪贴板同步。
+    #[arg(long)]
+    pub no_clipboard: bool,
+    /// 禁用远程键鼠注入（仅观摩模式，常用于自动化测试）。
+    #[arg(long)]
+    pub disable_input: bool,
+    /// 使用内置合成动画测试画面替代物理屏采集（用于自动化联调测试）。
+    #[arg(long)]
+    pub test_pattern: bool,
+    /// FFmpeg 可执行路径。
+    #[arg(long, env = "TELEKIN_FFMPEG_PATH")]
+    pub ffmpeg_path: Option<String>,
+}
+
+/// 被控端 TOML 配置及启动后的生效值，供信令和媒体会话使用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    #[serde(default = "default_signaling_url")]
+    pub signaling_url: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub register_if_missing: bool,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default = "default_token_file")]
+    pub token_file: PathBuf,
+    #[serde(default = "default_host_id")]
+    pub host_id: String,
+    #[serde(default = "default_display_name")]
+    pub display_name: String,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_bitrate_kbps")]
+    pub bitrate_kbps: u32,
+    #[serde(default = "default_max_width")]
+    pub max_width: u32,
+    #[serde(default)]
+    pub monitor_index: u32,
+    #[serde(default)]
+    pub encoder: EncoderPreference,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    #[serde(default)]
+    pub disable_input: bool,
+    #[serde(default)]
+    pub test_pattern: bool,
+    #[serde(default = "default_ffmpeg_path")]
+    pub ffmpeg_path: String,
+}
+
+/// 持久化到 JSON 的登录会话缓存，通过信令服务地址和账号邮箱约束令牌复用范围。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedHostSession {
+    pub signaling_url: String,
+    pub email: String,
+    pub access_token: String,
+}
+
+fn default_signaling_url() -> String {
+    "ws://127.0.0.1:9000/ws".to_string()
+}
+
+/// 优先使用 Windows 用户应用数据目录，其次使用用户主目录，最后使用当前目录。
+fn default_token_file() -> PathBuf {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local_app).join("Telekin").join("host-session.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".telekin").join("host-session.json");
+    }
+    PathBuf::from("telekin-host-session.json")
+}
+
+/// 从机器名生成至多 48 字符的协议标识，缺少足够字符时使用内置标识。
+fn default_host_id() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "telekin-win".to_string());
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    if sanitized.len() >= 3 {
+        sanitized
+    } else {
+        "telekin-win".to_string()
+    }
+}
+
+/// 使用机器名作为展示名称，环境变量未提供时使用通用名称。
+fn default_display_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Windows Desktop".to_string())
+}
+
+fn default_fps() -> u32 {
+    30
+}
+
+fn default_bitrate_kbps() -> u32 {
+    4000
+}
+
+fn default_max_width() -> u32 {
+    1920
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ffmpeg_path() -> String {
+    "ffmpeg".to_string()
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            signaling_url: default_signaling_url(),
+            email: None,
+            password: None,
+            register_if_missing: false,
+            access_token: None,
+            token_file: default_token_file(),
+            host_id: default_host_id(),
+            display_name: default_display_name(),
+            fps: default_fps(),
+            bitrate_kbps: default_bitrate_kbps(),
+            max_width: default_max_width(),
+            monitor_index: 0,
+            encoder: EncoderPreference::Auto,
+            audio_enabled: true,
+            clipboard_enabled: true,
+            disable_input: false,
+            test_pattern: false,
+            ffmpeg_path: default_ffmpeg_path(),
+        }
+    }
+}
+
+impl HostConfig {
+    /// 以 TOML 或默认值为基础，合并 `clap` 解析的命令行和环境变量，再尝试与服务地址及邮箱匹配的缓存。
+    /// 校验邮箱、设备标识及登录凭据，裁剪帧率和码率，配置无效时返回错误。
+    pub fn load(cli: &HostCli) -> Result<Self, String> {
+        let mut cfg = if let Some(path) = &cli.config {
+            Self::from_file(path)?
+        } else {
+            Self::default()
+        };
+
+        if let Some(url) = &cli.signaling_url {
+            cfg.signaling_url = url.trim().to_string();
+        }
+        if let Some(email) = &cli.email {
+            cfg.email = Some(email.trim().to_string());
+        }
+        if let Some(password) = &cli.password {
+            cfg.password = Some(password.clone());
+        }
+        if cli.register {
+            cfg.register_if_missing = true;
+        }
+        if let Some(token) = &cli.token {
+            cfg.access_token = Some(token.trim().to_string());
+        }
+        if let Some(tf) = &cli.token_file {
+            cfg.token_file = tf.clone();
+        }
+        if let Some(id) = &cli.host_id {
+            cfg.host_id = id.trim().to_string();
+        }
+        if let Some(name) = &cli.display_name {
+            cfg.display_name = name.trim().to_string();
+        }
+        if let Some(fps) = cli.fps {
+            cfg.fps = fps;
+        }
+        if let Some(bitrate) = cli.bitrate_kbps {
+            cfg.bitrate_kbps = bitrate;
+        }
+        if let Some(max_width) = cli.max_width {
+            cfg.max_width = max_width;
+        }
+        if let Some(idx) = cli.monitor_index {
+            cfg.monitor_index = idx;
+        }
+        if let Some(enc) = cli.encoder {
+            cfg.encoder = enc;
+        }
+        if cli.no_audio {
+            cfg.audio_enabled = false;
+        }
+        if cli.no_clipboard {
+            cfg.clipboard_enabled = false;
+        }
+        if cli.disable_input {
+            cfg.disable_input = true;
+        }
+        if cli.test_pattern {
+            cfg.test_pattern = true;
+        }
+        if let Some(ffmpeg) = &cli.ffmpeg_path {
+            cfg.ffmpeg_path = ffmpeg.trim().to_string();
+        }
+
+        // 过滤模板占位符
+        if cfg.email.as_deref() == Some("<ACCOUNT_EMAIL>") {
+            cfg.email = None;
+        }
+        if cfg.password.as_deref() == Some("<ACCOUNT_PASSWORD>") {
+            cfg.password = None;
+        }
+        if let Some(email) = cfg.email.as_deref() {
+            cfg.email = Some(validate_email(email).map_err(|e| e.to_string())?);
+        }
+
+        // 若未显式传入令牌且未显式要求用新邮箱密码覆盖，尝试读取本地缓存会话令牌
+        if cfg.access_token.is_none()
+            && cfg.password.is_none()
+            && let Some(cached) = load_cached_session(&cfg.token_file)
+        {
+            let url_matches = cached.signaling_url == cfg.signaling_url;
+            let email_matches = cfg
+                .email
+                .as_deref()
+                .map(|e| e == cached.email)
+                .unwrap_or(true);
+            if url_matches && email_matches {
+                cfg.access_token = Some(cached.access_token);
+                if cfg.email.is_none() {
+                    cfg.email = Some(cached.email);
+                }
+            }
+        }
+
+        let has_token = cfg
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let has_email_pass = cfg.email.is_some()
+            && cfg
+                .password
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+
+        if !has_token && !has_email_pass {
+            return Err(
+                "缺少账号登录凭据：请提供 --email 与 --password（或设置 TELEKIN_EMAIL / TELEKIN_PASSWORD），首次登录成功后会自动缓存令牌免密重连"
+                    .to_string(),
+            );
+        }
+
+        validate_host_id(&cfg.host_id).map_err(|e| e.to_string())?;
+        cfg.fps = cfg.fps.clamp(5, 60);
+        cfg.bitrate_kbps = cfg.bitrate_kbps.clamp(300, 20_000);
+        if cfg.display_name.trim().is_empty() {
+            cfg.display_name = cfg.host_id.clone();
+        }
+
+        Ok(cfg)
+    }
+
+    /// 从 TOML 文件读取配置并应用字段默认值，返回包含路径的读取或解析错误。
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|err| format!("读取被控端配置 {} 失败: {}", path.display(), err))?;
+        toml::from_str(&content)
+            .map_err(|err| format!("解析被控端配置 {} 失败: {}", path.display(), err))
+    }
+}
+
+/// 读取 JSON 登录会话缓存，文件不可读或内容无效时返回 `None`。
+pub fn load_cached_session(path: &Path) -> Option<CachedHostSession> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CachedHostSession>(&raw).ok()
+}
+
+/// 创建缓存父目录并保存服务端签发的令牌，供后续重启重连。目录、序列化或写入失败时返回错误。
+pub fn save_cached_session(path: &Path, session: &CachedHostSession) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建令牌目录 {} 失败: {e}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(session)
+        .map_err(|e| format!("序列化令牌缓存失败: {e}"))?;
+    fs::write(path, body).map_err(|e| format!("写入令牌缓存 {} 失败: {e}", path.display()))?;
+    Ok(())
+}
+
+/// 尝试删除失效的令牌缓存，删除失败也允许信令层继续处理认证。
+pub fn clear_cached_session(path: &Path) {
+    let _ = fs::remove_file(path);
+}

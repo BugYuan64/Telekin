@@ -1,0 +1,57 @@
+# Telekin 服务端 Docker Compose 非秘密模板
+# 复制为 compose.yaml 并在同目录准备 ./config/signaling.toml（及可选 ./config/turnserver.conf）
+# 所有实际密钥与公网地址仅写入 VPS 本地私有配置（权限 0600），不入库。
+
+name: telekin
+
+services:
+  telekin-signaling:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.server
+    image: telekin-signaling:local
+    container_name: telekin-signaling
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      # 仅绑定宿主机回环口，由宿主机共享 Caddy 统一承接 HTTPS/WSS 流量
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - ./config/signaling.toml:/app/config/signaling.toml:ro
+      - ./data:/app/data:rw
+    environment:
+      RUST_LOG: telekin_signaling=info,tower_http=info
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 128
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # 可选：自建 coturn TURN 中继（用于手机 4G/5G 对称型 NAT 场景下的 P2P 兜底）
+  # 需在云防火墙开放 TCP/UDP 3478 及配置的 min-port..max-port UDP 端口段
+  # telekin-coturn:
+  #   image: coturn/coturn:4.6-alpine
+  #   container_name: telekin-coturn
+  #   restart: unless-stopped
+  #   user: "1000:1000"
+  #   network_mode: host
+  #   volumes:
+  #     - ./config/turnserver.conf:/etc/coturn/turnserver.conf:ro
+  #   tmpfs:
+  #     - /tmp:rw,noexec,nosuid,size=16m
+  #   command: ["-c", "/etc/coturn/turnserver.conf"]
+  #   cap_drop:
+  #     - ALL
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   read_only: true
+  #   pids_limit: 64
+  #   mem_limit: 64m

@@ -1,0 +1,14 @@
+//! Telekin Windows 被控端核心库入口。
+//!
+//! 提供配置、Windows 桌面采集、系统音频回采、键鼠注入和剪贴板同步，
+//! 通过 FFmpeg 编码并由 Tokio 和 `webrtc-rs` 驱动远程会话。
+//! `telekin_protocol` 定义信令和控制消息，可执行入口负责组装启动参数并驱动信令循环。
+
+pub mod audio;
+pub mod capture;
+pub mod clipboard;
+pub mod config;
+pub mod encoder;
+pub mod input;
+pub mod rtc;
+pub mod signaling;

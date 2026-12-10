@@ -1,0 +1,24 @@
+# Telekin 低内存 VPS 轻量生产镜像（基于本地交叉编译静态 musl 二进制 + 已构建前端产物）
+# 适用于内存受限的 VPS，避免在远端执行 Rust/Node 重度编译导致同机服务 OOM。
+
+FROM alpine:latest
+
+RUN addgroup -g 1000 -S telekin \
+    && adduser -u 1000 -S -G telekin -h /app -s /sbin/nologin telekin
+
+WORKDIR /app
+COPY bin/telekin-signaling /usr/local/bin/telekin-signaling
+COPY web/ /app/web/
+
+RUN chmod 0755 /usr/local/bin/telekin-signaling \
+    && mkdir -p /app/data \
+    && chown -R 1000:1000 /app
+
+USER 1000:1000
+
+EXPOSE 9000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=8s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:9000/api/health >/dev/null 2>&1 || exit 1
+
+ENTRYPOINT ["/usr/local/bin/telekin-signaling"]
+CMD ["--config", "/app/config/signaling.toml"]

@@ -1,0 +1,36 @@
+# Telekin Windows 被控端非秘密配置模板
+# 复制为 host.local.toml 并替换占位符后使用（*.local.toml 已在 .gitignore 中排除）
+
+# 信令服务 WebSocket 地址（公网部署推荐使用 wss://<SIGNALING_HOST>/ws）
+signaling_url = "wss://<SIGNALING_HOST>/ws"
+
+# 登录邮箱（登录成功后自动将本机绑定到该账号下，并缓存本地会话令牌供后续免密重连）
+email = "<ACCOUNT_EMAIL>"
+# 账号密码（建议通过环境变量 TELEKIN_PASSWORD 或命令行传入，避免长期明文留盘）
+password = "<ACCOUNT_PASSWORD>"
+
+# 被控端唯一标识（在同一账号下唯一标识该电脑，3~64 位字母、数字、- 或 _）
+host_id = "<HOST_ID>"
+
+# 控制端设备列表中显示的名称
+display_name = "My Windows Workstation"
+
+# 视频编码与画面参数
+fps = 30
+bitrate_kbps = 4000
+# 0 表示保持显示器原生分辨率；设置为 1920 可将 4K 屏幕等比缩放至 1080p 以降低移动网络带宽
+max_width = 1920
+monitor_index = 0
+
+# 编码器偏好: auto | amf | nvenc | qsv | mf | x264
+encoder = "auto"
+
+# 系统音频回采（WASAPI Loopback -> Opus）与双向剪贴板开关
+audio_enabled = true
+clipboard_enabled = true
+
+# FFmpeg 可执行路径（已加入系统 PATH 时保持默认即可）
+ffmpeg_path = "ffmpeg"
+
+# 调试开关：启用后发送合成动画测试画面，不捕获物理屏幕
+test_pattern = false

@@ -1,0 +1,875 @@
+//! Windows 被控端 WebRTC 会话引擎模块。
+//!
+//! 职责：
+//! - 使用纯 Rust `webrtc-rs` 构建 `RTCPeerConnection`，注册 H.264 视频轨与 Opus 音频轨；
+//! - 完成 SDP Offer/Answer 协商、Trickle ICE 候选收发（支持 STUN/TURN）；
+//! - 驱动桌面采集 -> H.264 编码 -> RTP 推流，响应 RTCP PLI 与运行期画质/显示器热切换；
+//! - 驱动 WASAPI 系统音频 -> Opus 推流；
+//! - 解析 `pointer` / `control` 双 DataChannel，执行键鼠注入、双向剪贴板同步与遥测上报；
+//! - 在会话结束时通知后台任务退出、关闭 PeerConnection，并释放仍按下的键鼠输入。
+//!
+//! 通过 Tokio 调度采集、编码和数据通道任务。上层信令负责账号认证、会话路由和重连。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use telekin_protocol::{
+    CONTROL_CHANNEL_LABEL, ClipboardSource, ControlMessage, IceServerConfig, MonitorInfo,
+    POINTER_CHANNEL_LABEL, PointerMessage, SignalingMessage, StreamConfig,
+};
+use tokio::sync::{Mutex, mpsc, watch};
+use tracing::{debug, info, warn};
+use webrtc::api::APIBuilder;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::media::Sample;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType};
+use webrtc::track::track_local::TrackLocal;
+use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+
+use crate::audio::SystemAudioPipeline;
+use crate::capture::create_frame_source;
+use crate::clipboard::ClipboardBridge;
+use crate::config::HostConfig;
+use crate::encoder::{
+    EncoderParams, H264EncoderPipe, ResolvedEncoder, compute_output_dimensions,
+};
+use crate::input::InputInjector;
+
+/// 运行期可热更新的串流参数。
+#[derive(Debug, Clone)]
+struct LiveStreamState {
+    fps: u32,
+    bitrate_kbps: u32,
+    max_width: u32,
+    monitor_index: u32,
+    audio_enabled: bool,
+    generation: u64,
+}
+
+/// 主机端实时遥测共享指标。
+struct TelemetryCounters {
+    capture_fps_x10: AtomicU32,
+    encode_fps_x10: AtomicU32,
+    out_width: AtomicU32,
+    out_height: AtomicU32,
+    monitor_index: AtomicU32,
+    bitrate_kbps: AtomicU32,
+    audio_active: AtomicBool,
+}
+
+impl TelemetryCounters {
+    /// 使用启动配置初始化遥测，帧率和输出尺寸由管线运行后填报。
+    fn new(cfg: &HostConfig) -> Self {
+        Self {
+            capture_fps_x10: AtomicU32::new(0),
+            encode_fps_x10: AtomicU32::new(0),
+            out_width: AtomicU32::new(0),
+            out_height: AtomicU32::new(0),
+            monitor_index: AtomicU32::new(cfg.monitor_index),
+            bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+            audio_active: AtomicBool::new(false),
+        }
+    }
+}
+
+/// 持有单个活跃会话的 PeerConnection、任务停止信号及共享输入状态。
+pub struct HostRtcSession {
+    /// 信令服务分配的会话标识，用于匹配 SDP、ICE 和结束通知。
+    pub session_id: String,
+    pc: Arc<RTCPeerConnection>,
+    shutdown_tx: watch::Sender<bool>,
+    input: Arc<Mutex<InputInjector>>,
+}
+
+impl HostRtcSession {
+    /// 使用下发的 ICE 服务器和本地配置创建 PeerConnection、H.264 与 Opus 轨道及后台任务。
+    /// 注册 ICE 回传和控制通道回调，初始化失败时返回出错阶段，供信令层通知控制端。
+    pub async fn start(
+        session_id: String,
+        ice_servers: Vec<IceServerConfig>,
+        config: HostConfig,
+        monitors: Vec<MonitorInfo>,
+        resolved_encoder: ResolvedEncoder,
+        signaling_tx: mpsc::Sender<SignalingMessage>,
+    ) -> Result<Self, String> {
+        let mut media_engine = MediaEngine::default();
+
+        let video_rtcp_feedback = vec![
+            RTCPFeedback {
+                typ: "goog-remb".to_owned(),
+                parameter: "".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "ccm".to_owned(),
+                parameter: "fir".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "pli".to_owned(),
+            },
+        ];
+
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line:
+                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                                .to_owned(),
+                        rtcp_feedback: video_rtcp_feedback,
+                    },
+                    payload_type: 102,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )
+            .map_err(|e| format!("注册 H.264 编解码器失败: {e}"))?;
+
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_OPUS.to_owned(),
+                        clock_rate: 48000,
+                        channels: 2,
+                        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                        rtcp_feedback: vec![],
+                    },
+                    payload_type: 111,
+                    ..Default::default()
+                },
+                RTPCodecType::Audio,
+            )
+            .map_err(|e| format!("注册 Opus 编解码器失败: {e}"))?;
+
+        let mut registry = Registry::new();
+        registry = register_default_interceptors(registry, &mut media_engine)
+            .map_err(|e| format!("注册 WebRTC 拦截器失败: {e}"))?;
+
+        let api = APIBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .build();
+
+        let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
+            .into_iter()
+            .map(|s| RTCIceServer {
+                urls: s.urls,
+                username: s.username.unwrap_or_default(),
+                credential: s.credential.unwrap_or_default(),
+            })
+            .collect();
+
+        let pc = Arc::new(
+            api.new_peer_connection(RTCConfiguration {
+                ice_servers: rtc_ice_servers,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("创建 RTCPeerConnection 失败: {e}"))?,
+        );
+
+        let video_track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_H264.to_owned(),
+                clock_rate: 90000,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_owned(),
+                ..Default::default()
+            },
+            "telekin-video".to_owned(),
+            "telekin-stream".to_owned(),
+        ));
+
+        let audio_track = Arc::new(TrackLocalStaticSample::new(
+            RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_OPUS.to_owned(),
+                clock_rate: 48000,
+                channels: 2,
+                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                ..Default::default()
+            },
+            "telekin-audio".to_owned(),
+            "telekin-stream".to_owned(),
+        ));
+
+        let video_sender = pc
+            .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .map_err(|e| format!("挂载视频轨失败: {e}"))?;
+        let audio_sender = pc
+            .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+            .await
+            .map_err(|e| format!("挂载音频轨失败: {e}"))?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let initial_monitor = select_monitor(&monitors, config.monitor_index);
+        let input = Arc::new(Mutex::new(InputInjector::new(
+            initial_monitor,
+            config.disable_input,
+        )));
+        let clipboard = ClipboardBridge::new(config.clipboard_enabled);
+        let counters = Arc::new(TelemetryCounters::new(&config));
+        let control_dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
+
+        let (stream_cfg_tx, stream_cfg_rx) = watch::channel(LiveStreamState {
+            fps: config.fps,
+            bitrate_kbps: config.bitrate_kbps,
+            max_width: config.max_width,
+            monitor_index: config.monitor_index,
+            audio_enabled: config.audio_enabled,
+            generation: 0,
+        });
+
+        // 1. 监听 Trickle ICE 本地候选并经信令转发给控制端
+        {
+            let sid = session_id.clone();
+            let sig_tx = signaling_tx.clone();
+            pc.on_ice_candidate(Box::new(move |candidate| {
+                let sid = sid.clone();
+                let sig_tx = sig_tx.clone();
+                Box::pin(async move {
+                    if let Some(c) = candidate
+                        && let Ok(json) = c.to_json()
+                    {
+                        let _ = sig_tx
+                            .try_send(SignalingMessage::RtcIceCandidate {
+                                session_id: sid,
+                                candidate: json.candidate,
+                                sdp_mid: json.sdp_mid,
+                                sdp_mline_index: json.sdp_mline_index,
+                            });
+                    }
+                })
+            }));
+        }
+
+        // 2. 断开时释放键鼠，失败或关闭时另行通知推流任务退出
+        {
+            let sid = session_id.clone();
+            let sd_tx = shutdown_tx.clone();
+            let input_ref = Arc::clone(&input);
+            pc.on_peer_connection_state_change(Box::new(move |state| {
+                let sid = sid.clone();
+                let sd_tx = sd_tx.clone();
+                let input_ref = Arc::clone(&input_ref);
+                Box::pin(async move {
+                    info!(session_id = %sid, state = ?state, "WebRTC 连接状态变更");
+                    if matches!(
+                        state,
+                        RTCPeerConnectionState::Failed
+                            | RTCPeerConnectionState::Closed
+                            | RTCPeerConnectionState::Disconnected
+                    ) {
+                        input_ref.lock().await.release_all();
+                        if matches!(
+                            state,
+                            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                        ) {
+                            let _ = sd_tx.send(true);
+                        }
+                    }
+                })
+            }));
+        }
+
+        // 3. 对 RTCP PLI/FIR 限频，触发管线重建以生成新关键帧
+        {
+            let mut rtcp_shutdown = shutdown_rx.clone();
+            let cfg_tx = stream_cfg_tx.clone();
+            tokio::spawn(async move {
+                let mut last_pli = Instant::now() - Duration::from_secs(5);
+                loop {
+                    tokio::select! {
+                        _ = rtcp_shutdown.changed() => {
+                            if *rtcp_shutdown.borrow() { break; }
+                        }
+                        res = video_sender.read_rtcp() => {
+                            let Ok((packets, _)) = res else { break; };
+                            let needs_idr = packets.iter().any(|p| {
+                                p.as_any().downcast_ref::<PictureLossIndication>().is_some()
+                                    || p.as_any().downcast_ref::<FullIntraRequest>().is_some()
+                            });
+                            if needs_idr && last_pli.elapsed() >= Duration::from_millis(800) {
+                                last_pli = Instant::now();
+                                debug!("收到控制端 RTCP PLI/FIR，触发关键帧刷新");
+                                cfg_tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 消费音频 RTCP 缓冲防止阻塞
+        {
+            let mut audio_rtcp_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = audio_rtcp_shutdown.changed() => {
+                            if *audio_rtcp_shutdown.borrow() { break; }
+                        }
+                        res = audio_sender.read_rtcp() => {
+                            if res.is_err() { break; }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. 绑定控制端创建的 `pointer` 与 `control` 双 DataChannel
+        {
+            let input_ref = Arc::clone(&input);
+            let clip_ref = clipboard.clone();
+            let cfg_tx = stream_cfg_tx.clone();
+            let monitors_ref = monitors.clone();
+            let dc_slot = Arc::clone(&control_dc_slot);
+
+            pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+                let label = dc.label().to_owned();
+                let input_ref = Arc::clone(&input_ref);
+                let clip_ref = clip_ref.clone();
+                let cfg_tx = cfg_tx.clone();
+                let monitors_ref = monitors_ref.clone();
+                let dc_slot = Arc::clone(&dc_slot);
+
+                Box::pin(async move {
+                    info!(channel = %label, "已接入控制端 DataChannel");
+                    if label == POINTER_CHANNEL_LABEL {
+                        let input_for_msg = Arc::clone(&input_ref);
+                        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                            let input_for_msg = Arc::clone(&input_for_msg);
+                            Box::pin(async move {
+                                let Ok(text) = std::str::from_utf8(&msg.data) else { return; };
+                                let Ok(parsed) = serde_json::from_str::<PointerMessage>(text) else {
+                                    return;
+                                };
+                                let mut guard = input_for_msg.lock().await;
+                                match parsed {
+                                    PointerMessage::MouseMove { x, y } => guard.move_mouse(x, y),
+                                    PointerMessage::MouseWheel { delta_x, delta_y } => {
+                                        guard.mouse_wheel(delta_x, delta_y);
+                                    }
+                                }
+                            })
+                        }));
+                    } else if label == CONTROL_CHANNEL_LABEL {
+                        *dc_slot.lock().await = Some(Arc::clone(&dc));
+                        let dc_for_reply = Arc::clone(&dc);
+                        let input_for_msg = Arc::clone(&input_ref);
+                        let clip_for_msg = clip_ref.clone();
+                        let cfg_tx_for_msg = cfg_tx.clone();
+                        let monitors_for_msg = monitors_ref.clone();
+
+                        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                            let dc_for_reply = Arc::clone(&dc_for_reply);
+                            let input_for_msg = Arc::clone(&input_for_msg);
+                            let clip_for_msg = clip_for_msg.clone();
+                            let cfg_tx_for_msg = cfg_tx_for_msg.clone();
+                            let monitors_for_msg = monitors_for_msg.clone();
+
+                            Box::pin(async move {
+                                let Ok(text) = std::str::from_utf8(&msg.data) else { return; };
+                                let Ok(parsed) = serde_json::from_str::<ControlMessage>(text) else {
+                                    return;
+                                };
+                                match parsed {
+                                    ControlMessage::MouseButton {
+                                        button,
+                                        pressed,
+                                        x,
+                                        y,
+                                    } => {
+                                        input_for_msg
+                                            .lock()
+                                            .await
+                                            .mouse_button(button, pressed, x, y);
+                                    }
+                                    ControlMessage::KeyEvent { code, pressed } => {
+                                        input_for_msg.lock().await.key_event(&code, pressed);
+                                    }
+                                    ControlMessage::ReleaseAllKeys => {
+                                        input_for_msg.lock().await.release_all();
+                                    }
+                                    ControlMessage::Shortcut { codes } => {
+                                        input_for_msg.lock().await.shortcut(&codes);
+                                    }
+                                    ControlMessage::ClipboardSync { text, .. } => {
+                                        if let Err(err) = clip_for_msg.apply_remote_text(&text) {
+                                            warn!(error = %err, "写入远程剪贴板失败");
+                                        }
+                                    }
+                                    ControlMessage::StreamConfig(StreamConfig {
+                                        fps,
+                                        bitrate_kbps,
+                                        monitor_index,
+                                        audio_enabled,
+                                        max_width,
+                                    }) => {
+                                        let next_fps = fps.clamp(5, 60);
+                                        let next_bitrate = bitrate_kbps.clamp(300, 20_000);
+                                        if let Some(mon_idx) = monitor_index {
+                                            let mon = select_monitor(&monitors_for_msg, mon_idx);
+                                            input_for_msg.lock().await.set_active_monitor(mon);
+                                        }
+                                        cfg_tx_for_msg.send_modify(|s| {
+                                            s.fps = next_fps;
+                                            s.bitrate_kbps = next_bitrate;
+                                            if let Some(idx) = monitor_index {
+                                                s.monitor_index = idx;
+                                            }
+                                            if let Some(a) = audio_enabled {
+                                                s.audio_enabled = a;
+                                            }
+                                            if let Some(mw) = max_width {
+                                                s.max_width = mw;
+                                            }
+                                            s.generation = s.generation.wrapping_add(1);
+                                        });
+                                    }
+                                    ControlMessage::RequestKeyframe => {
+                                        cfg_tx_for_msg.send_modify(|s| {
+                                            s.generation = s.generation.wrapping_add(1);
+                                        });
+                                    }
+                                    ControlMessage::PingControl { ts_ms } => {
+                                        if let Ok(raw) = serde_json::to_string(
+                                            &ControlMessage::PongControl { ts_ms },
+                                        ) {
+                                            let _ = dc_for_reply.send_text(raw).await;
+                                        }
+                                    }
+                                    ControlMessage::HostTelemetry { .. }
+                                    | ControlMessage::PongControl { .. } => {}
+                                }
+                            })
+                        }));
+                    }
+                })
+            }));
+        }
+
+        // 5. 启动桌面采集 + H.264 编码 + WebRTC 视频推流任务
+        {
+            let cfg_clone = config.clone();
+            let monitors_clone = monitors.clone();
+            let video_track_clone = Arc::clone(&video_track);
+            let counters_clone = Arc::clone(&counters);
+            let sd_rx = shutdown_rx.clone();
+            let live_rx = stream_cfg_rx.clone();
+            tokio::spawn(async move {
+                run_video_pipeline(
+                    cfg_clone,
+                    monitors_clone,
+                    resolved_encoder,
+                    video_track_clone,
+                    counters_clone,
+                    live_rx,
+                    sd_rx,
+                )
+                .await;
+            });
+        }
+
+        // 6. 启动 WASAPI Loopback + Opus 系统音频推流任务
+        {
+            let ffmpeg_path = config.ffmpeg_path.clone();
+            let audio_track_clone = Arc::clone(&audio_track);
+            let counters_clone = Arc::clone(&counters);
+            let live_rx = stream_cfg_rx.clone();
+            let sd_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                run_audio_pipeline(
+                    ffmpeg_path,
+                    audio_track_clone,
+                    counters_clone,
+                    live_rx,
+                    sd_rx,
+                )
+                .await;
+            });
+        }
+
+        // 7. 启动本地 Windows 剪贴板监听推送任务
+        if config.clipboard_enabled {
+            let clip_ref = clipboard.clone();
+            let dc_slot = Arc::clone(&control_dc_slot);
+            let mut sd_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                loop {
+                    tokio::select! {
+                        _ = sd_rx.changed() => {
+                            if *sd_rx.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            if let Some((seq, text)) = clip_ref.poll_local_change()
+                                && let Some(dc) = dc_slot.lock().await.clone()
+                            {
+                                let msg = ControlMessage::ClipboardSync {
+                                    text,
+                                    seq,
+                                    source: ClipboardSource::Host,
+                                };
+                                if let Ok(raw) = serde_json::to_string(&msg) {
+                                    let _ = dc.send_text(raw).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 8. 启动每秒主机遥测上报任务
+        {
+            let dc_slot = Arc::clone(&control_dc_slot);
+            let counters_clone = Arc::clone(&counters);
+            let encoder_name = resolved_encoder.label().to_string();
+            let mut sd_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tokio::select! {
+                        _ = sd_rx.changed() => {
+                            if *sd_rx.borrow() { break; }
+                        }
+                        _ = ticker.tick() => {
+                            if let Some(dc) = dc_slot.lock().await.clone() {
+                                let msg = ControlMessage::HostTelemetry {
+                                    capture_fps: counters_clone.capture_fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
+                                    encode_fps: counters_clone.encode_fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
+                                    encoder: encoder_name.clone(),
+                                    width: counters_clone.out_width.load(Ordering::Relaxed),
+                                    height: counters_clone.out_height.load(Ordering::Relaxed),
+                                    monitor_index: counters_clone.monitor_index.load(Ordering::Relaxed),
+                                    audio_active: counters_clone.audio_active.load(Ordering::Relaxed),
+                                    bitrate_kbps: counters_clone.bitrate_kbps.load(Ordering::Relaxed),
+                                };
+                                if let Ok(raw) = serde_json::to_string(&msg) {
+                                    let _ = dc.send_text(raw).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            session_id,
+            pc,
+            shutdown_tx,
+            input,
+        })
+    }
+
+    /// 设置远端 SDP Offer 并生成、应用本地 SDP Answer，成功后返回用于信令回传的 Answer 文本。
+    pub async fn accept_offer(&self, offer_sdp: String) -> Result<String, String> {
+        let offer = RTCSessionDescription::offer(offer_sdp)
+            .map_err(|e| format!("解析 SDP Offer 失败: {e}"))?;
+        self.pc
+            .set_remote_description(offer)
+            .await
+            .map_err(|e| format!("设置远端 SDP Offer 失败: {e}"))?;
+
+        let answer = self
+            .pc
+            .create_answer(None)
+            .await
+            .map_err(|e| format!("创建 SDP Answer 失败: {e}"))?;
+        let answer_sdp = answer.sdp.clone();
+        self.pc
+            .set_local_description(answer)
+            .await
+            .map_err(|e| format!("设置本地 SDP Answer 失败: {e}"))?;
+
+        Ok(answer_sdp)
+    }
+
+    /// 注入带可选媒体段标识的 Trickle ICE 候选。空候选直接跳过，PeerConnection 拒绝候选时返回错误。
+    pub async fn add_ice_candidate(
+        &self,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    ) -> Result<(), String> {
+        if candidate.is_empty() {
+            return Ok(());
+        }
+        self.pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment: None,
+            })
+            .await
+            .map_err(|e| format!("添加 ICE 候选失败: {e}"))
+    }
+
+    /// 广播停止信号，释放仍按下的键鼠，再尝试关闭 PeerConnection。
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.input.lock().await.release_all();
+        let _ = self.pc.close().await;
+    }
+}
+
+/// 在独占阻塞线程采集 BGRA 并写入 FFmpeg，异步将 Annex-B 访问单元写入 WebRTC 视频轨。
+/// 参数变化或关键帧请求触发编码链路重建。启动编码器失败时等待一秒再试，关闭时等待采集线程退出。
+async fn run_video_pipeline(
+    config: HostConfig,
+    monitors: Vec<MonitorInfo>,
+    resolved_encoder: ResolvedEncoder,
+    video_track: Arc<TrackLocalStaticSample>,
+    counters: Arc<TelemetryCounters>,
+    mut live_rx: watch::Receiver<LiveStreamState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    while !*shutdown_rx.borrow() {
+        let state = live_rx.borrow_and_update().clone();
+        let monitor = select_monitor(&monitors, state.monitor_index);
+        let (src_w, src_h) = (monitor.width, monitor.height);
+        let (out_w, out_h) = compute_output_dimensions(src_w, src_h, state.max_width);
+
+        counters.out_width.store(out_w, Ordering::Relaxed);
+        counters.out_height.store(out_h, Ordering::Relaxed);
+        counters
+            .monitor_index
+            .store(monitor.index, Ordering::Relaxed);
+        counters
+            .bitrate_kbps
+            .store(state.bitrate_kbps, Ordering::Relaxed);
+
+        let params = EncoderParams {
+            src_width: src_w,
+            src_height: src_h,
+            out_width: out_w,
+            out_height: out_h,
+            fps: state.fps,
+            bitrate_kbps: state.bitrate_kbps,
+        };
+
+        let (encoder_pipe, mut au_rx) =
+            match H264EncoderPipe::spawn(&config.ffmpeg_path, resolved_encoder, params) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warn!(error = %err, "启动 H.264 编码子管线失败，1 秒后重试");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+
+        let gen_stop = Arc::new(AtomicBool::new(false));
+        let capture_stop = Arc::clone(&gen_stop);
+        let capture_counters = Arc::clone(&counters);
+        let test_pattern = config.test_pattern;
+        let fps = state.fps;
+        let monitor_for_thread = monitor.clone();
+
+        // 桌面采集 + 喂帧在独立阻塞 OS 线程执行，确保 COM/D3D11/GDI 句柄线程亲和
+        let capture_handle = tokio::task::spawn_blocking(move || {
+            let mut pipe = encoder_pipe;
+            let mut capturer = match create_frame_source(&monitor_for_thread, test_pattern) {
+                Ok(c) => c,
+                Err(err) => {
+                    warn!(error = %err, "初始化屏幕采集器失败");
+                    return;
+                }
+            };
+            let interval = Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
+            let mut window_start = Instant::now();
+            let mut frames_in_window = 0u32;
+
+            while !capture_stop.load(Ordering::Relaxed) {
+                let tick_start = Instant::now();
+                match capturer.capture_frame() {
+                    Ok(frame) => {
+                        if frame.width != pipe.params().src_width
+                            || frame.height != pipe.params().src_height
+                        {
+                            warn!("检测到显示器分辨率变化，重建编码器");
+                            break;
+                        }
+                        if let Err(err) = pipe.write_frame(&frame.bgra) {
+                            debug!(error = %err, "编码器输入写入结束");
+                            break;
+                        }
+                        frames_in_window += 1;
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "捕获桌面帧失败");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+
+                let elapsed_win = window_start.elapsed();
+                if elapsed_win >= Duration::from_secs(1) {
+                    let measured =
+                        ((frames_in_window as f64 / elapsed_win.as_secs_f64()) * 10.0) as u32;
+                    capture_counters
+                        .capture_fps_x10
+                        .store(measured, Ordering::Relaxed);
+                    frames_in_window = 0;
+                    window_start = Instant::now();
+                }
+
+                let spent = tick_start.elapsed();
+                if spent < interval {
+                    std::thread::sleep(interval - spent);
+                }
+            }
+        });
+
+        let frame_duration = Duration::from_secs_f64(1.0 / (state.fps.max(1) as f64));
+        let mut enc_win_start = Instant::now();
+        let mut enc_frames = 0u32;
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = live_rx.changed() => {
+                    // 参数变化或收到 PLI 关键帧请求，结束当前代编码器并立刻重建
+                    break;
+                }
+                maybe_au = au_rx.recv() => {
+                    let Some(au_bytes) = maybe_au else {
+                        break;
+                    };
+                    if let Err(err) = video_track
+                        .write_sample(&Sample {
+                            data: au_bytes,
+                            duration: frame_duration,
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        debug!(error = %err, "写入 WebRTC 视频轨失败");
+                        break;
+                    }
+                    enc_frames += 1;
+                    let win_elapsed = enc_win_start.elapsed();
+                    if win_elapsed >= Duration::from_secs(1) {
+                        let measured = ((enc_frames as f64 / win_elapsed.as_secs_f64()) * 10.0) as u32;
+                        counters.encode_fps_x10.store(measured, Ordering::Relaxed);
+                        enc_frames = 0;
+                        enc_win_start = Instant::now();
+                    }
+                }
+            }
+        }
+
+        gen_stop.store(true, Ordering::SeqCst);
+        let _ = capture_handle.await;
+    }
+}
+
+/// 根据运行期音频开关维护 WASAPI/Opus 管线，将 20 毫秒裸包写入 WebRTC 音轨并更新遥测。
+/// 管线结束或写轨失败时重查开关和关闭状态，启动返回错误时延迟两秒重试。
+async fn run_audio_pipeline(
+    ffmpeg_path: String,
+    audio_track: Arc<TrackLocalStaticSample>,
+    counters: Arc<TelemetryCounters>,
+    mut live_rx: watch::Receiver<LiveStreamState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    while !*shutdown_rx.borrow() {
+        let enabled = live_rx.borrow_and_update().audio_enabled;
+        if !enabled {
+            counters.audio_active.store(false, Ordering::Relaxed);
+            tokio::select! {
+                _ = shutdown_rx.changed() => {}
+                _ = live_rx.changed() => {}
+            }
+            continue;
+        }
+
+        let (_pipeline, mut opus_rx) = match SystemAudioPipeline::start(ffmpeg_path.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(error = %err, "启动系统音频采集失败");
+                counters.audio_active.store(false, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        counters.audio_active.store(true, Ordering::Relaxed);
+
+        let opus_duration = Duration::from_millis(20);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() { break; }
+                }
+                _ = live_rx.changed() => {
+                    if !live_rx.borrow().audio_enabled {
+                        break;
+                    }
+                }
+                maybe_pkt = opus_rx.recv() => {
+                    let Some(pkt) = maybe_pkt else {
+                        break;
+                    };
+                    if let Err(err) = audio_track
+                        .write_sample(&Sample {
+                            data: pkt,
+                            duration: opus_duration,
+                            ..Default::default()
+                        })
+                        .await
+                    {
+                        debug!(error = %err, "写入 WebRTC 音频轨失败");
+                        break;
+                    }
+                }
+            }
+        }
+        counters.audio_active.store(false, Ordering::Relaxed);
+    }
+}
+
+/// 根据协议索引选择显示器，索引不存在时使用列表首项，列表为空时提供默认 1280×720 描述。
+fn select_monitor(monitors: &[MonitorInfo], index: u32) -> MonitorInfo {
+    monitors
+        .iter()
+        .find(|m| m.index == index)
+        .or_else(|| monitors.first())
+        .cloned()
+        .unwrap_or(MonitorInfo {
+            index: 0,
+            name: "Default".to_string(),
+            width: 1280,
+            height: 720,
+            left: 0,
+            top: 0,
+            primary: true,
+        })
+}

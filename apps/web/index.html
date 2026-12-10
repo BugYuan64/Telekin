@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>Telekin 远程桌面控制端</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c1118'/%3E%3Crect x='5' y='7' width='22' height='15' rx='3' fill='none' stroke='%2338bdf8' stroke-width='2.5'/%3E%3Cpath d='M12 26h8' stroke='%2338bdf8' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
+    <script>
+      // 首屏挂载前同步恢复有效主题与语义配色令牌，防止亮暗闪烁
+      (function () {
+        var STORAGE_KEY = 'telekin.theme.v1';
+        var DEFAULTS = {
+          light: {
+            bgCanvas: '#f3f5f8',
+            bgSurface: '#ffffff',
+            bgElevated: '#e9eef5',
+            textPrimary: '#0f172a',
+            textSecondary: '#475569',
+            borderSubtle: '#d5dde8',
+            accentPrimary: '#1d4ed8',
+            statusOk: '#0f9d58',
+            statusWarn: '#d97706',
+            statusDanger: '#dc2626',
+          },
+          dark: {
+            bgCanvas: '#0c1118',
+            bgSurface: '#131b26',
+            bgElevated: '#1b2636',
+            textPrimary: '#e6edf7',
+            textSecondary: '#94a3b8',
+            borderSubtle: '#263449',
+            accentPrimary: '#38bdf8',
+            statusOk: '#22c55e',
+            statusWarn: '#f59e0b',
+            statusDanger: '#f87171',
+          },
+        };
+        var VAR_MAP = {
+          bgCanvas: '--bg-canvas',
+          bgSurface: '--bg-surface',
+          bgElevated: '--bg-elevated',
+          textPrimary: '--text-primary',
+          textSecondary: '--text-secondary',
+          borderSubtle: '--border-subtle',
+          accentPrimary: '--accent-primary',
+          statusOk: '--status-ok',
+          statusWarn: '--status-warn',
+          statusDanger: '--status-danger',
+        };
+        var mode = 'dark';
+        var tokens = Object.assign({}, DEFAULTS.dark);
+        try {
+          var raw = window.localStorage.getItem(STORAGE_KEY);
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && (parsed.mode === 'light' || parsed.mode === 'dark')) {
+              mode = parsed.mode;
+            }
+            tokens = Object.assign({}, DEFAULTS[mode]);
+            var saved = parsed && parsed.themes && parsed.themes[mode];
+            if (saved && typeof saved === 'object') {
+              Object.keys(VAR_MAP).forEach(function (k) {
+                if (typeof saved[k] === 'string' && /^#[0-9a-fA-F]{6}$/.test(saved[k])) {
+                  tokens[k] = saved[k];
+                }
+              });
+            }
+          }
+        } catch (_e) {
+          mode = 'dark';
+          tokens = Object.assign({}, DEFAULTS.dark);
+        }
+        var root = document.documentElement;
+        root.setAttribute('data-theme', mode);
+        root.style.colorScheme = mode;
+        Object.keys(VAR_MAP).forEach(function (k) {
+          root.style.setProperty(VAR_MAP[k], tokens[k]);
+        });
+        // 同步写入派生对比色与阴影变量，确保首屏渲染前无闪烁
+        var hex = tokens.accentPrimary || '#38bdf8';
+        var toLin = function (c) {
+          var s = c / 255;
+          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+        };
+        var lum =
+          0.2126 * toLin(parseInt(hex.slice(1, 3), 16)) +
+          0.7152 * toLin(parseInt(hex.slice(3, 5), 16)) +
+          0.0722 * toLin(parseInt(hex.slice(5, 7), 16));
+        root.style.setProperty('--accent-foreground', lum > 0.36 ? '#09101d' : '#ffffff');
+        root.style.setProperty('--media-stage-bg', mode === 'dark' ? '#05070b' : '#0b1019');
+        root.style.setProperty(
+          '--shadow-tint',
+          mode === 'dark' ? 'rgba(0, 0, 0, 0.34)' : 'rgba(15, 23, 42, 0.14)'
+        );
+        root.style.setProperty(
+          '--scrim-backdrop',
+          mode === 'dark' ? 'rgba(0, 0, 0, 0.56)' : 'rgba(15, 23, 42, 0.38)'
+        );
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,46 @@
+# Telekin 信令服务 + 网页控制端多阶段生产镜像
+# 设计要点：
+# 1. 仅构建 apps/web 与 telekin-protocol / telekin-signaling（不包含 Windows 被控端 crates/telekin-host）
+# 2. 通过 CARGO_BUILD_JOBS=1 控制编译峰值内存，适配中小内存 VPS
+# 3. 运行时使用最小 Debian Slim 镜像并以非 root (1000:1000) 身份运行
+
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /src/apps/web
+COPY apps/web/package.json apps/web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY apps/web/ ./
+RUN npm run build
+
+FROM rust:1.88-slim-bookworm AS rust-builder
+WORKDIR /src
+
+# 生成仅包含协议与信令两个 crate 的服务端工作区清单，避免拉取 Windows 专用依赖
+RUN printf '[workspace]\nresolver = "2"\nmembers = [\n  "crates/telekin-protocol",\n  "crates/telekin-signaling",\n]\n\n[workspace.package]\nversion = "0.1.0"\nedition = "2024"\nlicense = "MIT"\n\n[workspace.dependencies]\nserde = { version = "1.0", features = ["derive"] }\nserde_json = "1.0"\nsha2 = "0.10"\nhex = "0.4"\nthiserror = "2.0"\ntokio = { version = "1.44", features = ["full"] }\ntracing = "0.1"\ntracing-subscriber = { version = "0.3", features = ["env-filter"] }\nuuid = { version = "1.16", features = ["v4"] }\nclap = { version = "4.5", features = ["derive", "env"] }\ntoml = "0.8"\nfutures-util = "0.3"\n' > Cargo.toml
+
+COPY crates/telekin-protocol ./crates/telekin-protocol
+COPY crates/telekin-signaling ./crates/telekin-signaling
+
+ENV CARGO_BUILD_JOBS=1
+RUN cargo build --release --bin telekin-signaling \
+    && strip target/release/telekin-signaling
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 telekin \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin telekin
+
+WORKDIR /app
+COPY --from=rust-builder /src/target/release/telekin-signaling /usr/local/bin/telekin-signaling
+COPY --from=web-builder /src/apps/web/dist /app/web
+
+RUN mkdir -p /app/data && chown -R 1000:1000 /app
+USER 1000:1000
+
+EXPOSE 9000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:9000/api/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/telekin-signaling"]
+CMD ["--config", "/app/config/signaling.toml"]

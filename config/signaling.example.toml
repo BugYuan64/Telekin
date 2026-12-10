@@ -1,0 +1,33 @@
+# Telekin 信令服务端非秘密配置模板
+# 复制为 signaling.local.toml 并替换占位符后使用（*.local.toml 已在 .gitignore 中排除）
+
+listen_addr = "0.0.0.0:9000"
+
+# 账号、令牌摘要与绑定设备持久化目录（Docker 中建议挂载独立卷并设为 0700）
+data_dir = "/app/data"
+
+# 可选：若将编译后的前端一并由信令服务托管，请取消注释并指向构建目录
+# static_dir = "apps/web/dist"
+
+# 单个邮箱在滑动窗口内允许的最大连续登录失败次数
+auth_max_failures = 5
+auth_window_secs = 60
+
+# 登录令牌有效期（天）
+token_ttl_days = 30
+
+# ICE (STUN / TURN) 服务器列表（仅向已登录账号下发，不对外公开）
+[[ice_servers]]
+urls = [
+    "stun:stun.l.google.com:19302",
+    "stun:stun.cloudflare.com:3478",
+]
+
+# 如需公网蜂窝网络稳定兜底，请取消注释并填入自建 TURN 服务器
+# [[ice_servers]]
+# urls = [
+#     "turn:<TURN_HOST>:3478?transport=udp",
+#     "turn:<TURN_HOST>:3478?transport=tcp",
+# ]
+# username = "<TURN_USERNAME>"
+# credential = "<TURN_CREDENTIAL>"

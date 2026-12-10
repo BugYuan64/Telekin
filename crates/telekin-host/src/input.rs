@@ -1,0 +1,584 @@
+//! Windows 键鼠输入注入与防卡键管理模块。
+//!
+//! 职责：
+//! - 将控制端归一化坐标 `(0.0..=1.0)` 精确映射到目标显示器在 Windows 虚拟桌面中的绝对坐标；
+//! - 将 Web 标准 `KeyboardEvent.code` 物理键码转换为 Win32 虚拟键码与硬件扫描码；
+//! - 跟踪仍按下的键鼠输入，供失焦释放请求、会话断开和注入器析构时清理；
+//! - 支持 `disabled` 观摩模式，并在切屏后按新的显示器坐标映射指针。
+//!
+//! 使用 `telekin_protocol` 的键鼠数据和显示器描述，通过 Win32 `SendInput` 注入。
+//! DataChannel 的消息解析、输入路由和断连处理由 WebRTC 会话负责。
+
+use std::collections::HashSet;
+
+use telekin_protocol::{MonitorInfo, MouseButtonKind, clamp_normalized_coord};
+
+/// 虚拟桌面边界矩形（多显示器环境下 `left`/`top` 可能为负数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDesktopBounds {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// 单个 Web `KeyboardEvent.code` 对应的 Win32 键盘映射。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinKeyMapping {
+    pub vk: u16,
+    pub scan: u16,
+    pub extended: bool,
+}
+
+/// 将目标显示器内的归一化坐标 `(nx, ny)` 映射为 Win32 `SendInput` 绝对虚拟桌面坐标 `[0, 65535]`。
+///
+/// 使用 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` 时，Win32 坐标系覆盖整个虚拟桌面矩形。
+pub fn map_normalized_to_virtual_desktop(
+    nx: f64,
+    ny: f64,
+    monitor: &MonitorInfo,
+    desktop: VirtualDesktopBounds,
+) -> (i32, i32) {
+    let cx = clamp_normalized_coord(nx);
+    let cy = clamp_normalized_coord(ny);
+
+    let mon_w = monitor.width.max(1) as f64;
+    let mon_h = monitor.height.max(1) as f64;
+    let pixel_x = monitor.left as f64 + cx * (mon_w - 1.0);
+    let pixel_y = monitor.top as f64 + cy * (mon_h - 1.0);
+
+    let desk_w = desktop.width.max(2) as f64;
+    let desk_h = desktop.height.max(2) as f64;
+
+    let norm_x = ((pixel_x - desktop.left as f64) / (desk_w - 1.0)).clamp(0.0, 1.0);
+    let norm_y = ((pixel_y - desktop.top as f64) / (desk_h - 1.0)).clamp(0.0, 1.0);
+
+    ((norm_x * 65535.0).round() as i32, (norm_y * 65535.0).round() as i32)
+}
+
+/// 将 Web `KeyboardEvent.code` 映射为 Win32 虚拟键码、扫描码和扩展键标记。未知键码返回 `None`。
+pub fn map_web_code_to_win_key(code: &str) -> Option<WinKeyMapping> {
+    let m = |vk: u16, scan: u16, extended: bool| Some(WinKeyMapping { vk, scan, extended });
+    match code {
+        // 字母键 A-Z
+        "KeyA" => m(0x41, 0x1E, false),
+        "KeyB" => m(0x42, 0x30, false),
+        "KeyC" => m(0x43, 0x2E, false),
+        "KeyD" => m(0x44, 0x20, false),
+        "KeyE" => m(0x45, 0x12, false),
+        "KeyF" => m(0x46, 0x21, false),
+        "KeyG" => m(0x47, 0x22, false),
+        "KeyH" => m(0x48, 0x23, false),
+        "KeyI" => m(0x49, 0x17, false),
+        "KeyJ" => m(0x4A, 0x24, false),
+        "KeyK" => m(0x4B, 0x25, false),
+        "KeyL" => m(0x4C, 0x26, false),
+        "KeyM" => m(0x4D, 0x32, false),
+        "KeyN" => m(0x4E, 0x31, false),
+        "KeyO" => m(0x4F, 0x18, false),
+        "KeyP" => m(0x50, 0x19, false),
+        "KeyQ" => m(0x51, 0x10, false),
+        "KeyR" => m(0x52, 0x13, false),
+        "KeyS" => m(0x53, 0x1F, false),
+        "KeyT" => m(0x54, 0x14, false),
+        "KeyU" => m(0x55, 0x16, false),
+        "KeyV" => m(0x56, 0x2F, false),
+        "KeyW" => m(0x57, 0x11, false),
+        "KeyX" => m(0x58, 0x2D, false),
+        "KeyY" => m(0x59, 0x15, false),
+        "KeyZ" => m(0x5A, 0x2C, false),
+
+        // 主键盘数字 0-9
+        "Digit1" => m(0x31, 0x02, false),
+        "Digit2" => m(0x32, 0x03, false),
+        "Digit3" => m(0x33, 0x04, false),
+        "Digit4" => m(0x34, 0x05, false),
+        "Digit5" => m(0x35, 0x06, false),
+        "Digit6" => m(0x36, 0x07, false),
+        "Digit7" => m(0x37, 0x08, false),
+        "Digit8" => m(0x38, 0x09, false),
+        "Digit9" => m(0x39, 0x0A, false),
+        "Digit0" => m(0x30, 0x0B, false),
+
+        // 功能键 F1-F12
+        "F1" => m(0x70, 0x3B, false),
+        "F2" => m(0x71, 0x3C, false),
+        "F3" => m(0x72, 0x3D, false),
+        "F4" => m(0x73, 0x3E, false),
+        "F5" => m(0x74, 0x3F, false),
+        "F6" => m(0x75, 0x40, false),
+        "F7" => m(0x76, 0x41, false),
+        "F8" => m(0x77, 0x42, false),
+        "F9" => m(0x78, 0x43, false),
+        "F10" => m(0x79, 0x44, false),
+        "F11" => m(0x7A, 0x57, false),
+        "F12" => m(0x7B, 0x58, false),
+
+        // 标点与编辑键
+        "Enter" => m(0x0D, 0x1C, false),
+        "Escape" => m(0x1B, 0x01, false),
+        "Backspace" => m(0x08, 0x0E, false),
+        "Tab" => m(0x09, 0x0F, false),
+        "Space" => m(0x20, 0x39, false),
+        "Minus" => m(0xBD, 0x0C, false),
+        "Equal" => m(0xBB, 0x0D, false),
+        "BracketLeft" => m(0xDB, 0x1A, false),
+        "BracketRight" => m(0xDD, 0x1B, false),
+        "Backslash" => m(0xDC, 0x2B, false),
+        "Semicolon" => m(0xBA, 0x27, false),
+        "Quote" => m(0xDE, 0x28, false),
+        "Backquote" => m(0xC0, 0x29, false),
+        "Comma" => m(0xBC, 0x33, false),
+        "Period" => m(0xBE, 0x34, false),
+        "Slash" => m(0xBF, 0x35, false),
+        "CapsLock" => m(0x14, 0x3A, false),
+        "PrintScreen" => m(0x2C, 0x37, true),
+        "ScrollLock" => m(0x91, 0x46, false),
+        "Pause" => m(0x13, 0x45, false),
+
+        // 导航与方向键（扩展扫描码）
+        "Insert" => m(0x2D, 0x52, true),
+        "Delete" => m(0x2E, 0x53, true),
+        "Home" => m(0x24, 0x47, true),
+        "End" => m(0x23, 0x4F, true),
+        "PageUp" => m(0x21, 0x49, true),
+        "PageDown" => m(0x22, 0x51, true),
+        "ArrowRight" => m(0x27, 0x4D, true),
+        "ArrowLeft" => m(0x25, 0x4B, true),
+        "ArrowDown" => m(0x28, 0x50, true),
+        "ArrowUp" => m(0x26, 0x48, true),
+
+        // 修饰键
+        "ControlLeft" => m(0xA2, 0x1D, false),
+        "ControlRight" => m(0xA3, 0x1D, true),
+        "ShiftLeft" => m(0xA0, 0x2A, false),
+        "ShiftRight" => m(0xA1, 0x36, false),
+        "AltLeft" => m(0xA4, 0x38, false),
+        "AltRight" => m(0xA5, 0x38, true),
+        "MetaLeft" => m(0x5B, 0x5B, true),
+        "MetaRight" => m(0x5C, 0x5C, true),
+        "ContextMenu" => m(0x5D, 0x5D, true),
+
+        // 数字小键盘
+        "NumLock" => m(0x90, 0x45, true),
+        "NumpadDivide" => m(0x6F, 0x35, true),
+        "NumpadMultiply" => m(0x6A, 0x37, false),
+        "NumpadSubtract" => m(0x6D, 0x4A, false),
+        "NumpadAdd" => m(0x6B, 0x4E, false),
+        "NumpadEnter" => m(0x0D, 0x1C, true),
+        "NumpadDecimal" => m(0x6E, 0x53, false),
+        "Numpad0" => m(0x60, 0x52, false),
+        "Numpad1" => m(0x61, 0x4F, false),
+        "Numpad2" => m(0x62, 0x50, false),
+        "Numpad3" => m(0x63, 0x51, false),
+        "Numpad4" => m(0x64, 0x4B, false),
+        "Numpad5" => m(0x65, 0x4C, false),
+        "Numpad6" => m(0x66, 0x4D, false),
+        "Numpad7" => m(0x67, 0x47, false),
+        "Numpad8" => m(0x68, 0x48, false),
+        "Numpad9" => m(0x69, 0x49, false),
+        _ => None,
+    }
+}
+
+/// 维护单个远程会话的目标显示器与仍按下的键鼠状态，供主动释放和析构清理。
+pub struct InputInjector {
+    disabled: bool,
+    active_monitor: MonitorInfo,
+    pressed_keys: HashSet<String>,
+    pressed_buttons: HashSet<u8>,
+}
+
+impl InputInjector {
+    /// 创建绑定到指定显示器的输入注入器，`disabled` 启用观摩模式。
+    pub fn new(active_monitor: MonitorInfo, disabled: bool) -> Self {
+        Self {
+            disabled,
+            active_monitor,
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+        }
+    }
+
+    /// 更新后续指针事件使用的活动显示器。
+    pub fn set_active_monitor(&mut self, monitor: MonitorInfo) {
+        self.active_monitor = monitor;
+    }
+
+    /// 将目标屏的归一化位置 `(nx, ny)` 映射到虚拟桌面并移动光标，观摩模式下跳过注入。
+    pub fn move_mouse(&mut self, nx: f64, ny: f64) {
+        if self.disabled {
+            return;
+        }
+        let desktop = current_virtual_desktop_bounds(&self.active_monitor);
+        let (abs_x, abs_y) =
+            map_normalized_to_virtual_desktop(nx, ny, &self.active_monitor, desktop);
+        platform::send_mouse_move(abs_x, abs_y);
+    }
+
+    /// 更新按键跟踪并注入按下或抬起事件。两个归一化坐标均给出时先移动再点击。
+    pub fn mouse_button(
+        &mut self,
+        button: MouseButtonKind,
+        pressed: bool,
+        nx: Option<f64>,
+        ny: Option<f64>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        if let (Some(x), Some(y)) = (nx, ny) {
+            self.move_mouse(x, y);
+        }
+        let id = button_id(button);
+        if pressed {
+            self.pressed_buttons.insert(id);
+        } else {
+            self.pressed_buttons.remove(&id);
+        }
+        platform::send_mouse_button(button, pressed);
+    }
+
+    /// 将浏览器滚动增量裁剪并转换为 Win32 滚轮事件，其中垂直轴方向取反。
+    pub fn mouse_wheel(&mut self, delta_x: f64, delta_y: f64) {
+        if self.disabled {
+            return;
+        }
+        if delta_y.abs() > 0.01 {
+            // 浏览器向下滚为正，Win32 WHEEL_DELTA 向上滚为正，需取反
+            let amount = (-delta_y.clamp(-1200.0, 1200.0)).round() as i32;
+            if amount != 0 {
+                platform::send_mouse_wheel(false, amount);
+            }
+        }
+        if delta_x.abs() > 0.01 {
+            let amount = delta_x.clamp(-1200.0, 1200.0).round() as i32;
+            if amount != 0 {
+                platform::send_mouse_wheel(true, amount);
+            }
+        }
+    }
+
+    /// 更新已知物理键的按下状态并注入事件，观摩模式和未知键码直接跳过。
+    pub fn key_event(&mut self, code: &str, pressed: bool) {
+        if self.disabled {
+            return;
+        }
+        let Some(mapping) = map_web_code_to_win_key(code) else {
+            return;
+        };
+        if pressed {
+            self.pressed_keys.insert(code.to_string());
+        } else {
+            self.pressed_keys.remove(code);
+        }
+        platform::send_key(mapping, pressed);
+    }
+
+    /// 过滤未知键码后依次按下组合键，再逆序释放，组合键使用独立的按下和释放序列。
+    pub fn shortcut(&mut self, codes: &[String]) {
+        if self.disabled || codes.is_empty() {
+            return;
+        }
+        let mappings: Vec<WinKeyMapping> = codes
+            .iter()
+            .filter_map(|c| map_web_code_to_win_key(c))
+            .collect();
+        if mappings.is_empty() {
+            return;
+        }
+        for m in &mappings {
+            platform::send_key(*m, true);
+        }
+        for m in mappings.iter().rev() {
+            platform::send_key(*m, false);
+        }
+    }
+
+    /// 清空已按下的输入记录并补发抬起事件，防止控制端失焦或断连时卡键。观摩模式仅清空记录。
+    pub fn release_all(&mut self) {
+        if self.disabled {
+            self.pressed_keys.clear();
+            self.pressed_buttons.clear();
+            return;
+        }
+        let keys: Vec<String> = self.pressed_keys.drain().collect();
+        for code in keys {
+            if let Some(mapping) = map_web_code_to_win_key(&code) {
+                platform::send_key(mapping, false);
+            }
+        }
+        let buttons: Vec<u8> = self.pressed_buttons.drain().collect();
+        for id in buttons {
+            if let Some(btn) = button_from_id(id) {
+                platform::send_mouse_button(btn, false);
+            }
+        }
+    }
+}
+
+impl Drop for InputInjector {
+    /// 在会话丢弃注入器时补发仍按下输入的抬起事件。
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// 将协议鼠标按键转换为可存入按下集合的固定 ID。
+fn button_id(button: MouseButtonKind) -> u8 {
+    match button {
+        MouseButtonKind::Left => 0,
+        MouseButtonKind::Right => 1,
+        MouseButtonKind::Middle => 2,
+        MouseButtonKind::Back => 3,
+        MouseButtonKind::Forward => 4,
+    }
+}
+
+/// 将按下集合中的 ID 还原成用于释放的协议按键，未知 ID 返回 `None`。
+fn button_from_id(id: u8) -> Option<MouseButtonKind> {
+    match id {
+        0 => Some(MouseButtonKind::Left),
+        1 => Some(MouseButtonKind::Right),
+        2 => Some(MouseButtonKind::Middle),
+        3 => Some(MouseButtonKind::Back),
+        4 => Some(MouseButtonKind::Forward),
+        _ => None,
+    }
+}
+
+/// 获取系统虚拟桌面边界，无法获取时按目标显示器矩形映射。
+fn current_virtual_desktop_bounds(fallback: &MonitorInfo) -> VirtualDesktopBounds {
+    platform::virtual_desktop_bounds().unwrap_or(VirtualDesktopBounds {
+        left: fallback.left,
+        top: fallback.top,
+        width: fallback.width as i32,
+        height: fallback.height as i32,
+    })
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::mem::size_of;
+
+    use telekin_protocol::MouseButtonKind;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+        MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    use super::{VirtualDesktopBounds, WinKeyMapping};
+
+    /// 从 Win32 系统指标取得虚拟桌面的物理像素边界，尺寸无效时返回 `None`。
+    pub fn virtual_desktop_bounds() -> Option<VirtualDesktopBounds> {
+        unsafe {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width > 0 && height > 0 {
+                Some(VirtualDesktopBounds {
+                    left,
+                    top,
+                    width,
+                    height,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    /// 将绝对坐标按完整虚拟桌面范围提交给 `SendInput`，忽略 API 返回值。
+    pub fn send_mouse_move(abs_x: i32, abs_y: i32) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: abs_x,
+                    dy: abs_y,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// 注入鼠标按键，侧键通过 `mouseData` 区分前进与后退，忽略 API 返回值。
+    pub fn send_mouse_button(button: MouseButtonKind, pressed: bool) {
+        let (flags, mouse_data): (MOUSE_EVENT_FLAGS, u32) = match (button, pressed) {
+            (MouseButtonKind::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+            (MouseButtonKind::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
+            (MouseButtonKind::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+            (MouseButtonKind::Right, false) => (MOUSEEVENTF_RIGHTUP, 0),
+            (MouseButtonKind::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            (MouseButtonKind::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+            (MouseButtonKind::Back, true) => (MOUSEEVENTF_XDOWN, 0x0001),
+            (MouseButtonKind::Back, false) => (MOUSEEVENTF_XUP, 0x0001),
+            (MouseButtonKind::Forward, true) => (MOUSEEVENTF_XDOWN, 0x0002),
+            (MouseButtonKind::Forward, false) => (MOUSEEVENTF_XUP, 0x0002),
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// 按指定轴提交有符号滚动量，保留 `mouseData` 中的符号位并忽略 API 返回值。
+    pub fn send_mouse_wheel(horizontal: bool, amount: i32) {
+        let flags = if horizontal {
+            MOUSEEVENTF_HWHEEL
+        } else {
+            MOUSEEVENTF_WHEEL
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: amount as u32,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// 按 Win32 键映射设置扩展键和抬起标记并注入，忽略 API 返回值。
+    pub fn send_key(mapping: WinKeyMapping, pressed: bool) {
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if mapping.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(mapping.vk),
+                    wScan: mapping.scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use telekin_protocol::MouseButtonKind;
+
+    use super::{VirtualDesktopBounds, WinKeyMapping};
+
+    /// 在非 Windows 平台返回 `None`，由调用方使用目标显示器矩形。
+    pub fn virtual_desktop_bounds() -> Option<VirtualDesktopBounds> {
+        None
+    }
+    /// 在非 Windows 平台忽略指针移动。
+    pub fn send_mouse_move(_abs_x: i32, _abs_y: i32) {}
+    /// 在非 Windows 平台忽略鼠标按键。
+    pub fn send_mouse_button(_button: MouseButtonKind, _pressed: bool) {}
+    /// 在非 Windows 平台忽略滚轮事件。
+    pub fn send_mouse_wheel(_horizontal: bool, _amount: i32) {}
+    /// 在非 Windows 平台忽略键盘事件。
+    pub fn send_key(_mapping: WinKeyMapping, _pressed: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_single_and_multi_monitor_coordinates() {
+        let primary = MonitorInfo {
+            index: 0,
+            name: "Primary".to_string(),
+            width: 1920,
+            height: 1080,
+            left: 0,
+            top: 0,
+            primary: true,
+        };
+        let single_desk = VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(map_normalized_to_virtual_desktop(0.0, 0.0, &primary, single_desk), (0, 0));
+        assert_eq!(
+            map_normalized_to_virtual_desktop(1.0, 1.0, &primary, single_desk),
+            (65535, 65535)
+        );
+
+        // 左侧扩展副屏（left = -1920），总虚拟桌面宽 3840
+        let left_monitor = MonitorInfo {
+            index: 1,
+            name: "Left".to_string(),
+            width: 1920,
+            height: 1080,
+            left: -1920,
+            top: 0,
+            primary: false,
+        };
+        let dual_desk = VirtualDesktopBounds {
+            left: -1920,
+            top: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let (x0, y0) = map_normalized_to_virtual_desktop(0.0, 0.5, &left_monitor, dual_desk);
+        assert_eq!(x0, 0);
+        assert!((y0 - 32768).abs() <= 1);
+    }
+
+    #[test]
+    fn maps_common_web_key_codes() {
+        let a = map_web_code_to_win_key("KeyA").expect("KeyA");
+        assert_eq!(a.vk, 0x41);
+        assert!(!a.extended);
+
+        let del = map_web_code_to_win_key("Delete").expect("Delete");
+        assert_eq!(del.vk, 0x2E);
+        assert!(del.extended);
+
+        assert!(map_web_code_to_win_key("UnknownCustomKey").is_none());
+    }
+}

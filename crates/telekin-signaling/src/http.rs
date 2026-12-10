@@ -1,0 +1,274 @@
+//! HTTP REST 账号鉴权、设备管理与静态前端托管模块。
+//!
+//! 使用 Axum 和 Serde 接收 REST 请求并统一映射协议错误，通过 `SignalingState` 调用账号仓储和设备注册表。
+//! 健康检查、注册和登录公开，其余 REST 接口要求有效 Bearer Token。WebSocket 认证由连接处理模块负责。
+//! 配置了存在的静态目录时，通过 tower-http 同端口托管网页控制端。
+
+use std::path::PathBuf;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use telekin_protocol::{ErrorCode, HostSummary, IceServerConfig, PROTOCOL_VERSION, UserProfile};
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::registry::SignalingState;
+use crate::ws::ws_handler;
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    protocol_version: u32,
+    online_hosts: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiErrorBody {
+    code: ErrorCode,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterRequest {
+    email: String,
+    password: String,
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    email: String,
+    password: String,
+    #[serde(default)]
+    client_label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuthResponse {
+    access_token: String,
+    user: UserProfile,
+}
+
+#[derive(Debug, Serialize)]
+struct MeResponse {
+    user: UserProfile,
+}
+
+#[derive(Debug, Serialize)]
+struct DevicesResponse {
+    hosts: Vec<HostSummary>,
+    active_host_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct IceServersResponse {
+    ice_servers: Vec<IceServerConfig>,
+}
+
+#[derive(Debug, Serialize)]
+struct OkResponse {
+    ok: bool,
+}
+
+/// 注册 REST 与 WebSocket 路由、共享状态和 CORS，并按配置启用静态目录与首页回退。
+pub fn build_router(state: SignalingState, static_dir: Option<PathBuf>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let router = Router::new()
+        .route("/api/health", get(health_handler))
+        .route("/api/auth/register", post(register_handler))
+        .route("/api/auth/login", post(login_handler))
+        .route("/api/auth/logout", post(logout_handler))
+        .route("/api/auth/me", get(me_handler))
+        .route("/api/devices", get(devices_handler))
+        .route("/api/devices/{host_id}", delete(unbind_device_handler))
+        .route("/api/ice-servers", get(ice_servers_handler))
+        .route("/ws", get(ws_handler))
+        .with_state(state)
+        .layer(cors);
+
+    if let Some(dir) = static_dir.filter(|p| p.exists()) {
+        let index_file = dir.join("index.html");
+        let serve = ServeDir::new(dir).not_found_service(ServeFile::new(index_file));
+        router.fallback_service(serve)
+    } else {
+        router
+    }
+}
+
+/// 将协议错误码映射为 HTTP 状态码，并在 JSON 响应中保留业务错误。
+fn error_response(code: ErrorCode, message: String) -> Response {
+    let status = match code {
+        ErrorCode::InvalidPayload
+        | ErrorCode::InvalidEmail
+        | ErrorCode::InvalidPassword
+        | ErrorCode::InvalidHostId => StatusCode::BAD_REQUEST,
+        ErrorCode::AuthRequired | ErrorCode::AuthFailed => StatusCode::UNAUTHORIZED,
+        ErrorCode::Unauthorized => StatusCode::FORBIDDEN,
+        ErrorCode::HostNotFound | ErrorCode::SessionNotFound => StatusCode::NOT_FOUND,
+        ErrorCode::EmailAlreadyExists
+        | ErrorCode::HostIdTaken
+        | ErrorCode::AlreadyControlling
+        | ErrorCode::HostBusy => {
+            StatusCode::CONFLICT
+        }
+        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(ApiErrorBody { code, message })).into_response()
+}
+
+/// 从 Authorization 请求头提取非空 Bearer Token，接受 `Bearer` 和 `bearer` 前缀。
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
+/// 验证请求的 Bearer Token，返回账号资料和原令牌，缺失或失效时返回 HTTP 401。
+async fn require_auth(
+    state: &SignalingState,
+    headers: &HeaderMap,
+) -> Result<(UserProfile, String), Response> {
+    let Some(token) = extract_bearer_token(headers) else {
+        return Err(error_response(
+            ErrorCode::AuthRequired,
+            "缺少有效的登录令牌，请先登录".to_string(),
+        ));
+    };
+    let Some(user) = state.accounts().verify_token(token).await else {
+        return Err(error_response(
+            ErrorCode::AuthRequired,
+            "登录令牌无效或已过期，请重新登录".to_string(),
+        ));
+    };
+    Ok((user, token.to_string()))
+}
+
+/// 公开返回服务状态、协议版本和在线设备总数。
+async fn health_handler(State(state): State<SignalingState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        protocol_version: PROTOCOL_VERSION,
+        online_hosts: state.total_online_hosts().await,
+    })
+}
+
+/// 接收邮箱、密码和可选昵称，创建账号后以 HTTP 201 返回资料和令牌。
+/// 邮箱冲突映射为 HTTP 409。
+async fn register_handler(
+    State(state): State<SignalingState>,
+    Json(req): Json<RegisterRequest>,
+) -> Response {
+    match state
+        .accounts()
+        .register(&req.email, &req.password, req.display_name.as_deref(), "web-register")
+        .await
+    {
+        Ok((user, access_token)) => {
+            (StatusCode::CREATED, Json(AuthResponse { access_token, user })).into_response()
+        }
+        Err((code, msg)) => error_response(code, msg),
+    }
+}
+
+/// 使用邮箱、密码和可选客户端标签登录，成功后返回资料和新令牌。
+/// 凭据不匹配返回 HTTP 401，邮箱失败次数达到滑动窗口阈值时返回 HTTP 429。
+async fn login_handler(
+    State(state): State<SignalingState>,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    let label = req.client_label.as_deref().unwrap_or("web-login");
+    match state
+        .accounts()
+        .login(&req.email, &req.password, label)
+        .await
+    {
+        Ok((user, access_token)) => {
+            (StatusCode::OK, Json(AuthResponse { access_token, user })).into_response()
+        }
+        Err((code, msg)) => error_response(code, msg),
+    }
+}
+
+/// 验证并吊销当前请求的令牌，持久化失败时返回 HTTP 500。
+async fn logout_handler(State(state): State<SignalingState>, headers: HeaderMap) -> Response {
+    let (_, token) = match require_auth(&state, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match state.accounts().revoke_token(&token).await {
+        Ok(()) => (StatusCode::OK, Json(OkResponse { ok: true })).into_response(),
+        Err((code, msg)) => error_response(code, msg),
+    }
+}
+
+/// 返回当前 Bearer Token 对应的账号资料，认证失败时返回 HTTP 401。
+async fn me_handler(State(state): State<SignalingState>, headers: HeaderMap) -> Response {
+    let (user, _) = match require_auth(&state, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    (StatusCode::OK, Json(MeResponse { user })).into_response()
+}
+
+/// 返回当前账号的绑定设备、在线状态及当前被控设备 ID。
+async fn devices_handler(State(state): State<SignalingState>, headers: HeaderMap) -> Response {
+    let (user, _) = match require_auth(&state, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    let (hosts, active_host_id) = state.list_user_hosts(&user.user_id).await;
+    (
+        StatusCode::OK,
+        Json(DevicesResponse {
+            hosts,
+            active_host_id,
+        }),
+    )
+        .into_response()
+}
+
+/// 解绑当前账号内指定 ID 的设备，并清理其在线登记与活跃会话。
+/// 当前账号下没有该绑定时返回 HTTP 404。
+async fn unbind_device_handler(
+    State(state): State<SignalingState>,
+    headers: HeaderMap,
+    Path(host_id): Path<String>,
+) -> Response {
+    let (user, _) = match require_auth(&state, &headers).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    match state.unbind_user_device(&user.user_id, &host_id).await {
+        Ok(true) => (StatusCode::OK, Json(OkResponse { ok: true })).into_response(),
+        Ok(false) => error_response(ErrorCode::HostNotFound, "当前账号下未找到该设备".to_string()),
+        Err((code, msg)) => error_response(code, msg),
+    }
+}
+
+/// 验证 Bearer Token 后返回 ICE 配置，认证失败时返回 HTTP 401。
+async fn ice_servers_handler(State(state): State<SignalingState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers).await {
+        return resp;
+    }
+    (
+        StatusCode::OK,
+        Json(IceServersResponse {
+            ice_servers: state.ice_servers(),
+        }),
+    )
+        .into_response()
+}

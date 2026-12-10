@@ -1,0 +1,25 @@
+[package]
+name = "telekin-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+argon2 = "0.5"
+axum = { version = "0.8", features = ["ws"] }
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+telekin-protocol = { path = "../telekin-protocol" }
+tokio.workspace = true
+toml.workspace = true
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
