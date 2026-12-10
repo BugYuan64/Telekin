@@ -161,11 +161,22 @@ fn default_token_file() -> PathBuf {
     PathBuf::from("telekin-host-session.json")
 }
 
-/// 从机器名生成至多 48 字符的协议标识，缺少足够字符时使用内置标识。
-fn default_host_id() -> String {
-    let raw = std::env::var("COMPUTERNAME")
+/// 读取机器名，优先使用 Windows 的 `COMPUTERNAME`，其次使用 `HOSTNAME`。
+fn machine_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "telekin-win".to_string());
+        .ok()
+}
+
+/// 提供 CLI 和 TOML 配置的默认设备标识。
+fn default_host_id() -> String {
+    default_host_id_for_machine()
+}
+
+/// 将机器名转为小写并裁剪为至多 48 个字符，协议不允许的字符替换为连字符。
+/// 缺少机器名或结果不足 3 个字符时使用 `telekin-win`。
+pub fn default_host_id_for_machine() -> String {
+    let raw = machine_name().unwrap_or_else(|| "telekin-win".to_string());
     let sanitized: String = raw
         .chars()
         .map(|ch| {
@@ -184,11 +195,14 @@ fn default_host_id() -> String {
     }
 }
 
-/// 使用机器名作为展示名称，环境变量未提供时使用通用名称。
+/// 提供 CLI 和 TOML 配置的默认展示名称。
 fn default_display_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Windows Desktop".to_string())
+    default_display_name_for_machine()
+}
+
+/// 使用机器名作为展示名称，环境变量未提供时使用 `Windows Desktop`。
+pub fn default_display_name_for_machine() -> String {
+    machine_name().unwrap_or_else(|| "Windows Desktop".to_string())
 }
 
 fn default_fps() -> u32 {
@@ -209,6 +223,27 @@ fn default_true() -> bool {
 
 fn default_ffmpeg_path() -> String {
     "ffmpeg".to_string()
+}
+
+/// 去掉配置值首尾的空白并保留显式路径。对于空值或默认命令名，优先使用当前可执行文件
+/// 同目录下的 FFmpeg，找不到时返回 `ffmpeg` 供系统查找。
+pub fn resolve_ffmpeg_binary(configured: &str) -> String {
+    let configured = configured.trim();
+    if !configured.is_empty()
+        && !configured.eq_ignore_ascii_case("ffmpeg")
+        && !configured.eq_ignore_ascii_case("ffmpeg.exe")
+    {
+        return configured.to_string();
+    }
+
+    let binary_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    if let Ok(exe) = std::env::current_exe() {
+        let bundled = exe.with_file_name(binary_name);
+        if bundled.is_file() {
+            return bundled.to_string_lossy().into_owned();
+        }
+    }
+    default_ffmpeg_path()
 }
 
 impl Default for HostConfig {
@@ -298,7 +333,7 @@ impl HostConfig {
             cfg.test_pattern = true;
         }
         if let Some(ffmpeg) = &cli.ffmpeg_path {
-            cfg.ffmpeg_path = ffmpeg.trim().to_string();
+            cfg.ffmpeg_path.clone_from(ffmpeg);
         }
 
         // 过滤模板占位符
@@ -355,6 +390,8 @@ impl HostConfig {
             cfg.display_name = cfg.host_id.clone();
         }
 
+        // 视频和音频共享同一可执行文件路径。
+        cfg.ffmpeg_path = resolve_ffmpeg_binary(&cfg.ffmpeg_path);
         Ok(cfg)
     }
 
@@ -388,4 +425,28 @@ pub fn save_cached_session(path: &Path, session: &CachedHostSession) -> Result<(
 /// 尝试删除失效的令牌缓存，删除失败也允许信令层继续处理认证。
 pub fn clear_cached_session(path: &Path) {
     let _ = fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_ffmpeg_binary;
+
+    /// 验证显式路径只裁剪空白，默认命令名在可执行文件同目录与系统路径之间选择。
+    #[test]
+    fn resolves_ffmpeg_binary() {
+        assert_eq!(
+            resolve_ffmpeg_binary("  tools/ffmpeg custom.exe  "),
+            "tools/ffmpeg custom.exe"
+        );
+        let default = resolve_ffmpeg_binary("ffmpeg");
+        let binary_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let bundled = std::env::current_exe().unwrap().with_file_name(binary_name);
+        if bundled.is_file() {
+            assert_eq!(default, bundled.to_string_lossy().into_owned());
+        } else {
+            assert_eq!(default, "ffmpeg");
+        }
+        assert_eq!(resolve_ffmpeg_binary("  FFmpeg.ExE  "), default);
+        assert_eq!(resolve_ffmpeg_binary("  "), default);
+    }
 }

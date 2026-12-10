@@ -5,6 +5,7 @@
  * - 顶部简洁 KPI 概览在线数、绑定总数与当前控制状态；
  * - 明确区分 4 种设备状态：本端控制中 / 已被其他控制端占用（锁死禁连）/ 在线可连 / 离线；
  * - 同账号一次仅控一台：本端已控设备 A 时点击空闲设备 B 弹出切换确认；目标正被其他控制端占用时严禁抢占；
+ * - 在 Windows 一体端展示本机被控面板，并阻止本机回连；
  * - 将被控端启动命令收纳入按需展开面板，保持主画面干净整洁。
  */
 
@@ -29,7 +30,9 @@ import {
 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { HostSummary, UserProfile } from '../../protocol/messages';
+import type { LocalHostEnvInfo, LocalHostStatusSnapshot } from '../../desktop/tauriBridge';
+import { createDefaultLocalHostSettings, type HostSummary, type LocalHostSettings, type UserProfile } from '../../protocol/messages';
+import { LocalHostPanel } from './LocalHostPanel';
 
 interface DevicesViewProps {
   user: UserProfile;
@@ -47,6 +50,17 @@ interface DevicesViewProps {
   onEnterSession: () => void;
   onDisconnectActive: () => void;
   onUnbind: (hostId: string) => void;
+  canHostDesktop?: boolean;
+  localHostEnv?: LocalHostEnvInfo | null;
+  localHostStatus?: LocalHostStatusSnapshot | null;
+  localHostBusy?: React.ComponentProps<typeof LocalHostPanel>['busy'];
+  localHostError?: string | null;
+  localHostSettings?: LocalHostSettings;
+  onChangeLocalHostSettings?: (settings: LocalHostSettings) => void;
+  onToggleMinimizeToTray?: (checked: boolean) => void;
+  onStartLocalHost?: () => void;
+  onStopLocalHost?: () => void;
+  onReprobeLocalHost?: () => void;
 }
 
 /** 展示账号设备和独占控制状态，经父级回调连接、切换或解绑设备。 */
@@ -66,6 +80,17 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onEnterSession,
   onDisconnectActive,
   onUnbind,
+  canHostDesktop,
+  localHostEnv,
+  localHostStatus,
+  localHostBusy,
+  localHostError,
+  localHostSettings,
+  onChangeLocalHostSettings,
+  onToggleMinimizeToTray,
+  onStartLocalHost,
+  onStopLocalHost,
+  onReprobeLocalHost,
 }) => {
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showBindGuide, setShowBindGuide] = useState(false);
@@ -108,7 +133,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           >
             {showBindGuide ? <ChevronUp size={15} /> : <Plus size={15} />}
             <span>
-              {showBindGuide ? COPY.devices.bindGuideClose : COPY.devices.bindGuideToggle}
+              {showBindGuide
+                ? COPY.devices.bindGuideClose
+                : canHostDesktop ? COPY.devices.bindGuideOtherToggle : COPY.devices.bindGuideToggle}
             </span>
           </button>
           <button
@@ -252,6 +279,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       )}
 
+      {canHostDesktop && (
+        <LocalHostPanel
+          env={localHostEnv}
+          status={localHostStatus}
+          busy={localHostBusy}
+          errorMessage={localHostError}
+          settings={localHostSettings ?? createDefaultLocalHostSettings()}
+          onChangeSettings={onChangeLocalHostSettings}
+          onToggleMinimizeToTray={onToggleMinimizeToTray}
+          onStart={onStartLocalHost}
+          onStop={onStopLocalHost}
+          onReprobe={onReprobeLocalHost}
+        />
+      )}
+
       {hosts.length === 0 ? (
         <div className="surface-card" style={{ padding: '48px 28px', textAlign: 'center' }}>
           <Monitor size={38} style={{ color: 'var(--text-secondary)', marginBottom: 12 }} />
@@ -265,6 +307,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       ) : (
         <div className="host-grid">
           {hosts.map((host) => {
+            const isThisMachine = Boolean(canHostDesktop && localHostStatus &&
+              localHostStatus.lifecycle !== 'stopped' && localHostStatus.host_id === host.host_id);
             const ownedBySelf = selfControllingHostId === host.host_id;
             const occupiedByOther = host.active_session && !ownedBySelf;
             const cardState = ownedBySelf
@@ -294,6 +338,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                         {host.display_name}
                       </div>
                       <div className="host-card-id mono">{host.host_id}</div>
+                      {isThisMachine && <span className="pill host-card-local-badge" data-tone="accent">{COPY.devices.thisMachineBadge}</span>}
                     </div>
                   </div>
 
@@ -393,6 +438,11 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       >
                         <Lock size={14} />
                         <span>{COPY.devices.occupiedButton}</span>
+                      </button>
+                    ) : isThisMachine ? (
+                      <button type="button" className="btn btn-sm" disabled data-testid={`self-host-${host.host_id}`}>
+                        <Lock size={14} />
+                        <span>{COPY.devices.thisMachineButton}</span>
                       </button>
                     ) : (
                       <button

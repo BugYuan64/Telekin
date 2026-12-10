@@ -1,0 +1,188 @@
+/**
+ * Tauri v2 跨端原生桥接模块（Windows 控/被控一体端 + Android 控制端 + 网页端安全降级）。
+ *
+ * 职责：
+ * - 运行期自动识别当前是否运行在 Tauri 桌面/移动容器内，纯网页浏览器中安全降级零报错；
+ * - 统一封装与 `apps/web/src-tauri` 对应的 IPC 命令与事件订阅（运行平台、本机被控环境探测、
+ *   进程内 `telekin-host` 启停与状态推送、Windows 托盘最小化偏好）；
+ * - 作为前端组件与 Rust Tauri 后端之间唯一的类型化契约来源。
+ */
+
+import type { MonitorInfo } from '../protocol/messages';
+
+/** 运行时平台信息（与 Rust `RuntimePlatformInfo` 一一对应）。 */
+export interface RuntimePlatformInfo {
+  is_tauri: boolean;
+  os: 'windows' | 'android' | 'macos' | 'linux' | 'web';
+  can_host_desktop: boolean;
+  app_version: string;
+}
+
+/** 本机 Windows 被控端硬件与 FFmpeg 环境探测结果（与 Rust `LocalHostEnvInfo` 一一对应）。 */
+export interface LocalHostEnvInfo {
+  supported: boolean;
+  default_host_id: string;
+  default_display_name: string;
+  monitors: MonitorInfo[];
+  ffmpeg_available: boolean;
+  detected_encoder: string | null;
+  ffmpeg_error: string | null;
+}
+
+/** 本机内嵌被控服务生命周期状态。 */
+export type LocalHostLifecycle = 'stopped' | 'connecting' | 'online' | 'controlling' | 'error';
+
+/** 本机内嵌被控服务实时状态快照（与 Rust `LocalHostStatusSnapshot` 一一对应）。 */
+export interface LocalHostStatusSnapshot {
+  lifecycle: LocalHostLifecycle;
+  host_id: string | null;
+  display_name: string | null;
+  encoder_label: string | null;
+  monitor_count: number;
+  active_client_name: string | null;
+  last_error: string | null;
+  minimize_to_tray: boolean;
+}
+
+/** 编码器偏好选项，与 `telekin-host` `EncoderPreference` 保持一致。 */
+export type HostEncoderPreference = 'auto' | 'amf' | 'nvenc' | 'qsv' | 'mf' | 'x264';
+
+/** 启动内嵌 Windows 被控服务入参（与 Rust `StartLocalHostParams` 一一对应）。 */
+export interface StartLocalHostParams {
+  signaling_url: string;
+  access_token: string;
+  email: string;
+  host_id: string;
+  display_name: string;
+  fps: number;
+  bitrate_kbps: number;
+  max_width: number;
+  monitor_index: number;
+  encoder: HostEncoderPreference;
+  audio_enabled: boolean;
+  clipboard_enabled: boolean;
+  ffmpeg_path?: string;
+  minimize_to_tray: boolean;
+}
+
+/** Tauri Rust -> 前端事件名常量。 */
+export const TAURI_EVENTS = {
+  hostStatus: 'telekin://host-status',
+} as const;
+
+const WEB_PLATFORM_FALLBACK: RuntimePlatformInfo = {
+  is_tauri: false,
+  os: 'web',
+  can_host_desktop: false,
+  app_version: 'web',
+};
+
+const STOPPED_HOST_FALLBACK: LocalHostStatusSnapshot = {
+  lifecycle: 'stopped',
+  host_id: null,
+  display_name: null,
+  encoder_label: null,
+  monitor_count: 0,
+  active_client_name: null,
+  last_error: null,
+  minimize_to_tray: true,
+};
+
+/** 判断当前页面是否运行在 Tauri 原生容器内（支持桌面端与 Android 端）。 */
+export function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') {
+    return false;
+  }
+  const win = window as Window & { __TAURI_INTERNALS__?: unknown };
+  if (win.__TAURI_INTERNALS__ !== undefined) {
+    return true;
+  }
+  const host = window.location?.hostname ?? '';
+  const proto = window.location?.protocol ?? '';
+  return host === 'tauri.localhost' || host.endsWith('.tauri.localhost') || proto === 'tauri:';
+}
+
+/** 动态调用 Tauri IPC 命令；纯网页环境下不加载原生桥接。 */
+async function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(command, args);
+}
+
+/** 获取当前运行平台信息（纯网页环境返回 `web` 降级对象）。 */
+export async function getRuntimePlatform(): Promise<RuntimePlatformInfo> {
+  if (!isTauriRuntime()) {
+    return WEB_PLATFORM_FALLBACK;
+  }
+  try {
+    return await invokeTauri<RuntimePlatformInfo>('get_runtime_platform');
+  } catch {
+    return WEB_PLATFORM_FALLBACK;
+  }
+}
+
+/** 探测本机 Windows 显示器、默认主机名与 FFmpeg 硬件编码器可用性。 */
+export async function probeLocalHostEnv(ffmpegPath?: string): Promise<LocalHostEnvInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      default_host_id: '',
+      default_display_name: '',
+      monitors: [],
+      ffmpeg_available: false,
+      detected_encoder: null,
+      ffmpeg_error: null,
+    };
+  }
+  return invokeTauri<LocalHostEnvInfo>('probe_local_host_env', {
+    ffmpegPath: ffmpegPath?.trim() || undefined,
+  });
+}
+
+/** 获取当前内嵌被控服务状态快照。 */
+export async function getLocalHostStatus(): Promise<LocalHostStatusSnapshot> {
+  if (!isTauriRuntime()) {
+    return STOPPED_HOST_FALLBACK;
+  }
+  return invokeTauri<LocalHostStatusSnapshot>('get_local_host_status');
+}
+
+/** 启动内嵌 Windows 被控服务（自动使用当前账号登录态令牌绑定上线）。 */
+export async function startLocalHost(
+  params: StartLocalHostParams,
+): Promise<LocalHostStatusSnapshot> {
+  return invokeTauri<LocalHostStatusSnapshot>('start_local_host', { params });
+}
+
+/** 优雅停止内嵌 Windows 被控服务并关闭当前远程会话。 */
+export async function stopLocalHost(): Promise<LocalHostStatusSnapshot> {
+  if (!isTauriRuntime()) {
+    return STOPPED_HOST_FALLBACK;
+  }
+  return invokeTauri<LocalHostStatusSnapshot>('stop_local_host');
+}
+
+/** 更新 Windows 桌面端「关闭窗口时最小化到系统托盘」偏好。 */
+export async function setMinimizeToTray(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  return invokeTauri<boolean>('set_minimize_to_tray', { enabled });
+}
+
+/**
+ * 订阅内嵌被控服务状态推送事件。
+ *
+ * @returns 取消订阅清理函数；纯网页环境下返回空操作函数。
+ */
+export async function subscribeLocalHostStatus(
+  handler: (snapshot: LocalHostStatusSnapshot) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => undefined;
+  }
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen<LocalHostStatusSnapshot>(TAURI_EVENTS.hostStatus, (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}

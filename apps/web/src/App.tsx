@@ -4,6 +4,7 @@
  * 职责：
  * - 管理邮箱登录会话持久态与注销；
  * - 维护已认证 WebSocket 信令连接、本账号绑定设备目录及 WebRTC 远程会话状态机；
+ * - 管理 Windows 本机被控服务及其原生状态订阅；
  * - 执行同账号单设备控制提示与一键切换确认；
  * - 串联连接配置、自定义 STUN/TURN 合并、双主题语义令牌持久化与平滑切换。
  */
@@ -17,16 +18,33 @@ import { SettingsView } from './components/settings/SettingsView';
 import { AppShell, type NavTab } from './components/shell/AppShell';
 import { COPY } from './copy/zhCN';
 import {
+  getLocalHostStatus,
+  getRuntimePlatform,
+  isTauriRuntime,
+  probeLocalHostEnv,
+  setMinimizeToTray,
+  startLocalHost,
+  stopLocalHost,
+  subscribeLocalHostStatus,
+  type LocalHostEnvInfo,
+  type LocalHostStatusSnapshot,
+  type RuntimePlatformInfo,
+} from './desktop/tauriBridge';
+import {
+  isValidSignalingWsUrl,
   loadAuthSession,
   loadClientSettings,
+  loadLocalHostSettings,
   resolveApiBaseUrl,
   resolveSignalingWsUrl,
   saveAuthSession,
   saveClientSettings,
+  saveLocalHostSettings,
   type AuthSession,
   type ClientSettings,
   type HostSummary,
   type IceServerConfig,
+  type LocalHostSettings,
 } from './protocol/messages';
 import { logoutAccount, unbindDevice } from './rtc/authApi';
 import { RemoteSessionController, type ConnectionStats } from './rtc/remoteSession';
@@ -50,6 +68,12 @@ type SessionLifecycle =
   | 'failed'
   | 'closed';
 
+/** 提取 Tauri 的字符串错误或 JS 异常消息，未知异常使用集中文案。 */
+function localHostErrorMessage(error: unknown, fallback: string): string {
+  if (typeof error === 'string') return error.trim() || fallback;
+  return error instanceof Error ? error.message || fallback : fallback;
+}
+
 /** 装配登录和工作台，管理账号、信令、远程会话与本地配置的生命周期。 */
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('devices');
@@ -57,6 +81,14 @@ export const App: React.FC = () => {
   const [themeState, setThemeState] = useState<PersistedThemeState>(loadThemeState);
   const [authSession, setAuthSession] = useState<AuthSession | null>(loadAuthSession);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [platform, setPlatform] = useState<RuntimePlatformInfo>({
+    is_tauri: false, os: 'web', can_host_desktop: false, app_version: 'web',
+  });
+  const [localHostSettings, setLocalHostSettings] = useState<LocalHostSettings>(loadLocalHostSettings);
+  const [localHostEnv, setLocalHostEnv] = useState<LocalHostEnvInfo | null>(null);
+  const [localHostStatus, setLocalHostStatus] = useState<LocalHostStatusSnapshot | null>(null);
+  const [localHostBusy, setLocalHostBusy] = useState<'starting' | 'stopping' | 'probing' | null>(null);
+  const [localHostError, setLocalHostError] = useState<string | null>(null);
 
   const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>('disconnected');
   const [hosts, setHosts] = useState<HostSummary[]>([]);
@@ -71,6 +103,12 @@ export const App: React.FC = () => {
   const [remoteClipboardNotice, setRemoteClipboardNotice] = useState<string | null>(null);
 
   const signalingRef = useRef<SignalingClient | null>(null);
+  const localHostSettingsRef = useRef(localHostSettings);
+  localHostSettingsRef.current = localHostSettings;
+  const localHostStatusRef = useRef<LocalHostStatusSnapshot | null>(null);
+  const localHostEventVersion = useRef(0);
+  const localHostStartRef = useRef<Promise<LocalHostStatusSnapshot> | null>(null);
+  const logoutPending = useRef(false);
   const sessionRef = useRef<RemoteSessionController | null>(null);
   const settingsRef = useRef<ClientSettings>(settings);
   settingsRef.current = settings;
@@ -80,6 +118,83 @@ export const App: React.FC = () => {
   useEffect(() => {
     applyThemeToDocument(themeState.mode, themeState.themes[themeState.mode]);
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    void getRuntimePlatform().then((next) => {
+      if (active) setPlatform(next);
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (platform.can_host_desktop) saveLocalHostSettings(localHostSettings);
+  }, [platform.can_host_desktop, localHostSettings]);
+
+  /** 合并事件或 IPC 返回的快照，仅在服务上线或停止时刷新设备目录。 */
+  const applyLocalHostStatus = useCallback((next: LocalHostStatusSnapshot) => {
+    const previous = localHostStatusRef.current;
+    localHostStatusRef.current = next;
+    setLocalHostStatus(next);
+    if (previous?.lifecycle !== next.lifecycle && (next.lifecycle === 'online' || next.lifecycle === 'stopped')) {
+      signalingRef.current?.requestHostList();
+    }
+  }, []);
+
+  /** 接收环境探测结果，仅在用户尚未配置名称和 ID 时采用系统默认值。 */
+  const applyLocalHostEnv = useCallback((env: LocalHostEnvInfo) => {
+    setLocalHostEnv(env);
+    setLocalHostSettings((current) => {
+      const hostId = current.hostId.trim() ? current.hostId : env.default_host_id;
+      const displayName = current.displayName.trim() ? current.displayName : env.default_display_name;
+      return hostId === current.hostId && displayName === current.displayName
+        ? current
+        : { ...current, hostId, displayName };
+    });
+  }, []);
+
+  /** 先注册事件再查询初始快照，以免加载期间漏掉原生服务的状态变化。 */
+  useEffect(() => {
+    if (!platform.can_host_desktop) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const reportError = (error: unknown) => {
+      if (active) setLocalHostError(localHostErrorMessage(error, COPY.localHost.startFailedFallback));
+    };
+
+    void (async () => {
+      try {
+        const unsubscribe = await subscribeLocalHostStatus((snapshot) => {
+          if (!active) return;
+          localHostEventVersion.current += 1;
+          applyLocalHostStatus(snapshot);
+        });
+        if (!active) {
+          unsubscribe();
+          return;
+        }
+        unlisten = unsubscribe;
+      } catch (error) {
+        reportError(error);
+      }
+      if (!active) return;
+      const version = localHostEventVersion.current;
+      const status = await getLocalHostStatus();
+      if (active && localHostEventVersion.current === version) applyLocalHostStatus(status);
+    })().catch(reportError);
+
+    setLocalHostBusy('probing');
+    void probeLocalHostEnv(localHostSettingsRef.current.ffmpegPath)
+      .then((env) => { if (active) applyLocalHostEnv(env); })
+      .catch(reportError)
+      .finally(() => { if (active) setLocalHostBusy(null); });
+    void setMinimizeToTray(localHostSettingsRef.current.minimizeToTray).catch(reportError);
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [platform.can_host_desktop, applyLocalHostEnv, applyLocalHostStatus]);
 
   /** 释放当前 RTC 会话并清空媒体状态，可选向信令端发送结束原因。 */
   const disposeActiveSession = useCallback((notifyServer: boolean, reason?: string) => {
@@ -102,9 +217,16 @@ export const App: React.FC = () => {
   const signalingWsUrl = resolveSignalingWsUrl(settings.signalingUrl);
   const apiBaseUrl = resolveApiBaseUrl(settings.signalingUrl);
   const accessToken = authSession?.accessToken ?? null;
+  const isNativeApp = platform.is_tauri || isTauriRuntime();
+  const nativeNeedsServer = isNativeApp && !isValidSignalingWsUrl(signalingWsUrl);
 
   useEffect(() => {
-    if (!accessToken) {
+    if (!accessToken || nativeNeedsServer) {
+      // 重新配置原生端地址时，要求重新登录，避免将缓存令牌交给新服务器。
+      if (nativeNeedsServer && accessToken) {
+        saveAuthSession(null);
+        setAuthSession(null);
+      }
       disposeActiveSession(false);
       setHosts([]);
       setAccountActiveHostId(null);
@@ -260,7 +382,7 @@ export const App: React.FC = () => {
       client.disconnect();
       signalingRef.current = null;
     };
-  }, [signalingWsUrl, accessToken, disposeActiveSession]);
+  }, [signalingWsUrl, accessToken, disposeActiveSession, nativeNeedsServer]);
 
   /** 保存有效登录会话并打开设备页，供信令连接使用新令牌。 */
   const handleAuthenticated = (session: AuthSession) => {
@@ -271,8 +393,98 @@ export const App: React.FC = () => {
     setActiveTab('devices');
   };
 
-  /** 先清除本地账号与远程会话，再尝试吊销服务器令牌。 */
+  /** 按当前 FFmpeg 路径重新探测，失败时在本机面板展示原因。 */
+  const handleReprobeLocalHost = async () => {
+    setLocalHostBusy('probing');
+    setLocalHostError(null);
+    try {
+      applyLocalHostEnv(await probeLocalHostEnv(localHostSettingsRef.current.ffmpegPath));
+    } catch (error) {
+      setLocalHostError(localHostErrorMessage(error, COPY.localHost.startFailedFallback));
+    } finally {
+      setLocalHostBusy(null);
+    }
+  };
+
+  /** 即时同步切换后的托盘偏好，持久化由本机设置统一处理。 */
+  const handleToggleMinimizeToTray = (checked: boolean) => {
+    void setMinimizeToTray(checked).catch((error: unknown) => {
+      setLocalHostError(localHostErrorMessage(error, COPY.localHost.startFailedFallback));
+    });
+  };
+
+  /** 使用当前账号与本机偏好启动服务，优先采用实时事件中的新快照。 */
+  const handleStartLocalHost = async () => {
+    if (!authSession || localHostBusy || localHostStartRef.current || logoutPending.current) return;
+    if (!isValidSignalingWsUrl(signalingWsUrl)) {
+      setLocalHostError(COPY.localHost.serverUrlMissing);
+      return;
+    }
+    setLocalHostBusy('starting');
+    setLocalHostError(null);
+    const current = localHostSettingsRef.current;
+    const version = localHostEventVersion.current;
+    try {
+      const start = startLocalHost({
+        signaling_url: signalingWsUrl,
+        access_token: authSession.accessToken,
+        email: authSession.user.email,
+        host_id: current.hostId.trim() || localHostEnv?.default_host_id || '',
+        display_name: current.displayName.trim() || localHostEnv?.default_display_name || '',
+        fps: current.fps,
+        bitrate_kbps: current.bitrateKbps,
+        max_width: current.maxWidth,
+        monitor_index: current.monitorIndex,
+        encoder: current.encoder,
+        audio_enabled: current.audioEnabled,
+        clipboard_enabled: current.clipboardEnabled,
+        ffmpeg_path: current.ffmpegPath.trim() || undefined,
+        minimize_to_tray: current.minimizeToTray,
+      });
+      localHostStartRef.current = start;
+      const next = await start;
+      if (localHostEventVersion.current === version) applyLocalHostStatus(next);
+      const trayPreference = localHostSettingsRef.current.minimizeToTray;
+      if (trayPreference !== current.minimizeToTray) handleToggleMinimizeToTray(trayPreference);
+    } catch (error) {
+      setLocalHostError(localHostErrorMessage(error, COPY.localHost.startFailedFallback));
+    } finally {
+      localHostStartRef.current = null;
+      setLocalHostBusy(null);
+    }
+  };
+
+  /** 停止服务并刷新快照，失败时保留账号以便重试。 */
+  const handleStopLocalHost = async (): Promise<boolean> => {
+    setLocalHostBusy('stopping');
+    setLocalHostError(null);
+    const version = localHostEventVersion.current;
+    try {
+      const next = await stopLocalHost();
+      if (localHostEventVersion.current === version) applyLocalHostStatus(next);
+      return true;
+    } catch (error) {
+      setLocalHostError(localHostErrorMessage(error, COPY.localHost.stopFailedFallback));
+      setActiveTab('devices');
+      return false;
+    } finally {
+      setLocalHostBusy(null);
+    }
+  };
+
+  /** 停止本机被控服务后清除会话，再尝试吊销服务器令牌。 */
   const handleLogout = async () => {
+    if (logoutPending.current) return;
+    if (platform.can_host_desktop || isTauriRuntime()) {
+      logoutPending.current = true;
+      const canHost = platform.can_host_desktop || (await getRuntimePlatform()).can_host_desktop;
+      const pendingStart = localHostStartRef.current;
+      await pendingStart?.catch(() => undefined);
+      if (canHost && (pendingStart || localHostStatusRef.current?.lifecycle !== 'stopped') && !(await handleStopLocalHost())) {
+        logoutPending.current = false;
+        return;
+      }
+    }
     const token = authSession?.accessToken;
     disposeActiveSession(true, 'user_logout');
     signalingRef.current?.disconnect();
@@ -284,7 +496,8 @@ export const App: React.FC = () => {
     setPendingSwitchHostId(null);
     setSessionState('idle');
     setErrorMessage(null);
-    if (token) {
+    logoutPending.current = false;
+    if (token && apiBaseUrl) {
       await logoutAccount(apiBaseUrl, token);
     }
   };
@@ -297,6 +510,12 @@ export const App: React.FC = () => {
   /** 检查设备占用及切换确认后请求控制权，信令不可用时恢复空闲状态。 */
   const handleConnectHost = (hostId: string, forceSwitch = false) => {
     setErrorMessage(null);
+    const local = localHostStatusRef.current;
+    if (platform.can_host_desktop && local && local.lifecycle !== 'stopped' && local.host_id === hostId) {
+      setPendingSwitchHostId(null);
+      setErrorMessage(COPY.devices.thisMachineSelfBlocked);
+      return;
+    }
     const targetHost = hosts.find((h) => h.host_id === hostId);
     // 严格互斥：目标设备已被其他控制端占用时拒绝抢占
     if (targetHost?.active_session && selfControllingHostId !== hostId) {
@@ -406,10 +625,11 @@ export const App: React.FC = () => {
     }
   };
 
-  if (!authSession) {
+  if (!authSession || nativeNeedsServer) {
     return (
       <AuthView
         signalingUrl={settings.signalingUrl}
+        isNativeApp={platform.is_tauri || isTauriRuntime()}
         clientName={settings.clientName}
         themeMode={themeState.mode}
         noticeMessage={authNotice}
@@ -455,6 +675,17 @@ export const App: React.FC = () => {
           onEnterSession={() => setActiveTab('session')}
           onDisconnectActive={handleDisconnect}
           onUnbind={handleUnbindDevice}
+          canHostDesktop={platform.can_host_desktop}
+          localHostEnv={localHostEnv}
+          localHostStatus={localHostStatus}
+          localHostBusy={localHostBusy}
+          localHostError={localHostError}
+          localHostSettings={localHostSettings}
+          onChangeLocalHostSettings={setLocalHostSettings}
+          onToggleMinimizeToTray={handleToggleMinimizeToTray}
+          onStartLocalHost={handleStartLocalHost}
+          onStopLocalHost={handleStopLocalHost}
+          onReprobeLocalHost={handleReprobeLocalHost}
         />
       )}
 

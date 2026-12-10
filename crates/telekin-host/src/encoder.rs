@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::config::EncoderPreference;
+use crate::config::{EncoderPreference, resolve_ffmpeg_binary};
 
 /// 探测后确定的具体 FFmpeg H.264 编码器实现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +68,12 @@ pub fn compute_output_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32
 }
 
 /// 用短片实际探测 FFmpeg 编码能力。自动模式按硬件优先级尝试，指定硬件失败后回退 libx264。
-/// 所有候选均无法编码时返回启动错误。
-pub fn probe_encoder(ffmpeg_path: &str, preference: EncoderPreference) -> Result<ResolvedEncoder, String> {
+/// 解析 FFmpeg 可执行路径后逐一探测，所有候选均无法编码时返回启动错误。
+pub fn probe_encoder(
+    ffmpeg_path: &str,
+    preference: EncoderPreference,
+) -> Result<ResolvedEncoder, String> {
+    let ffmpeg_path = resolve_ffmpeg_binary(ffmpeg_path);
     let candidates: Vec<ResolvedEncoder> = match preference {
         EncoderPreference::Auto => vec![
             ResolvedEncoder::Amf,
@@ -86,7 +90,7 @@ pub fn probe_encoder(ffmpeg_path: &str, preference: EncoderPreference) -> Result
     };
 
     for candidate in candidates {
-        if test_encoder_available(ffmpeg_path, candidate) {
+        if test_encoder_available(&ffmpeg_path, candidate) {
             info!(encoder = candidate.label(), "已选定 H.264 视频编码器");
             return Ok(candidate);
         }
@@ -94,8 +98,7 @@ pub fn probe_encoder(ffmpeg_path: &str, preference: EncoderPreference) -> Result
     }
 
     Err(format!(
-        "无法启动任何可用的 FFmpeg H.264 编码器，请确认 '{}' 已正确安装",
-        ffmpeg_path
+        "无法启动任何可用的 FFmpeg H.264 编码器，请确认 '{ffmpeg_path}' 已正确安装"
     ))
 }
 
@@ -276,13 +279,13 @@ pub struct H264EncoderPipe {
 
 impl H264EncoderPipe {
     /// 启动 FFmpeg，将 BGRA 帧按参数缩放并编码，返回进程句柄及接收完整 Annex-B 访问单元的有界通道。
-    /// 进程启动或管道获取失败时返回错误。
+    /// 与编码能力探测使用相同的路径解析规则，进程启动或管道获取失败时返回错误。
     pub fn spawn(
         ffmpeg_path: &str,
         encoder: ResolvedEncoder,
         params: EncoderParams,
     ) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
-        let mut cmd = Command::new(ffmpeg_path);
+        let mut cmd = Command::new(resolve_ffmpeg_binary(ffmpeg_path));
         let input_size = format!("{}x{}", params.src_width, params.src_height);
         let fps_str = params.fps.to_string();
 

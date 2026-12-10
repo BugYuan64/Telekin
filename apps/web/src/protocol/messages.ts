@@ -3,10 +3,11 @@
  *
  * 职责：
  * - 定义账号资料、账号绑定设备摘要、信令 WebSocket 帧与 WebRTC 双 DataChannel 控制帧类型；
- * - 提供登录会话令牌、连接参数与 ICE 配置的安全持久化读写。
+ * - 提供登录会话令牌、连接参数、ICE 配置与 Windows 本机被控偏好的安全持久化读写。
  */
 
 import { COPY } from '../copy/zhCN';
+import { isTauriRuntime, type HostEncoderPreference } from '../desktop/tauriBridge';
 
 export const POINTER_CHANNEL_LABEL = 'pointer';
 export const CONTROL_CHANNEL_LABEL = 'control';
@@ -175,6 +176,22 @@ export interface ClientSettings {
   customIceServers: IceServerConfig[];
 }
 
+/** 独立于控制端连接配置的 Windows 本机被控偏好。 */
+export interface LocalHostSettings {
+  hostId: string;
+  displayName: string;
+  fps: number;
+  bitrateKbps: number;
+  maxWidth: number;
+  monitorIndex: number;
+  encoder: HostEncoderPreference;
+  audioEnabled: boolean;
+  clipboardEnabled: boolean;
+  ffmpegPath: string;
+  minimizeToTray: boolean;
+}
+
+const LOCAL_HOST_STORAGE_KEY = 'telekin.localHost.v1';
 const SETTINGS_STORAGE_KEY = 'telekin.settings.v1';
 const AUTH_STORAGE_KEY = 'telekin.auth.v1';
 
@@ -204,12 +221,13 @@ function detectDefaultClientName(): string {
   return COPY.clientNames.defaultWeb;
 }
 
-/** 解析最终信令 WebSocket 地址（用户显式配置优先，否则回落到当前同源 `/ws`）。 */
+/** 显式配置优先，网页可回落到同源 `/ws`，原生端留空时等待用户配置。 */
 export function resolveSignalingWsUrl(configuredUrl: string): string {
   const trimmed = configuredUrl.trim();
   if (trimmed) {
     return trimmed;
   }
+  if (isTauriRuntime()) return '';
   if (typeof window === 'undefined') {
     return 'ws://127.0.0.1:9000/ws';
   }
@@ -217,10 +235,21 @@ export function resolveSignalingWsUrl(configuredUrl: string): string {
   return `${protocol}//${window.location.host}/ws`;
 }
 
+/** 校验原生端显式配置的 WebSocket 地址，避免认证请求回落到容器自身。 */
+export function isValidSignalingWsUrl(url: string): boolean {
+  if (!url.startsWith('ws://') && !url.startsWith('wss://')) return false;
+  try {
+    return Boolean(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /** 由信令 WebSocket 地址推导对应的 HTTP REST API 根路径。 */
 export function resolveApiBaseUrl(configuredWsUrl: string): string {
   const trimmed = configuredWsUrl.trim();
   if (!trimmed) {
+    if (isTauriRuntime()) return '';
     return typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:9000';
   }
   try {
@@ -229,6 +258,76 @@ export function resolveApiBaseUrl(configuredWsUrl: string): string {
     return `${httpProto}//${u.host}`;
   } catch {
     return typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:9000';
+  }
+}
+
+/** 使用被控端默认推流参数，由原生环境探测补全设备标识和名称。 */
+export function createDefaultLocalHostSettings(): LocalHostSettings {
+  return {
+    hostId: '',
+    displayName: '',
+    fps: 30,
+    bitrateKbps: 4000,
+    maxWidth: 1920,
+    monitorIndex: 0,
+    encoder: 'auto',
+    audioEnabled: true,
+    clipboardEnabled: true,
+    ffmpegPath: '',
+    minimizeToTray: true,
+  };
+}
+
+/** 逐项保留有效偏好，存储不可用或数据损坏时回退。 */
+export function loadLocalHostSettings(storage?: Pick<Storage, 'getItem'>): LocalHostSettings {
+  const defaults = createDefaultLocalHostSettings();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(LOCAL_HOST_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<LocalHostSettings> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+
+    const { encoder } = parsed;
+    return {
+      hostId: typeof parsed.hostId === 'string' ? parsed.hostId : defaults.hostId,
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : defaults.displayName,
+      fps: readHostInteger(parsed.fps, defaults.fps, 5, 60),
+      bitrateKbps: readHostInteger(parsed.bitrateKbps, defaults.bitrateKbps, 300, 20_000),
+      maxWidth: readHostInteger(parsed.maxWidth, defaults.maxWidth),
+      monitorIndex: readHostInteger(parsed.monitorIndex, defaults.monitorIndex),
+      encoder:
+        encoder === 'auto' || encoder === 'amf' || encoder === 'nvenc' ||
+        encoder === 'qsv' || encoder === 'mf' || encoder === 'x264'
+          ? encoder
+          : defaults.encoder,
+      audioEnabled: typeof parsed.audioEnabled === 'boolean' ? parsed.audioEnabled : defaults.audioEnabled,
+      clipboardEnabled: typeof parsed.clipboardEnabled === 'boolean' ? parsed.clipboardEnabled : defaults.clipboardEnabled,
+      ffmpegPath: typeof parsed.ffmpegPath === 'string' ? parsed.ffmpegPath : defaults.ffmpegPath,
+      minimizeToTray: typeof parsed.minimizeToTray === 'boolean' ? parsed.minimizeToTray : defaults.minimizeToTray,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 检查整数偏好是否在原生接口接受的范围内。 */
+function readHostInteger(value: number | undefined, fallback: number, min = 0, max = 0xffffffff): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : fallback;
+}
+
+/** 写入本机偏好，存储受限时继续使用内存配置。 */
+export function saveLocalHostSettings(
+  settings: LocalHostSettings,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    store?.setItem(LOCAL_HOST_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // 存储不可用时保留当前页面的内存偏好。
   }
 }
 

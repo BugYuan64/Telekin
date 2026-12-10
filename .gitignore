@@ -3,6 +3,12 @@
 **/target/
 Cargo.lock
 
+# Tauri generated mobile projects (built cleanly in CI or via tauri android init)
+apps/web/src-tauri/gen/
+*.keystore
+*.jks
+*.p12
+
 # Node / Web
 node_modules/
 **/node_modules/

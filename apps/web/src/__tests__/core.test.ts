@@ -1,14 +1,17 @@
 /** 覆盖网页端主题、协议配置与远程视口的核心逻辑。 */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { computeContainedVideoRect } from '../components/remote/RemoteViewport';
 import { COPY } from '../copy/zhCN';
 import {
   ERROR_CODES,
   clampNormalized,
+  createDefaultLocalHostSettings,
+  loadLocalHostSettings,
   resolveApiBaseUrl,
   resolveSignalingWsUrl,
+  saveLocalHostSettings,
 } from '../protocol/messages';
 import {
   DEFAULT_THEMES,
@@ -97,6 +100,69 @@ describe('protocol configuration', () => {
   it('derives REST API base URL cleanly from signaling WebSocket URL', () => {
     expect(resolveApiBaseUrl('wss://remote.example.com/ws')).toBe('https://remote.example.com');
     expect(resolveApiBaseUrl('ws://127.0.0.1:9000/ws')).toBe('http://127.0.0.1:9000');
+  });
+});
+
+describe('native signaling configuration', () => {
+  it('requires a configured server on Tauri and resolves explicit addresses', () => {
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, location: new URL('http://tauri.localhost') });
+    try {
+      expect(resolveSignalingWsUrl('  ')).toBe('');
+      expect(resolveApiBaseUrl('  ')).toBe('');
+      expect(resolveSignalingWsUrl('  wss://example.com:8443/custom/ws  ')).toBe('wss://example.com:8443/custom/ws');
+      expect(resolveApiBaseUrl('  wss://example.com:8443/custom/ws  ')).toBe('https://example.com:8443');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('local host settings', () => {
+  it('round-trips the host preferences under the versioned storage key', () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+    };
+    const settings = {
+      hostId: 'studio-pc',
+      displayName: 'Studio PC',
+      fps: 60,
+      bitrateKbps: 8000,
+      maxWidth: 0,
+      monitorIndex: 1,
+      encoder: 'qsv',
+      audioEnabled: false,
+      clipboardEnabled: false,
+      ffmpegPath: 'ffmpeg.exe',
+      minimizeToTray: false,
+    } as const;
+    saveLocalHostSettings(settings, storage);
+    expect(values.has('telekin.localHost.v1')).toBe(true);
+    expect(loadLocalHostSettings(storage)).toEqual(settings);
+  });
+
+  it('falls back for corrupt or unavailable storage and invalid individual fields', () => {
+    const defaults = createDefaultLocalHostSettings();
+    expect(loadLocalHostSettings({ getItem: () => '{invalid' })).toEqual(defaults);
+    expect(loadLocalHostSettings({ getItem: () => { throw new Error('storage disabled'); } })).toEqual(defaults);
+    expect(loadLocalHostSettings({
+      getItem: () => JSON.stringify({ hostId: 'studio-pc', encoder: 'unsupported', fps: -1, minimizeToTray: 'false' }),
+    })).toEqual({ ...defaults, hostId: 'studio-pc' });
+  });
+
+  it('provides localized copy for the host panel controls, states, and alerts', () => {
+    const keys: Array<keyof typeof COPY.localHost> = [
+      'sectionTitle', 'sectionDesc', 'statusStopped', 'statusConnecting', 'statusOnline',
+      'statusControlling', 'statusError', 'startAction', 'startingAction', 'stopAction', 'stoppingAction',
+      'reprobeAction', 'advancedToggle', 'advancedClose', 'displayNameLabel', 'hostIdLabel',
+      'encoderLabel', 'encoderAuto', 'encoderAmf', 'encoderNvenc', 'encoderQsv', 'encoderMf',
+      'encoderX264', 'fpsLabel', 'bitrateLabel', 'maxWidthLabel', 'ffmpegPathLabel',
+      'ffmpegPathPlaceholder', 'audioToggle', 'clipboardToggle', 'trayToggle', 'ffmpegReadyPrefix',
+      'ffmpegMissingTitle', 'ffmpegMissingHint', 'controlledByPrefix', 'monitorsCountSuffix',
+      'startFailedFallback', 'stopFailedFallback', 'serverUrlMissing',
+    ];
+    for (const key of keys) expect(COPY.localHost[key]).toMatch(/\S/);
   });
 });
 

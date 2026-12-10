@@ -1,0 +1,327 @@
+name: Release Windows & Android Apps
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.2.0)'
+        required: true
+        default: 'v0.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop (All-in-One)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'apps/web/src-tauri -> target'
+
+      - name: Install frontend dependencies & run tests
+        working-directory: apps/web
+        shell: pwsh
+        run: |
+          npm ci
+          npm run test
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        working-directory: apps/web
+        shell: pwsh
+        env:
+          VITE_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
+        run: |
+          npx tauri build --ci --bundles nsis,msi
+
+      - name: Stage standardized Windows release assets
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $outDir = "release-assets/windows"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsis = Get-ChildItem -Path "apps/web/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
+          $msi  = Get-ChildItem -Path "apps/web/src-tauri/target/release/bundle/msi" -Filter "*.msi" | Select-Object -First 1
+
+          if (-not $nsis) { throw "NSIS installer .exe not found" }
+          if (-not $msi)  { throw "MSI installer .msi not found" }
+
+          Copy-Item -LiteralPath $nsis.FullName -Destination "$outDir/Telekin-$tag-Windows-x64-setup.exe"
+          Copy-Item -LiteralPath $msi.FullName  -Destination "$outDir/Telekin-$tag-Windows-x64.msi"
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Upload Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: telekin-windows-assets
+          path: release-assets/windows/*
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android App (Universal APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Rust stable with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Configure Android SDK & NDK environment
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          NDK_DIR=$(ls -1d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_DIR="$SDK/ndk/27.2.12479018"
+          fi
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using ANDROID_HOME=$SDK NDK_HOME=$NDK_DIR"
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'apps/web/src-tauri -> target'
+
+      - name: Install frontend dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Initialize Tauri Android project & configure WebRTC/LAN permissions
+        working-directory: apps/web
+        run: |
+          npx tauri android init --ci --skip-targets-install
+          npx tauri icon src-tauri/icons/icon.png
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.WAKE_LOCK",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+          ]
+          for perm in perms:
+              tag = f'<uses-permission android:name="{perm}" />'
+              if perm not in text:
+                  text = text.replace("<application", f"    {tag}\n    <application", 1)
+          if 'android:usesCleartextTraffic=' not in text:
+              text = text.replace(
+                  "<application",
+                  '<application\n        android:usesCleartextTraffic="true"',
+                  1,
+              )
+          manifest.write_text(text, encoding="utf-8")
+          print("Patched AndroidManifest.xml cleanly")
+          PY
+
+      - name: Build Android universal APK (arm64 + armv7)
+        working-directory: apps/web
+        env:
+          VITE_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
+        run: |
+          npx tauri android build --apk --ci --target aarch64 --target armv7
+
+      - name: Align and sign Android APK for direct installation
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          OUT_DIR="release-assets/android"
+          mkdir -p "$OUT_DIR"
+
+          RAW_APK=$(find apps/web/src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" | head -n 1 || true)
+          if [ -z "$RAW_APK" ]; then
+            RAW_APK=$(find apps/web/src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" | head -n 1 || true)
+          fi
+          if [ -z "$RAW_APK" ]; then
+            echo "ERROR: No built release APK found"
+            find apps/web/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+          echo "Found raw APK: $RAW_APK"
+
+          BUILD_TOOLS=$(ls -1d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          ALIGNED_APK="/tmp/telekin-aligned.apk"
+          FINAL_APK="$OUT_DIR/Telekin-${TAG}-Android-universal.apk"
+          "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+
+          KEYSTORE_PATH="/tmp/telekin-release.keystore"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS:-telekin}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+          else
+            KS_PASS="telekin-ci-release-key"
+            KEY_ALIAS="telekin"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Telekin,OU=Release,O=Telekin,L=Global,S=Global,C=CN"
+          fi
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out "$FINAL_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --print-certs "$FINAL_APK"
+          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+          ls -lh "$FINAL_APK"
+
+      - name: Upload Android assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: telekin-android-assets
+          path: release-assets/android/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: telekin-windows-assets
+          path: release-assets
+
+      - name: Download Android assets
+        uses: actions/download-artifact@v4
+        with:
+          name: telekin-android-assets
+          path: release-assets
+
+      - name: Generate SHA-256 checksums & Release notes
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          WIN_EXE="Telekin-${TAG}-Windows-x64-setup.exe"
+          WIN_MSI="Telekin-${TAG}-Windows-x64.msi"
+          AND_APK="Telekin-${TAG}-Android-universal.apk"
+
+          (cd release-assets && sha256sum "$WIN_EXE" "$WIN_MSI" "$AND_APK" > SHA256SUMS.txt)
+
+          cat > release-notes.md <<EOF
+          ## Telekin ${TAG} 跨端客户端发布
+
+          支持 **WebRTC P2P 打洞直连 + 邮箱账号自动绑定 + 同账号单设备控制与单设备互斥独占**。
+
+          ### 独立下载链接
+
+          | 平台 | 客户端形态 | 下载链接 |
+          | --- | --- | --- |
+          | **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [下载 ${WIN_EXE}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_EXE}) |
+          | **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
+          | **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
+
+          ### 使用说明
+          - **Windows 控/被控一体客户端**：登录邮箱后即可控制同账号下其他在线设备，也可在「我的设备」顶部一键开启**「本机被控服务」**并最小化到系统托盘常驻后台（开启本机被控需系统安装 FFmpeg，如 \`winget install Gyan.FFmpeg\`）。
+          - **Android 控制端**：直接安装 APK，首次登录填写你的自建信令服务地址（如 \`wss://<你的域名>/ws\`）后登录同一邮箱即可直触/触控板远程控制 Windows 桌面。
+
+          ### 校验摘要（SHA-256）
+          \`\`\`text
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Telekin ${TAG}" --notes-file release-notes.md
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Telekin ${TAG}" \
+              --notes-file release-notes.md
+          fi

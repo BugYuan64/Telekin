@@ -984,6 +984,126 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
+/* Windows 本机被控卡片沿用设备页的表面、边框和状态令牌。 */
+.local-host-panel {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 16px;
+  background-color: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+
+.local-host-header,
+.local-host-heading,
+.local-host-actions,
+.local-host-badges {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.local-host-header {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.local-host-heading {
+  flex: 1 1 340px;
+  align-items: flex-start;
+  min-width: 0;
+}
+
+.local-host-actions,
+.local-host-badges {
+  flex-wrap: wrap;
+}
+
+.local-host-status {
+  min-height: 26px;
+  height: auto;
+  max-width: 100%;
+  padding-block: 3px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.local-host-status .status-dot,
+.local-host-panel .alert-banner svg {
+  flex-shrink: 0;
+}
+
+.local-host-panel .alert-banner {
+  justify-content: flex-start;
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+}
+
+.local-host-panel .alert-banner p {
+  margin: 3px 0 0;
+}
+
+.local-host-config {
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.local-host-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.local-host-ffmpeg {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.local-host-ffmpeg label {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.toggle-list {
+  display: grid;
+  margin-top: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background-color: color-mix(in srgb, var(--bg-elevated) 42%, var(--bg-surface));
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.toggle-row + .toggle-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.toggle-row input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent-primary);
+}
+
+.host-card-local-badge {
+  margin-top: 5px;
+}
+
 .host-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(305px, 1fr));
