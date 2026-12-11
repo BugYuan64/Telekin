@@ -4,6 +4,7 @@ members = [
     "crates/telekin-protocol",
     "crates/telekin-signaling",
     "crates/telekin-host",
+    "crates/telekin-mcp",
 ]
 exclude = [
     "apps/web/src-tauri",

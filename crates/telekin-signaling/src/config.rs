@@ -24,6 +24,9 @@ pub struct SignalingCli {
     /// 持久化数据目录（存放账号、令牌摘要与绑定设备记录）。
     #[arg(long, env = "TELEKIN_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
+    /// 可选 PostgreSQL 连接串（配置后使用 PostgreSQL 持久化，首次空库自动导入 accounts.json）。
+    #[arg(long, env = "TELEKIN_DATABASE_URL")]
+    pub database_url: Option<String>,
     /// 可选前端构建产物目录（存在时由信令服务一并托管）。
     #[arg(long, env = "TELEKIN_STATIC_DIR")]
     pub static_dir: Option<PathBuf>,
@@ -38,6 +41,9 @@ pub struct SignalingConfig {
     /// 账号与绑定设备持久化目录；测试时可置为 `None` 使用纯内存模式。
     #[serde(default = "default_data_dir")]
     pub data_dir: Option<PathBuf>,
+    /// 可选 PostgreSQL 连接串；设置时优先使用 PostgreSQL 持久化存储。
+    #[serde(default)]
+    pub database_url: Option<String>,
     /// 可选前端静态资源目录（通常指向 `apps/web/dist` 或 `/app/web`）。
     #[serde(default)]
     pub static_dir: Option<PathBuf>,
@@ -81,6 +87,7 @@ impl Default for SignalingConfig {
         Self {
             listen_addr: default_listen_addr(),
             data_dir: default_data_dir(),
+            database_url: None,
             static_dir: None,
             ice_servers: default_ice_servers(),
             auth_max_failures: default_auth_max_failures(),
@@ -106,6 +113,14 @@ impl SignalingConfig {
         if let Some(data_dir) = &cli.data_dir {
             cfg.data_dir = Some(data_dir.clone());
         }
+        if let Some(db_url) = &cli.database_url {
+            let trimmed = db_url.trim();
+            cfg.database_url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         if let Some(static_dir) = &cli.static_dir {
             cfg.static_dir = Some(static_dir.clone());
         }
@@ -130,5 +145,54 @@ impl SignalingConfig {
             .map_err(|err| format!("读取信令配置 {} 失败: {}", path.display(), err))?;
         toml::from_str(&content)
             .map_err(|err| format!("解析信令配置 {} 失败: {}", path.display(), err))
+    }
+
+    /// 返回隐藏凭据的数据库连接串摘要，供启动日志安全输出。
+    pub fn redacted_database_url(&self) -> Option<String> {
+        let raw = self.database_url.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        Some(redact_database_url(raw))
+    }
+}
+
+/// 隐藏连接串中的用户名与密码段，仅保留协议与主机/库名。
+fn redact_database_url(raw: &str) -> String {
+    if let Some((scheme, rest)) = raw.split_once("://")
+        && let Some((_, host_and_db)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://***@{host_and_db}");
+    }
+    if raw.contains("password=") {
+        return raw
+            .split_whitespace()
+            .map(|part| {
+                if part.starts_with("password=") {
+                    "password=***"
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    raw.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_database_url;
+
+    #[test]
+    fn redacts_postgres_uri_and_kv_passwords() {
+        assert_eq!(
+            redact_database_url("postgres://telekin:super-secret@airouter-db:5432/telekin"),
+            "postgres://***@airouter-db:5432/telekin"
+        );
+        assert_eq!(
+            redact_database_url("host=airouter-db user=telekin password=secret dbname=telekin"),
+            "host=airouter-db user=telekin password=*** dbname=telekin"
+        );
     }
 }

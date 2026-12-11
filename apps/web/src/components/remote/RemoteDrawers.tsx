@@ -9,7 +9,9 @@ import type {
   RemoteInputPreferences, VideoCodec, VirtualDisplayCommand,
 } from '../../protocol/messages';
 
-export type RemoteDrawer = 'clipboard' | 'quality' | 'shortcuts';
+import { RemoteAgentDrawer, type RemoteAgentDrawerProps } from './RemoteAgentDrawer';
+
+export type RemoteDrawer = 'clipboard' | 'quality' | 'shortcuts' | 'agent';
 
 const DISPLAY_MODES = {
   '1920x1080@60': { width: 1920, height: 1080, refresh_hz: 60 },
@@ -114,6 +116,7 @@ interface RemoteDrawersProps {
   clipboard: ClipboardDrawerProps;
   quality: QualityDrawerProps;
   shortcuts: ShortcutsDrawerProps;
+  agent: RemoteAgentDrawerProps;
 }
 
 /** Renders host feature feedback in the shortcuts panel or the viewport status area. */
@@ -127,13 +130,14 @@ export function RemoteFeatureNotice({ notice }: { notice: FeatureNotice | null }
 }
 
 /** Shows the current drawer while its draft state stays in the viewport. */
-export function RemoteDrawers({ activeDrawer, clipboard, quality, shortcuts }: RemoteDrawersProps) {
+export function RemoteDrawers({ activeDrawer, clipboard, quality, shortcuts, agent }: RemoteDrawersProps) {
   if (activeDrawer === 'none') return null;
   return (
-    <aside className="remote-side-drawer">
+    <aside className="remote-side-drawer" data-drawer={activeDrawer}>
       {activeDrawer === 'clipboard' && <ClipboardDrawer {...clipboard} />}
       {activeDrawer === 'quality' && <QualityDrawer {...quality} />}
       {activeDrawer === 'shortcuts' && <ShortcutsDrawer {...shortcuts} />}
+      {activeDrawer === 'agent' && <RemoteAgentDrawer {...agent} />}
     </aside>
   );
 }

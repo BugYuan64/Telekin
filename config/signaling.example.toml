@@ -3,8 +3,11 @@
 
 listen_addr = "0.0.0.0:9000"
 
-# 账号、令牌摘要与绑定设备持久化目录（Docker 中建议挂载独立卷并设为 0700）
+# 账号、令牌摘要与绑定设备持久化目录（未配置 database_url 时落盘 accounts.json；配置 database_url 时首次空库自动迁移）
 data_dir = "/app/data"
+
+# 可选：PostgreSQL 持久化连接串（配置后优先使用 PostgreSQL，也可通过环境变量 TELEKIN_DATABASE_URL 注入）
+# database_url = "postgres://<DB_USER>:<DB_PASSWORD>@<DB_HOST>:5432/telekin"
 
 # 可选：若将编译后的前端一并由信令服务托管，请取消注释并指向构建目录
 # static_dir = "apps/web/dist"

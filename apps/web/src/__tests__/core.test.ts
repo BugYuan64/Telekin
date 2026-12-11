@@ -1,5 +1,7 @@
 /** 覆盖网页端主题、协议配置与远程视口的核心逻辑。 */
 
+import { createElement, type ComponentProps } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -14,7 +16,9 @@ import {
   evaluateAdaptiveQuality,
   normalizeWheelDelta,
 } from '../components/remote/RemoteInputMath';
-import { computeContainedVideoRect } from '../components/remote/RemoteViewport';
+import * as agentComponents from '../components/remote/RemoteAgentDrawer';
+import { RemoteAgentDrawer, RemoteAgentTakeoverBanner } from '../components/remote/RemoteAgentDrawer';
+import { RemoteViewport, computeContainedVideoRect } from '../components/remote/RemoteViewport';
 import { COPY } from '../copy/zhCN';
 import {
   getWebCodecsCodecString,
@@ -31,18 +35,28 @@ import {
   MediaFrameAssembler,
   parseMediaChunkHeader,
 } from '../media/MediaFrameAssembler';
+import { AuthView } from '../components/auth/AuthView';
+import { SettingsView } from '../components/settings/SettingsView';
 import {
   CONTROL_CHANNEL_LABEL,
+  DEFAULT_SIGNALING_WS_URL,
   ERROR_CODES,
   clampNormalized,
+  createDefaultClientSettings,
   createDefaultLocalHostSettings,
   createDefaultRemoteInputPreferences,
+  isAgentOwnershipMode,
   loadLocalHostSettings,
   loadRemoteInputPreferences,
   resolveApiBaseUrl,
   resolveSignalingWsUrl,
   saveLocalHostSettings,
   saveRemoteInputPreferences,
+  type AgentReportSnapshot,
+  type AgentTaskReport,
+  type BuiltinAgentTaskRequest,
+  type ControlMessage,
+  type ControlOwnershipMode,
   type ControlOwnershipState,
   type CursorShapeKind,
   type HostFeatureState,
@@ -134,12 +148,10 @@ describe('protocol configuration', () => {
     );
   });
 
-  it('uses the same-origin signaling endpoint when the configured URL is blank', () => {
-    const expected = typeof window === 'undefined'
-      ? 'ws://127.0.0.1:9000/ws'
-      : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
-    expect(resolveSignalingWsUrl('')).toBe(expected);
-    expect(resolveSignalingWsUrl('  \t')).toBe(expected);
+  it('uses the built-in default VPS signaling endpoint when the configured URL is blank', () => {
+    expect(resolveSignalingWsUrl('')).toBe(DEFAULT_SIGNALING_WS_URL);
+    expect(resolveSignalingWsUrl('  \t')).toBe(DEFAULT_SIGNALING_WS_URL);
+    expect(resolveApiBaseUrl('')).toBe('https://remote.wsnbb.shop');
   });
 
   it('derives REST API base URL cleanly from signaling WebSocket URL', () => {
@@ -148,17 +160,43 @@ describe('protocol configuration', () => {
   });
 });
 
-describe('native signaling configuration', () => {
-  it('requires a configured server on Tauri and resolves explicit addresses', () => {
+describe('native signaling configuration & login/settings boundary', () => {
+  it('defaults to the built-in VPS server on Tauri and still allows custom overrides', () => {
     vi.stubGlobal('window', { __TAURI_INTERNALS__: {}, location: new URL('http://tauri.localhost') });
     try {
-      expect(resolveSignalingWsUrl('  ')).toBe('');
-      expect(resolveApiBaseUrl('  ')).toBe('');
+      expect(resolveSignalingWsUrl('  ')).toBe(DEFAULT_SIGNALING_WS_URL);
+      expect(resolveApiBaseUrl('  ')).toBe('https://remote.wsnbb.shop');
       expect(resolveSignalingWsUrl('  wss://example.com:8443/custom/ws  ')).toBe('wss://example.com:8443/custom/ws');
       expect(resolveApiBaseUrl('  wss://example.com:8443/custom/ws  ')).toBe('https://example.com:8443');
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('hides signaling server input on login view and exposes it in settings view', () => {
+    const authMarkup = renderToStaticMarkup(
+      createElement(AuthView, {
+        signalingUrl: DEFAULT_SIGNALING_WS_URL,
+        clientName: 'Test Client',
+        themeMode: 'dark',
+        onToggleThemeMode: () => {},
+        onAuthenticated: () => {},
+      }),
+    );
+    expect(authMarkup).not.toContain('auth-server-url');
+
+    const settingsMarkup = renderToStaticMarkup(
+      createElement(SettingsView, {
+        settings: createDefaultClientSettings(),
+        onSaveSettings: () => {},
+        themeState: { mode: 'dark', themes: DEFAULT_THEMES },
+        onSwitchActiveTheme: () => {},
+        onUpdateThemeToken: () => {},
+        onResetTheme: () => {},
+      }),
+    );
+    expect(settingsMarkup).toContain('set-signaling-url');
+    expect(settingsMarkup).toContain(DEFAULT_SIGNALING_WS_URL);
   });
 });
 
@@ -694,6 +732,7 @@ function withRemoteSession(
   function createDataChannel() {
     const channel = {
       readyState: 'open' as RTCDataChannelState,
+      onopen: null as (() => void) | null,
       onmessage: null as ((event: Pick<MessageEvent<string>, 'data'>) => void) | null,
       send: vi.fn<(data: string) => void>(),
       close: vi.fn(() => { channel.readyState = 'closed'; }),
@@ -773,9 +812,10 @@ describe('remote session controller lifecycle', () => {
         supports_hdr10: true,
       };
       const ownership: ControlOwnershipState = {
-        mode: 'agent',
+        mode: 'builtin_agent',
         epoch: 7,
         agent_paused: false,
+        external_agent_allowed: true,
         active_actor: 'test-agent',
       };
       control.onmessage!({ data: JSON.stringify({ type: 'host_feature_state', ...featureState }) });
@@ -799,7 +839,7 @@ describe('remote workspace copy', () => {
 
   const remoteControlKeys = [
     'matchClientResolution', 'privilegeAdminBadge', 'imeCaptureToggle', 'imeCaptureActiveHint',
-    'fullscreenFallbackNotice', 'humanTakeoverAction', 'agentControllingBanner', 'humanTakeoverDone',
+    'fullscreenFallbackNotice', 'humanTakeoverAction', 'humanTakeoverDone',
   ] satisfies Array<keyof typeof COPY.remote>;
 
   it.each(remoteControlKeys)('provides localized remote text for %s', (key) => {
@@ -851,5 +891,238 @@ describe('remote workspace copy', () => {
 
   it.each(stage3LocalHostKeys)('provides Stage 3 local host text for %s', (key) => {
     expect(COPY.localHost[key]).toMatch(/\S/);
+  });
+});
+
+describe('agent ownership modes', () => {
+  it.each([
+    ['unowned', false], ['human', false], ['builtin_agent', true], ['external_agent', true],
+    [null, false], [undefined, false],
+  ] as const)('classifies %s', (mode, expected) => {
+    expect(isAgentOwnershipMode(mode)).toBe(expected);
+  });
+});
+
+function agentOwnership(mode: ControlOwnershipMode): ControlOwnershipState {
+  return { mode, epoch: 7, agent_paused: false, external_agent_allowed: true, active_actor: 'test-owner' };
+}
+
+function agentReport(overrides: Partial<AgentTaskReport> = {}): AgentTaskReport {
+  return {
+    task_id: 'task-1', source: 'builtin_agent', actor: 'test-agent', goal: 'Inspect the settings window',
+    status: 'running', started_at_ms: 100, updated_at_ms: 105, current_step: 3, max_steps: 8,
+    progress_percent: 38, current_phase: 'Inspecting the window', ui_tree_actions: 2, vision_actions: 1,
+    steps: [], ...overrides,
+  };
+}
+
+function agentSnapshot(overrides: Partial<AgentReportSnapshot> = {}): AgentReportSnapshot {
+  return { ownership: agentOwnership('builtin_agent'), active_task: agentReport(), recent_tasks: [], ...overrides };
+}
+
+describe('remote session agent messages', () => {
+  it('requests a keyframe and agent snapshot on open and serializes every agent command', () => {
+    withRemoteSession((controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const request: BuiltinAgentTaskRequest = {
+        goal: 'Inspect settings', observe_mode: 'hybrid', max_steps: 7,
+        monitor_index: 2, dry_run: true, api_base_url: 'https://api.example.com/v1', model: 'test-model',
+      };
+      control.readyState = 'connecting';
+      expect(controller.startBuiltinAgent(request)).toBe(false);
+      expect(control.send).not.toHaveBeenCalled();
+      control.readyState = 'open';
+      control.onopen!();
+      expect(controller.startBuiltinAgent(request)).toBe(true);
+      expect(controller.cancelBuiltinAgent('task-1')).toBe(true);
+      expect(controller.cancelBuiltinAgent()).toBe(true);
+      expect(controller.setExternalAgentAllowed(false)).toBe(true);
+      expect(controller.setExternalAgentAllowed(true)).toBe(true);
+      expect(controller.requestAgentSnapshot()).toBe(true);
+      expect(control.send.mock.calls.map(([data]) => JSON.parse(data))).toStrictEqual([
+        { type: 'request_keyframe' },
+        { type: 'request_agent_snapshot' },
+        { type: 'builtin_agent_start', request },
+        { type: 'builtin_agent_cancel', task_id: 'task-1' },
+        { type: 'builtin_agent_cancel' },
+        { type: 'set_external_agent_allowed', allowed: false },
+        { type: 'set_external_agent_allowed', allowed: true },
+        { type: 'request_agent_snapshot' },
+      ]);
+    });
+  });
+
+  it('replays ownership and task progress, then merges the final report into history', () => {
+    withRemoteSession((controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const receive = (message: ControlMessage) => control.onmessage!({ data: JSON.stringify(message) });
+      const oldReport = agentReport({ task_id: 'task-0', status: 'completed', updated_at_ms: 99 });
+      const initial = agentSnapshot({ recent_tasks: [oldReport] });
+      const ownershipListener = vi.fn();
+      controller.setOwnershipListener(ownershipListener);
+      receive({ type: 'agent_report_snapshot', ...initial });
+      expect(ownershipListener).toHaveBeenLastCalledWith(initial.ownership);
+
+      const taskListener = vi.fn();
+      const snapshotListener = vi.fn();
+      controller.setAgentTaskListener(taskListener);
+      controller.setAgentSnapshotListener(snapshotListener);
+      expect(taskListener).toHaveBeenLastCalledWith(initial.active_task);
+      expect(snapshotListener).toHaveBeenLastCalledWith(initial);
+
+      const progress = agentReport({ current_step: 4, progress_percent: 50, updated_at_ms: 110 });
+      receive({ type: 'agent_task_update', ...progress });
+      expect(taskListener).toHaveBeenLastCalledWith(progress);
+      expect(snapshotListener).toHaveBeenLastCalledWith({ ...initial, active_task: progress });
+
+      const human = { ...agentOwnership('human'), epoch: 8, agent_paused: true };
+      receive({ type: 'control_ownership_changed', ...human });
+      const final = { ...progress, status: 'interrupted_by_human', updated_at_ms: 111, summary: 'Human took control.' } as const;
+      receive({ type: 'agent_task_update', ...final });
+      receive({ type: 'agent_task_update', ...final });
+      expect(taskListener).toHaveBeenLastCalledWith(final);
+      const replayTask = vi.fn();
+      const replaySnapshot = vi.fn();
+      controller.setAgentTaskListener(replayTask);
+      controller.setAgentSnapshotListener(replaySnapshot);
+      expect(replayTask).toHaveBeenCalledExactlyOnceWith(final);
+      expect(replaySnapshot).toHaveBeenCalledExactlyOnceWith({
+        ownership: human, active_task: null, recent_tasks: [final, oldReport],
+      });
+      controller.dispose();
+      expect(control.onmessage).toBeNull();
+      replayTask.mockClear();
+      replaySnapshot.mockClear();
+      controller.setAgentTaskListener(replayTask);
+      controller.setAgentSnapshotListener(replaySnapshot);
+      expect(replayTask).not.toHaveBeenCalled();
+      expect(replaySnapshot).not.toHaveBeenCalled();
+    });
+  });
+
+  it('replays an update before ownership arrives and preserves a different active task', () => {
+    withRemoteSession((controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const receive = (message: ControlMessage) => control.onmessage!({ data: JSON.stringify(message) });
+      const active = agentReport({ source: 'external_agent' });
+      receive({ type: 'agent_task_update', ...active });
+      const taskListener = vi.fn();
+      controller.setAgentTaskListener(taskListener);
+      expect(taskListener).toHaveBeenCalledExactlyOnceWith(active);
+
+      const ownership = agentOwnership('external_agent');
+      receive({ type: 'control_ownership_changed', ...ownership });
+      const finished = agentReport({ task_id: 'task-0', status: 'cancelled', updated_at_ms: 106 });
+      receive({ type: 'agent_task_update', ...finished });
+      const snapshotListener = vi.fn();
+      controller.setAgentSnapshotListener(snapshotListener);
+      expect(snapshotListener).toHaveBeenCalledExactlyOnceWith({
+        ownership, active_task: active, recent_tasks: [finished],
+      });
+    });
+  });
+});
+
+const agentDrawerProps: ComponentProps<typeof RemoteAgentDrawer> = {
+  connected: true,
+  ownershipState: agentOwnership('human'),
+  agentTask: null,
+  recentTasks: [],
+  monitorIndex: 0,
+  onHumanTakeover: vi.fn(),
+  onStart: vi.fn(),
+  onCancel: vi.fn(),
+  onSetExternalAllowed: vi.fn(),
+};
+
+function renderAgentDrawer(props: Partial<ComponentProps<typeof RemoteAgentDrawer>> = {}) {
+  return renderToStaticMarkup(createElement(RemoteAgentDrawer, { ...agentDrawerProps, ...props }));
+}
+
+function openingTag(markup: string, testId: string) {
+  return markup.match(new RegExp(`<[^>]+data-testid="${testId}"[^>]*>`))?.[0];
+}
+
+describe('remote AI assistant', () => {
+  it.each([
+    ['unowned', true, false], ['human', true, false], ['builtin_agent', true, true],
+    ['external_agent', true, true], ['human', false, true],
+  ] as const)('renders the start lock with %s ownership and connected=%s', (mode, connected, disabled) => {
+    const html = renderAgentDrawer({ ownershipState: agentOwnership(mode), connected });
+    expect(html).toContain(COPY.remote.agent.ownership[mode]);
+    expect(openingTag(html, 'builtin-agent-start-btn')).toBeDefined();
+    expect(openingTag(html, 'builtin-agent-start-btn')?.includes(' disabled')).toBe(disabled);
+    expect(Boolean(openingTag(html, 'builtin-agent-cancel-btn'))).toBe(mode === 'builtin_agent');
+    expect(Boolean(openingTag(html, 'drawer-human-takeover-btn'))).toBe(isAgentOwnershipMode(mode));
+    if (isAgentOwnershipMode(mode)) expect(html).toContain(COPY.remote.agent.busy);
+  });
+
+  it('shows paused external permission and the action to resume it', () => {
+    const html = renderAgentDrawer({ ownershipState: { ...agentOwnership('human'), agent_paused: true } });
+    expect(html).toContain(COPY.remote.agent.externalPaused);
+    expect(html).toContain(COPY.remote.agent.externalResume);
+    expect(openingTag(html, 'external-agent-toggle-btn')).not.toContain(' disabled');
+    expect(html).toContain('type="password"');
+  });
+
+  it.each(['builtin_agent', 'external_agent'] as const)('shows %s progress, channel counts and final summary', (source) => {
+    const active = agentReport({ source, steps: [
+      { step_index: 2, timestamp_ms: 103, channel: 'vision', action_kind: 'click', action_summary: 'Click the tab', status: 'injected', detail: '' },
+      { step_index: 1, timestamp_ms: 102, channel: 'ui_tree', action_kind: 'observe_hybrid', action_summary: 'Inspect controls', status: 'observed', detail: '' },
+    ] });
+    const running = renderAgentDrawer({ agentTask: active });
+    expect(running).toContain('data-testid="agent-progress-card"');
+    expect(running).toContain('role="progressbar"');
+    expect(running).toContain('aria-valuenow="38"');
+    expect(running).toContain('3 / 8');
+    expect(running).toContain(active.current_phase);
+    expect(running).toContain(COPY.remote.agent.channels(2, 1));
+    expect(running).toContain(COPY.remote.agent.source[source]);
+    expect(running).toContain('data-testid="agent-step-list"');
+    expect(running.indexOf('Inspect controls')).toBeLessThan(running.indexOf('Click the tab'));
+
+    const summary = agentReport({ source, status: 'interrupted_by_human', summary: 'Opened the settings window.' });
+    const history = agentReport({ task_id: 'task-0', status: 'completed', summary: 'Reviewed display settings.' });
+    const finished = renderAgentDrawer({ recentTasks: [summary, history] });
+    expect(finished).toContain('data-testid="agent-summary-card"');
+    expect(finished).toContain(COPY.remote.agent.status.interrupted_by_human);
+    expect(finished).toContain(summary.summary);
+    expect(finished).toContain(history.summary);
+  });
+});
+
+it.each(['builtin_agent', 'external_agent'] as const)('renders the %s takeover banner and routes takeover through the viewport', (mode) => {
+  withRemoteSession((controller, channels) => {
+    const banner = vi.spyOn(agentComponents, 'RemoteAgentTakeoverBanner');
+    vi.stubGlobal('window', { innerWidth: 1440, innerHeight: 900, clearTimeout: vi.fn() });
+    try {
+      const viewport = renderToStaticMarkup(createElement(RemoteViewport, {
+        host: null, sessionState: 'connected', sessionController: controller, mediaStream: null, stats: null,
+        remoteClipboardText: '', remoteClipboardNotice: null, defaultStreamConfig: { fps: 30, bitrate_kbps: 4000 },
+        errorMessage: null, onGoDevices: vi.fn(), onDisconnect: vi.fn(),
+      }));
+      expect(viewport).toContain(COPY.remote.agent.title);
+      const viewportProps = banner.mock.calls[0][0];
+      expect(viewport).not.toContain('data-testid="agent-takeover-banner"');
+      const props = {
+        ...viewportProps,
+        ownershipState: { ...agentOwnership(mode), active_task_id: 'task-1' },
+        agentTask: agentReport({ source: mode }),
+      };
+      const element = RemoteAgentTakeoverBanner(props)!;
+      const html = renderToStaticMarkup(element);
+      expect(html).toContain('data-testid="agent-takeover-banner"');
+      expect(html).toContain(COPY.remote.agent.ownership[mode]);
+      expect(html).toContain('38%');
+      expect(html).toContain(props.agentTask.current_phase);
+      const takeoverButton = element.props.children[1];
+      expect(takeoverButton.props['data-testid']).toBe('human-takeover-btn');
+      takeoverButton.props.onClick();
+      expect(channels.get(CONTROL_CHANNEL_LABEL)!.send.mock.calls.map(([data]) => JSON.parse(data))).toStrictEqual([
+        { type: 'request_human_takeover' }, { type: 'release_all_keys' },
+      ]);
+    } finally {
+      banner.mockRestore();
+    }
   });
 });

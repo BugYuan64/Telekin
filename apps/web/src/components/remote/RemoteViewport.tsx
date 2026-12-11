@@ -8,11 +8,12 @@ import { probeClientMediaCapabilities, isProfileSupportedByClient, type ClientMe
 import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
   clampNormalized, loadRemoteInputPreferences, saveRemoteInputPreferences,
-  type ChromaSubsampling, type ColorDepth, type ControlOwnershipState, type CursorShapeKind, type FeatureActionResult,
+  type AgentTaskReport, type ChromaSubsampling, type ColorDepth, type ControlOwnershipState, type CursorShapeKind, type FeatureActionResult,
   type HostFeatureState, type HostSummary, type MediaTransportMode, type MouseButtonKind,
   type PrivacyScreenMode, type RemoteInputPreferences, type StreamConfig, type VideoCodec, type VirtualDisplayCommand,
 } from '../../protocol/messages';
 import type { ConnectionStats, RemoteSessionController } from '../../rtc/remoteSession';
+import { RemoteAgentTakeoverBanner } from './RemoteAgentDrawer';
 import { RemoteDraggableBall } from './RemoteDraggableBall';
 import { RemoteDrawers, RemoteFeatureNotice, type DisplayModePreset, type RemoteDrawer } from './RemoteDrawers';
 import { RemoteFloatingHud } from './RemoteFloatingHud';
@@ -168,6 +169,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [hostFeatureState, setHostFeatureState] = useState<HostFeatureState | null>(null);
   const [featureNotice, setFeatureNotice] = useState<Pick<FeatureActionResult, 'ok' | 'message'> | null>(null);
   const [ownershipState, setOwnershipState] = useState<ControlOwnershipState | null>(null);
+  const [agentTask, setAgentTask] = useState<AgentTaskReport | null>(null);
+  const [recentAgentTasks, setRecentAgentTasks] = useState<AgentTaskReport[]>([]);
   const [displayMode, setDisplayMode] = useState<DisplayModePreset>('1920x1080@60');
 
   const [clipboardDraft, setClipboardDraft] = useState('');
@@ -282,7 +285,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       setWebCodecsFps(0);
     };
     setHostFeatureState(null);
-    setOwnershipState(null);
     setFeatureNotice(null);
     setDisplayMode('1920x1080@60');
     clearRawVideo();
@@ -317,7 +319,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       setHostFeatureState(state);
     });
     sessionController.setFeatureResultListener(({ ok, message }) => setFeatureNotice({ ok, message }));
-    sessionController.setOwnershipListener(setOwnershipState);
     sessionController.setRawMediaFrameListener((frame) => {
       // The media channel may deliver frames before the transport update on the control channel.
       if (!webCodecsFailedRef.current && (hostTransport !== 'webrtc_rtp'
@@ -328,12 +329,31 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     return () => {
       sessionController.setFeatureStateListener(null);
       sessionController.setFeatureResultListener(null);
-      sessionController.setOwnershipListener(null);
       sessionController.setRawMediaFrameListener(null);
       renderer.dispose();
       webCodecsRendererRef.current = null;
     };
   }, [sessionController, sessionEnded, showWebCodecsFallback]);
+
+  useEffect(() => {
+    setOwnershipState(null);
+    setAgentTask(null);
+    setRecentAgentTasks([]);
+    setDrawerTab((current) => current === 'agent' ? 'none' : current);
+    if (!sessionController || sessionEnded) return;
+
+    sessionController.setOwnershipListener(setOwnershipState);
+    sessionController.setAgentTaskListener(setAgentTask);
+    sessionController.setAgentSnapshotListener(({ active_task, recent_tasks }) => {
+      setAgentTask(active_task ?? recent_tasks[0] ?? null);
+      setRecentAgentTasks(recent_tasks);
+    });
+    return () => {
+      sessionController.setOwnershipListener(null);
+      sessionController.setAgentTaskListener(null);
+      sessionController.setAgentSnapshotListener(null);
+    };
+  }, [sessionController, sessionEnded]);
 
   useEffect(() => {
     webCodecsRendererRef.current?.attachCanvas(canvasRef.current);
@@ -1217,16 +1237,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         <div className="field-hint" role="status">{COPY.remote.imeCaptureActiveHint}</div>
       )}
 
-      {ownershipState?.mode === 'agent' && (
-        <div className="alert-banner agent-takeover-banner" data-tone="warn" data-testid="agent-takeover-banner"
-          style={isFullscreen ? { order: 1 } : undefined}>
-          <span role="status">{COPY.remote.agentControllingBanner}</span>
-          <button type="button" className="btn btn-sm btn-primary" data-testid="human-takeover-btn"
-            onClick={handleHumanTakeover}>
-            {COPY.remote.humanTakeoverAction}
-          </button>
-        </div>
-      )}
+      <RemoteAgentTakeoverBanner ownershipState={ownershipState} agentTask={agentTask}
+        isFullscreen={isFullscreen} onHumanTakeover={handleHumanTakeover} />
 
       {isPointerLocked && showPointerLockHint && (
         <button
@@ -1357,6 +1369,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               onResetInput={handleResetInput}
               onOpenQuality={() => setDrawerTab('quality')}
               onOpenShortcuts={() => setDrawerTab('shortcuts')}
+              onOpenAgent={() => setDrawerTab('agent')}
               onDisconnect={disconnect}
             />
           )}
@@ -1364,6 +1377,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
         <RemoteDrawers
           activeDrawer={drawerTab}
+          agent={{
+            connected: sessionState === 'connected' && Boolean(sessionController),
+            ownershipState, agentTask, recentTasks: recentAgentTasks, monitorIndex,
+            onHumanTakeover: handleHumanTakeover,
+            onStart: (request) => sessionController?.startBuiltinAgent(request) ?? false,
+            onCancel: (taskId) => sessionController?.cancelBuiltinAgent(taskId) ?? false,
+            onSetExternalAllowed: (allowed) => sessionController?.setExternalAgentAllowed(allowed) ?? false,
+          }}
           clipboard={{
             remoteClipboardNotice, clipboardStatus, clipboardDraft, setClipboardDraft,
             handlePushClipboard, handleCopyLocal, handleReadLocalAndPush,

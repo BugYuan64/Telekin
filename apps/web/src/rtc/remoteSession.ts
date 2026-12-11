@@ -17,6 +17,9 @@ import {
   clampNormalized,
   type AgentActionOutcome,
   type AgentActionRequest,
+  type AgentReportSnapshot,
+  type AgentTaskReport,
+  type BuiltinAgentTaskRequest,
   type ControlMessage,
   type ControlOwnershipState,
   type CursorShapeKind,
@@ -81,10 +84,13 @@ export class RemoteSessionController {
   private lastFeatureState: HostFeatureState | null = null;
   private lastCursorShape: CursorShapeKind = 'default';
   private lastOwnershipState: ControlOwnershipState | null = null;
+  private lastAgentSnapshot: Omit<AgentReportSnapshot, 'ownership'> | null = null;
   private cursorShapeListener: ((shape: CursorShapeKind) => void) | null = null;
   private featureStateListener: ((state: HostFeatureState) => void) | null = null;
   private featureResultListener: ((result: FeatureActionResult) => void) | null = null;
   private ownershipListener: ((state: ControlOwnershipState) => void) | null = null;
+  private agentTaskListener: ((report: AgentTaskReport) => void) | null = null;
+  private agentSnapshotListener: ((snapshot: AgentReportSnapshot) => void) | null = null;
   private agentOutcomeListener: ((outcome: AgentActionOutcome) => void) | null = null;
   private rawMediaFrameListener: ((frame: AssembledMediaFrame) => void) | null = null;
   private controlRttMs: number | null = null;
@@ -294,6 +300,22 @@ export class RemoteSessionController {
     return this.sendControl({ type: 'request_human_takeover' });
   }
 
+  public startBuiltinAgent(request: BuiltinAgentTaskRequest): boolean {
+    return this.sendControl({ type: 'builtin_agent_start', request });
+  }
+
+  public cancelBuiltinAgent(taskId?: string): boolean {
+    return this.sendControl({ type: 'builtin_agent_cancel', task_id: taskId });
+  }
+
+  public setExternalAgentAllowed(allowed: boolean): boolean {
+    return this.sendControl({ type: 'set_external_agent_allowed', allowed });
+  }
+
+  public requestAgentSnapshot(): boolean {
+    return this.sendControl({ type: 'request_agent_snapshot' });
+  }
+
   /** Forwards an agent action to the host for execution. */
   public sendAgentAction(request: AgentActionRequest): boolean {
     return this.sendControl({ type: 'agent_action', request });
@@ -326,6 +348,17 @@ export class RemoteSessionController {
     if (this.lastOwnershipState !== null) listener?.(this.lastOwnershipState);
   }
 
+  public setAgentTaskListener(listener: ((report: AgentTaskReport) => void) | null): void {
+    this.agentTaskListener = listener;
+    const report = this.lastAgentSnapshot?.active_task ?? this.lastAgentSnapshot?.recent_tasks[0];
+    if (report) listener?.(report);
+  }
+
+  public setAgentSnapshotListener(listener: ((snapshot: AgentReportSnapshot) => void) | null): void {
+    this.agentSnapshotListener = listener;
+    this.emitAgentSnapshot();
+  }
+
   /** Subscribes to new agent action outcomes for the current view. */
   public setAgentOutcomeListener(listener: ((outcome: AgentActionOutcome) => void) | null): void {
     this.agentOutcomeListener = listener;
@@ -350,6 +383,10 @@ export class RemoteSessionController {
     this.featureStateListener = null;
     this.featureResultListener = null;
     this.ownershipListener = null;
+    this.agentTaskListener = null;
+    this.agentSnapshotListener = null;
+    this.lastAgentSnapshot = null;
+    this.lastOwnershipState = null;
     this.agentOutcomeListener = null;
     this.rawMediaFrameListener = null;
     this.pc.onicecandidate = null;
@@ -440,6 +477,7 @@ export class RemoteSessionController {
       if (this.disposed) return;
       this.callbacks.onDataChannelReady();
       this.requestKeyframe();
+      this.requestAgentSnapshot();
     };
 
     this.mediaChannel.onmessage = ({ data }) => {
@@ -476,6 +514,19 @@ export class RemoteSessionController {
           const { type: _type, ...state } = msg;
           this.lastOwnershipState = state;
           this.ownershipListener?.(state);
+          this.emitAgentSnapshot();
+        } else if (msg.type === 'agent_task_update') {
+          const { type: _type, ...report } = msg;
+          this.recordAgentTask(report);
+        } else if (msg.type === 'agent_report_snapshot') {
+          const { ownership, active_task, recent_tasks } = msg;
+          this.lastOwnershipState = ownership;
+          this.lastAgentSnapshot = {
+            active_task,
+            recent_tasks: [...recent_tasks].sort((first, second) => second.updated_at_ms - first.updated_at_ms),
+          };
+          this.ownershipListener?.(ownership);
+          this.emitAgentSnapshot();
         } else if (msg.type === 'agent_action_outcome') {
           const { type: _type, ...outcome } = msg;
           this.agentOutcomeListener?.(outcome);
@@ -489,6 +540,30 @@ export class RemoteSessionController {
         // 忽略非法控制帧
       }
     };
+  }
+
+  private recordAgentTask(report: AgentTaskReport): void {
+    let activeTask = this.lastAgentSnapshot?.active_task ?? null;
+    const recentTasks = (this.lastAgentSnapshot?.recent_tasks ?? [])
+      .filter((task) => task.task_id !== report.task_id);
+    if (report.status === 'running') {
+      activeTask = report;
+    } else if (activeTask?.task_id === report.task_id) {
+      activeTask = null;
+    }
+    if (report.status !== 'running' && report.status !== 'idle') {
+      recentTasks.push(report);
+      recentTasks.sort((first, second) => second.updated_at_ms - first.updated_at_ms);
+    }
+    this.lastAgentSnapshot = { active_task: activeTask, recent_tasks: recentTasks };
+    this.agentTaskListener?.(report);
+    this.emitAgentSnapshot();
+  }
+
+  private emitAgentSnapshot(): void {
+    if (this.lastAgentSnapshot && this.lastOwnershipState) {
+      this.agentSnapshotListener?.({ ...this.lastAgentSnapshot, ownership: this.lastOwnershipState });
+    }
   }
 
   /** 在状态变化时立即发布连接概况，等待下一轮采样补齐指标。 */

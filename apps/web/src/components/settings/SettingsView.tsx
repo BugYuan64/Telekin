@@ -12,7 +12,12 @@ import React, { useEffect, useState } from 'react';
 import { Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { ClientSettings, IceServerConfig } from '../../protocol/messages';
+import {
+  DEFAULT_SIGNALING_WS_URL,
+  isValidSignalingWsUrl,
+  type ClientSettings,
+  type IceServerConfig,
+} from '../../protocol/messages';
 import {
   THEME_TOKEN_KEYS,
   type PersistedThemeState,
@@ -85,6 +90,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const [draft, setDraft] = useState<ClientSettings>(settings);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
 
   // ICE 节点新增表单
   const [newIceUrl, setNewIceUrl] = useState('');
@@ -98,10 +104,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setDraft(settings);
   }, [settings]);
 
-  /** 提交当前连接配置并短暂显示保存提示。 */
+  /** 校验并提交当前连接配置，短暂显示保存提示。 */
   const handleSaveConnection = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveSettings(draft);
+    const trimmedUrl = draft.signalingUrl.trim();
+    if (trimmedUrl && !isValidSignalingWsUrl(trimmedUrl)) {
+      setConnectionError(COPY.settings.signalingUrlInvalid);
+      return;
+    }
+    setConnectionError(null);
+    const next = { ...draft, signalingUrl: trimmedUrl };
+    setDraft(next);
+    onSaveSettings(next);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2000);
   };
@@ -170,10 +184,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               id="set-signaling-url"
               className="input mono"
               value={draft.signalingUrl}
-              onChange={(e) => setDraft({ ...draft, signalingUrl: e.target.value })}
-              placeholder={COPY.auth.serverUrlPlaceholder}
+              onChange={(e) => {
+                setDraft({ ...draft, signalingUrl: e.target.value });
+                if (connectionError) setConnectionError(null);
+              }}
+              placeholder={DEFAULT_SIGNALING_WS_URL}
             />
             <div className="field-hint">{COPY.settings.signalingUrlHint}</div>
+            {connectionError && (
+              <div className="alert-banner" data-tone="danger" style={{ marginTop: 8 }}>
+                <span>{connectionError}</span>
+              </div>
+            )}
           </div>
 
           <div>

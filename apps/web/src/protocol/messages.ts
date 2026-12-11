@@ -7,8 +7,9 @@
  */
 
 import { COPY } from '../copy/zhCN';
-import { isTauriRuntime, type HostEncoderPreference } from '../desktop/tauriBridge';
+import type { HostEncoderPreference } from '../desktop/tauriBridge';
 
+export const DEFAULT_SIGNALING_WS_URL = 'wss://remote.wsnbb.shop/ws';
 export const POINTER_CHANNEL_LABEL = 'pointer';
 export const CONTROL_CHANNEL_LABEL = 'control';
 export const MEDIA_CHANNEL_LABEL = 'media_raw';
@@ -147,18 +148,84 @@ export type ColorDepth = 'bit8' | 'bit10_hdr10';
 export type MediaTransportMode = 'webrtc_rtp' | 'webcodecs_dc';
 export type PrivilegeLevel = 'standard_user' | 'elevated_admin' | 'system_service';
 export type PrivacyScreenMode = 'off' | 'dwm_curtain' | 'virtual_display_only';
-export type ControlOwnershipMode = 'unowned' | 'human' | 'agent';
+export type ControlOwnershipMode = 'unowned' | 'human' | 'builtin_agent' | 'external_agent';
+
+export function isAgentOwnershipMode(mode: ControlOwnershipMode | null | undefined): boolean {
+  return mode === 'builtin_agent' || mode === 'external_agent';
+}
 
 export interface ControlOwnershipState {
   mode: ControlOwnershipMode;
   epoch: number;
   agent_paused: boolean;
+  external_agent_allowed: boolean;
   active_actor?: string | null;
+  active_task_id?: string | null;
 }
+
+export type ObservationCoordSpace = 'native_monitor' | 'observation_image';
+export type ObserveMode = 'auto' | 'hybrid' | 'ui_tree_only' | 'vision_only';
+export type ObservationImageFormat = 'jpeg' | 'png';
+export type UiTreeStatus = 'ok' | 'sparse' | 'timed_out' | 'unavailable' | 'skipped' | 'unsupported_platform';
+export type ObservationChannelHint = 'ui_tree' | 'hybrid' | 'vision';
 
 export interface AgentPoint {
   x: number;
   y: number;
+}
+
+export interface UiElementRect extends AgentPoint {
+  width: number;
+  height: number;
+}
+
+export interface UiElementNode {
+  element_id: string;
+  control_type: string;
+  name: string;
+  automation_id?: string | null;
+  value?: string | null;
+  is_password: boolean;
+  enabled: boolean;
+  focused: boolean;
+  interactive: boolean;
+  rect: UiElementRect;
+  image_rect?: UiElementRect | null;
+  patterns?: string[];
+}
+
+export interface UiTreeSnapshot {
+  status: UiTreeStatus;
+  window_title?: string | null;
+  process_id?: number | null;
+  capture_ms: number;
+  total_visited: number;
+  truncated: boolean;
+  elements: UiElementNode[];
+}
+
+export interface EncodedObservationImage {
+  format: ObservationImageFormat;
+  mime_type: string;
+  width: number;
+  height: number;
+  source_width: number;
+  source_height: number;
+  byte_len: number;
+  annotated: boolean;
+  data_base64: string;
+}
+
+export interface HybridObserveOptions {
+  monitor_index?: number;
+  mode?: ObserveMode;
+  max_edge?: number;
+  quality?: number;
+  format?: ObservationImageFormat;
+  annotate_elements?: boolean;
+  max_ui_nodes?: number;
+  ui_timeout_ms?: number;
+  query?: string | null;
 }
 
 export interface ObservationSnapshotMeta {
@@ -170,10 +237,27 @@ export interface ObservationSnapshotMeta {
   width: number;
   height: number;
   captured_at_ms: number;
+  image_width: number;
+  image_height: number;
+  ui_tree_status: UiTreeStatus;
+  recommended_channel: ObservationChannelHint;
+  ui_element_count: number;
+}
+
+export interface HybridObservation {
+  meta: ObservationSnapshotMeta;
+  ui_tree: UiTreeSnapshot;
+  image?: EncodedObservationImage | null;
+  recommended_channel: ObservationChannelHint;
+  routing_reason: string;
 }
 
 export type AgentAction =
   | { kind: 'screenshot_observe'; monitor_index: number }
+  | { kind: 'observe_hybrid'; options?: HybridObserveOptions }
+  | { kind: 'click_element'; element_id: string; button: MouseButtonKind }
+  | { kind: 'invoke_element'; element_id: string }
+  | { kind: 'set_element_value'; element_id: string; text: string; submit?: boolean }
   | { kind: 'move'; at: AgentPoint }
   | { kind: 'click'; at: AgentPoint; button: MouseButtonKind }
   | { kind: 'double_click'; at: AgentPoint; button: MouseButtonKind }
@@ -189,8 +273,9 @@ export type AgentAction =
 
 export interface AgentActionRequest {
   request_id: string;
-  expected_control_epoch?: number;
-  observation_id?: number;
+  expected_control_epoch?: number | null;
+  observation_id?: number | null;
+  coord_space?: ObservationCoordSpace;
   action: AgentAction;
 }
 
@@ -206,7 +291,9 @@ export type AgentErrorCode =
   | 'invalid_action'
   | 'stale_observation'
   | 'out_of_bounds_target'
+  | 'element_not_found'
   | 'ownership_changed'
+  | 'controller_busy'
   | 'permission_denied'
   | 'rate_limited'
   | 'unsupported_platform'
@@ -220,8 +307,58 @@ export interface AgentActionOutcome {
   error_code?: AgentErrorCode | null;
   message: string;
   events_accepted: number;
+  channel_used?: ObservationChannelHint | null;
   clipboard_text?: string | null;
   observation?: ObservationSnapshotMeta | null;
+}
+
+export type AgentTaskStatus = 'idle' | 'running' | 'completed' | 'interrupted_by_human' | 'failed' | 'cancelled';
+
+export interface AgentStepRecord {
+  step_index: number;
+  timestamp_ms: number;
+  channel: ObservationChannelHint;
+  action_kind: string;
+  action_summary: string;
+  status: string;
+  detail: string;
+}
+
+export interface AgentTaskReport {
+  task_id: string;
+  source: ControlOwnershipMode;
+  actor: string;
+  goal: string;
+  status: AgentTaskStatus;
+  started_at_ms: number;
+  updated_at_ms: number;
+  finished_at_ms?: number | null;
+  current_step: number;
+  max_steps: number;
+  progress_percent: number;
+  current_phase: string;
+  ui_tree_actions: number;
+  vision_actions: number;
+  steps: AgentStepRecord[];
+  summary?: string | null;
+  last_error?: string | null;
+}
+
+export interface AgentReportSnapshot {
+  ownership: ControlOwnershipState;
+  active_task?: AgentTaskReport | null;
+  recent_tasks: AgentTaskReport[];
+}
+
+export interface BuiltinAgentTaskRequest {
+  goal: string;
+  monitor_index?: number;
+  observe_mode?: ObserveMode;
+  max_steps?: number;
+  api_base_url?: string | null;
+  api_key?: string | null;
+  model?: string | null;
+  dry_run?: boolean;
 }
 
 export type VirtualDisplayCommand =
@@ -312,7 +449,13 @@ export type ControlMessage =
   | ({ type: 'host_feature_state' } & HostFeatureState)
   | ({ type: 'feature_action_result' } & FeatureActionResult)
   | { type: 'request_human_takeover' }
+  | { type: 'set_external_agent_allowed'; allowed: boolean }
+  | { type: 'builtin_agent_start'; request: BuiltinAgentTaskRequest }
+  | { type: 'builtin_agent_cancel'; task_id?: string | null }
+  | { type: 'request_agent_snapshot' }
   | ({ type: 'control_ownership_changed' } & ControlOwnershipState)
+  | ({ type: 'agent_task_update' } & AgentTaskReport)
+  | ({ type: 'agent_report_snapshot' } & AgentReportSnapshot)
   | { type: 'agent_action'; request: AgentActionRequest }
   | ({ type: 'agent_action_outcome' } & AgentActionOutcome)
   | ({ type: 'host_telemetry' } & HostTelemetry)
@@ -364,11 +507,16 @@ const SETTINGS_STORAGE_KEY = 'telekin.settings.v1';
 const AUTH_STORAGE_KEY = 'telekin.auth.v1';
 const REMOTE_INPUT_STORAGE_KEY = 'telekin.remoteInput.v1';
 
+/** 返回内置或构建环境变量指定的默认信令 WebSocket 地址。 */
+export function getDefaultSignalingWsUrl(): string {
+  const envUrl = (import.meta.env.VITE_SIGNALING_WS_URL as string | undefined)?.trim() ?? '';
+  return isValidSignalingWsUrl(envUrl) ? envUrl : DEFAULT_SIGNALING_WS_URL;
+}
+
 /** 返回默认网页客户端连接与画质配置。 */
 export function createDefaultClientSettings(): ClientSettings {
-  const envUrl = (import.meta.env.VITE_SIGNALING_WS_URL as string | undefined)?.trim() ?? '';
   return {
-    signalingUrl: envUrl,
+    signalingUrl: '',
     clientName: detectDefaultClientName(),
     defaultFps: 30,
     defaultBitrateKbps: 4000,
@@ -390,21 +538,16 @@ function detectDefaultClientName(): string {
   return COPY.clientNames.defaultWeb;
 }
 
-/** 显式配置优先，网页可回落到同源 `/ws`，原生端留空时等待用户配置。 */
+/** 显式配置优先；留空或无效时默认使用内置的 VPS 信令服务器地址。 */
 export function resolveSignalingWsUrl(configuredUrl: string): string {
   const trimmed = configuredUrl.trim();
-  if (trimmed) {
+  if (isValidSignalingWsUrl(trimmed)) {
     return trimmed;
   }
-  if (isTauriRuntime()) return '';
-  if (typeof window === 'undefined') {
-    return 'ws://127.0.0.1:9000/ws';
-  }
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+  return getDefaultSignalingWsUrl();
 }
 
-/** 校验原生端显式配置的 WebSocket 地址，避免认证请求回落到容器自身。 */
+/** 校验显式配置的 WebSocket 地址格式。 */
 export function isValidSignalingWsUrl(url: string): boolean {
   if (!url.startsWith('ws://') && !url.startsWith('wss://')) return false;
   try {
@@ -416,17 +559,13 @@ export function isValidSignalingWsUrl(url: string): boolean {
 
 /** 由信令 WebSocket 地址推导对应的 HTTP REST API 根路径。 */
 export function resolveApiBaseUrl(configuredWsUrl: string): string {
-  const trimmed = configuredWsUrl.trim();
-  if (!trimmed) {
-    if (isTauriRuntime()) return '';
-    return typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:9000';
-  }
+  const wsUrl = resolveSignalingWsUrl(configuredWsUrl);
   try {
-    const u = new URL(trimmed);
+    const u = new URL(wsUrl);
     const httpProto = u.protocol === 'wss:' ? 'https:' : 'http:';
     return `${httpProto}//${u.host}`;
   } catch {
-    return typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:9000';
+    return 'https://remote.wsnbb.shop';
   }
 }
 

@@ -1,7 +1,7 @@
 /** Keeps quick session actions within reach on compact and collapsed fullscreen stages. */
 
 import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
-import { Ellipsis } from 'lucide-react';
+import { Bot, Ellipsis } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 
@@ -17,6 +17,7 @@ interface RemoteDraggableBallProps {
   onResetInput: () => void;
   onOpenQuality: () => void;
   onOpenShortcuts: () => void;
+  onOpenAgent: () => void;
   onPrivacyToggle?: () => void;
   onSendSas?: () => void;
   onDisconnect: () => void;
@@ -43,7 +44,7 @@ function clampPosition(point: Point, bounds: Point): Point {
 
 export function RemoteDraggableBall({
   touchMode, rightClickMode, dragLocked, onTouchModeToggle, onRightClickModeToggle, onDragLockToggle,
-  onSyncLockKeys, onResetInput, onOpenQuality, onOpenShortcuts, onDisconnect,
+  onSyncLockKeys, onResetInput, onOpenQuality, onOpenShortcuts, onOpenAgent, onDisconnect,
   privacyScreenActive = false, onPrivacyToggle, onSendSas,
 }: RemoteDraggableBallProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -116,6 +117,7 @@ export function RemoteDraggableBall({
     { label: COPY.remote.resetInput, run: onResetInput },
     { label: COPY.remote.qualityTitle, run: onOpenQuality },
     { label: COPY.remote.shortcutsTitle, run: onOpenShortcuts },
+    { label: COPY.remote.agent.title, run: onOpenAgent, Icon: Bot },
     ...(onPrivacyToggle ? [{
       label: privacyScreenActive ? COPY.remote.privacyScreenOn : COPY.remote.privacyScreenOff,
       run: onPrivacyToggle,
@@ -172,7 +174,7 @@ export function RemoteDraggableBall({
             }
           }}
         >
-          {actions.map(({ label, run, pressed, danger }) => (
+          {actions.map(({ label, run, pressed, danger, Icon }) => (
             <button
               key={label}
               type="button"
@@ -180,6 +182,7 @@ export function RemoteDraggableBall({
               aria-pressed={pressed}
               onClick={() => { setOpen(false); run(); }}
             >
+              {Icon && <Icon size={15} aria-hidden="true" />}
               {label}
             </button>
           ))}

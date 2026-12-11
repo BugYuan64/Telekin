@@ -284,6 +284,8 @@ impl HostServiceManager {
             disable_input: false,
             test_pattern: false,
             ffmpeg_path: ffmpeg,
+            ipc_pipe: telekin_protocol::DEFAULT_WINDOWS_IPC_PIPE.to_string(),
+            disable_ipc: false,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let snapshot = {

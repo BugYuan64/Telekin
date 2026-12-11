@@ -5,19 +5,25 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
 bytes = "1.10"
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+jpeg-encoder = "0.6"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 telekin-protocol = { path = "../telekin-protocol" }
 tokio.workspace = true
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 webrtc = "0.12"
 
 [target.'cfg(windows)'.dependencies]
@@ -37,10 +43,13 @@ windows = { version = "0.58", features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

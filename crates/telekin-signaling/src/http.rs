@@ -24,6 +24,7 @@ struct HealthResponse {
     status: &'static str,
     protocol_version: u32,
     online_hosts: usize,
+    storage: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +164,7 @@ async fn health_handler(State(state): State<SignalingState>) -> Json<HealthRespo
         status: "ok",
         protocol_version: PROTOCOL_VERSION,
         online_hosts: state.total_online_hosts().await,
+        storage: state.storage_backend(),
     })
 }
 

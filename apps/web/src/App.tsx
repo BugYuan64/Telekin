@@ -225,16 +225,9 @@ export const App: React.FC = () => {
   const signalingWsUrl = resolveSignalingWsUrl(settings.signalingUrl);
   const apiBaseUrl = resolveApiBaseUrl(settings.signalingUrl);
   const accessToken = authSession?.accessToken ?? null;
-  const isNativeApp = platform.is_tauri || isTauriRuntime();
-  const nativeNeedsServer = isNativeApp && !isValidSignalingWsUrl(signalingWsUrl);
 
   useEffect(() => {
-    if (!accessToken || nativeNeedsServer) {
-      // 重新配置原生端地址时，要求重新登录，避免将缓存令牌交给新服务器。
-      if (nativeNeedsServer && accessToken) {
-        saveAuthSession(null);
-        setAuthSession(null);
-      }
+    if (!accessToken) {
       disposeActiveSession(false);
       setHosts([]);
       setAccountActiveHostId(null);
@@ -405,7 +398,7 @@ export const App: React.FC = () => {
       client.disconnect();
       signalingRef.current = null;
     };
-  }, [signalingWsUrl, accessToken, disposeActiveSession, nativeNeedsServer, setSessionState]);
+  }, [signalingWsUrl, accessToken, disposeActiveSession, setSessionState]);
 
   /** 保存有效登录会话并打开设备页，供信令连接使用新令牌。 */
   const handleAuthenticated = (session: AuthSession) => {
@@ -637,17 +630,13 @@ export const App: React.FC = () => {
     updateThemeTokens(targetMode, { ...DEFAULT_THEMES[targetMode] });
   };
 
-  if (!authSession || nativeNeedsServer) {
+  if (!authSession) {
     return (
       <AuthView
-        signalingUrl={settings.signalingUrl}
-        isNativeApp={platform.is_tauri || isTauriRuntime()}
+        signalingUrl={signalingWsUrl}
         clientName={settings.clientName}
         themeMode={themeState.mode}
         noticeMessage={authNotice}
-        onUpdateSignalingUrl={(nextUrl) =>
-          handleSaveSettings({ ...settings, signalingUrl: nextUrl })
-        }
         onToggleThemeMode={handleToggleThemeMode}
         onAuthenticated={handleAuthenticated}
       />

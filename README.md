@@ -37,7 +37,11 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
   - **Windows Service 与安全桌面接管 (`telekin-host/src/service.rs`)**：提供 `telekin-host service install|uninstall|status|run` 子命令、SCM 生命周期管理、`OpenInputDesktop`/`SetThreadDesktop` 安全桌面切换与动态加载 `sas.dll` 的真实 `SendSAS`（`Ctrl+Alt+Del`），并在 Tauri 桌面端提供权限与服务管理 IPC；
   - **虚拟显示器与零驱动隐私黑屏 (`telekin-host/src/display.rs` + `drivers/telekin-vdd/`)**：探测已安装的 IddCx 虚拟显示器驱动并支持动态分辨率/刷新率切换与断连自动恢复；在 Windows 10 2004+ / Windows 11 上基于 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实现对物理屏全黑、远端 DXGI 正常采集的隐私黑屏与 `Drop` 自动撤幕；另提供独立解耦的 `drivers/telekin-vdd/` UMDF 2 / IddCx 1.4 C++ 驱动参考源码与 WDK 编译签名指南；
   - **4:4:4 / HDR10 / H.265 / AV1 双通道解耦媒体引擎 (`telekin-protocol/src/media_frame.rs` + `telekin-host/src/media_transport.rs` + `apps/web/src/media/`)**：默认保留 WebRTC H.264 4:2:0 零开销通路；当选择 H.264 4:4:4、H.265 10-bit HDR10 或 AV1 时，自动切换至 24 字节小端二进制分片通道 `media_raw`（含 8 MiB 待组装字节预算与防过期丢弃）与浏览器/WebView2 原生 WebCodecs `VideoDecoder` `<canvas>` 渲染器（带实测帧率统计、瞬态关键帧自恢复与失败自动回退）；
-  - **面向 AI Agent / Computer-Use 的无头控制门面 (`telekin-protocol/src/agent.rs` + `telekin-host/src/desktop_controller.rs`)**：将屏幕观测元数据、结构化原子 GUI 动作（单击/双击/拖拽/滚轮/键入/快捷键/剪贴板/截图）、边界与上限校验、干跑模式、脱敏审计钩子及人机控制权纪元/一键接管（HITL Takeover）彻底从 WebRTC 传输层解耦，供后续无缝接入本地 MCP Server 或远程 GUI Agent。
+  - **AI Agent 全栈接入（二合一观测 + MCP Server + 内置 Agent + 三方互斥与进度总结）**：
+    - **二合一桌面观测 (`observation_image.rs` + `ui_tree.rs`)**：纯 Rust 双线性缩放与 JPEG/PNG 压缩（含可选 Set-of-Mark `[eN]` 编号框与缩放坐标等比映射）+ 独立 MTA COM 线程带超时保护的 Windows UIA 控件树采集（自动剪枝、密码框 `IsPassword` 零读取脱敏、健康度路由推荐与 `Sparse`/`TimedOut` 自动视觉降级）；支持 `ClickElement` / `InvokeElement` / `SetElementValue` 原生 UIA Pattern 与像素坐标无缝回退；
+    - **严格三方互斥与人工一键抢占 (`agent_hub.rs` + `desktop_controller.rs`)**：宿主级唯一 `AgentControlHub` 强制保证 **「人工 (Human)」「内置 Agent (BuiltinAgent)」「外部 MCP Agent (ExternalAgent)」** 同一时刻最多只有一个持有桌面控制权；人工可随时一键抢回控制权（瞬间中断拖拽与在途大模型请求、释放全部按键并暂停外部 Agent，直至人工显式恢复权限）；
+    - **标准 MCP Server (`crates/telekin-mcp` + `ipc_server.rs`)**：实现 MCP `2024-11-05` JSON-RPC 2.0 `stdio` 服务端（暴露 12 个桌面观测/控件树/键鼠/剪贴板/进度汇报工具，支持多模态 `image + text` 返回），经 Windows 命名管道 IPC（默认 `\\.\pipe\telekin-host-ipc`）接入运行中的 `telekin-host` 并具备断连自动释放租约防死锁保护；
+    - **主机进程内内置 Agent (`builtin_agent.rs`) 与前端「AI 助手」控制台 (`RemoteAgentDrawer.tsx`)**：无需 MCP/IPC 即可在主机进程内直调 `DesktopController`，支持任意 OpenAI 兼容多模态接口（Claude/OpenAI/Gemini/Qwen-VL/本地 UI-TARS 等）与干跑模式；内置 Agent 与外部 MCP Agent 均实时推送步骤时间线、进度条、通道统计（控件树 vs 视觉）与最终操控总结至网页/桌面/手机端界面。
 
 ### 已知部署与环境边界（未内置预编译内核驱动）
 - `drivers/telekin-vdd/` 仅提供可编译的 UMDF 2 / IddCx 源码与 INF 模板，仓库不随包分发未签名驱动二进制（需借助 Windows WDK 编译并完成测试签名或微软签名后加载，或配合已签名的社区 IddCx 驱动使用）；
@@ -66,14 +70,17 @@ Telekin/
 ├── crates/
 │   ├── telekin-protocol/
 │   │   ├── Cargo.toml
-│   │   └── src/ (lib.rs, agent.rs, auth.rs, control.rs, ice.rs, media_frame.rs, signaling.rs)
+│   │   └── src/ (lib.rs, agent.rs, auth.rs, control.rs, ice.rs, ipc.rs, media_frame.rs, signaling.rs)
 │   ├── telekin-signaling/
 │   │   ├── Cargo.toml
 │   │   ├── src/ (lib.rs, main.rs, accounts.rs, config.rs, http.rs, registry.rs, ws.rs)
 │   │   └── tests/signaling_flow.rs
-│   └── telekin-host/
+│   ├── telekin-host/
+│   │   ├── Cargo.toml
+│   │   └── src/ (lib.rs, main.rs, agent_hub.rs, audio.rs, builtin_agent.rs, capture.rs, clipboard.rs, config.rs, desktop_controller.rs, display.rs, encoder.rs, input.rs, ipc_server.rs, media_transport.rs, observation_image.rs, rtc.rs, service.rs, signaling.rs, ui_tree.rs)
+│   └── telekin-mcp/
 │       ├── Cargo.toml
-│       └── src/ (lib.rs, main.rs, audio.rs, capture.rs, clipboard.rs, config.rs, desktop_controller.rs, display.rs, encoder.rs, input.rs, media_transport.rs, rtc.rs, service.rs, signaling.rs)
+│       └── src/ (lib.rs, main.rs)
 ├── drivers/
 │   └── telekin-vdd/
 │       └── (README.md, TelekinVdd.inf, Driver.h, Driver.cpp)
@@ -103,7 +110,7 @@ Telekin/
                 ├── auth/AuthView.tsx
                 ├── shell/AppShell.tsx
                 ├── devices/ (DevicesView.tsx, LocalHostPanel.tsx)
-                ├── remote/ (RemoteViewport.tsx, RemoteFloatingHud.tsx, RemoteDrawers.tsx, RemoteTouchBar.tsx, RemoteDraggableBall.tsx, RemoteInputMath.ts)
+                ├── remote/ (RemoteViewport.tsx, RemoteFloatingHud.tsx, RemoteDrawers.tsx, RemoteAgentDrawer.tsx, RemoteTouchBar.tsx, RemoteDraggableBall.tsx, RemoteInputMath.ts)
                 └── settings/SettingsView.tsx
 ```
 
@@ -164,7 +171,17 @@ cargo build --workspace
 
 首次登录成功后，访问令牌会自动缓存到本地会话文件，后续重启同机被控端可省略 `--password` 直接免密重连上线。在网页控制端登录同一邮箱即可在「我的设备」中一键控制在线设备（同一账号一次只能控制一台，切换时支持一键断开旧会话并切至新设备）。
 
-### 4. Docker + Caddy 生产部署（含低内存 VPS 方案）
+### 4. 接入外部 MCP Agent 或使用内置 AI Agent
+
+- **外部 MCP 客户端（如 Codex / Claude Desktop / Antigravity）**：`telekin-host` 默认监听 Windows 命名管道 `\\.\pipe\telekin-host-ipc`（可通过 `--ipc-pipe` 定制或 `--no-ipc` 关闭）。将 `telekin-mcp.exe` 配为 stdio MCP Server 即可调用 12 个桌面观测（压缩截图 + Windows UIA 控件树）与语义/坐标操控工具，人类可在网页/手机端实时围观进度与总结并随时一键接管：
+  ```powershell
+  & "$env:TEMP\telekin-target\debug\telekin-mcp.exe" `
+    --ipc-pipe "\\.\pipe\telekin-host-ipc" `
+    --actor-name "my-mcp-agent"
+  ```
+- **内置 AI Agent**：在远程桌面工作台点击 **「AI 助手」** 抽屉，输入任务目标并配置 OpenAI 兼容多模态接口（或在被控端设置环境变量 `TELEKIN_AGENT_API_BASE`、`TELEKIN_AGENT_API_KEY`、`TELEKIN_AGENT_MODEL`）即可由主机进程内直接驱动，与外部 MCP Agent 及人工保持严格三方互斥。
+
+### 5. Docker + Caddy 生产部署（含低内存 VPS 方案）
 
 - **标准多阶段构建**：参考 `deploy/Dockerfile.server` 与 `deploy/compose.example.yaml`（需挂载持久化数据卷 `./data:/app/data:rw` 保存账号与设备绑定记录）。
 - **低内存 VPS 预编译构建**：在本地使用 `rustup target add x86_64-unknown-linux-musl` + `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld` 交叉编译静态 Linux 二进制，与 `apps/web/dist` 一同上传至 VPS，通过 `deploy/Dockerfile.prebuilt`（基于 `alpine:latest`）秒级打包。

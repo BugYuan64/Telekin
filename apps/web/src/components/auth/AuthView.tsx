@@ -3,37 +3,33 @@
  *
  * 职责：
  * - 提供邮箱登录与邮箱注册双模式表单、密码显隐切换与基础格式校验；
- * - 支持在登录前配置自定义信令服务器地址，原生端首次启动时直接显示，并集成亮/暗主题平滑切换；
+ * - 默认直连内置信令服务器，支持亮/暗主题平滑切换（自定义信令服务器统一在设置页修改）；
  * - 登录或注册成功后将有效会话回调给根应用并自动拉起同账号设备列表。
  */
 
 import React, { useState } from 'react';
-import { ChevronDown, ChevronUp, Eye, EyeOff, LogIn, Monitor, Moon, Sun, UserPlus } from 'lucide-react';
+import { Eye, EyeOff, LogIn, Monitor, Moon, Sun, UserPlus } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import { isValidSignalingWsUrl, resolveApiBaseUrl, type AuthSession } from '../../protocol/messages';
+import { resolveApiBaseUrl, type AuthSession } from '../../protocol/messages';
 import { AuthApiError, loginAccount, registerAccount } from '../../rtc/authApi';
 import type { ThemeMode } from '../../theme/themeStore';
 
 interface AuthViewProps {
   signalingUrl: string;
-  isNativeApp?: boolean;
   clientName: string;
   themeMode: ThemeMode;
   noticeMessage?: string | null;
-  onUpdateSignalingUrl: (nextUrl: string) => void;
   onToggleThemeMode: () => void;
   onAuthenticated: (session: AuthSession) => void;
 }
 
-/** 呈现账号认证表单与连接选项，将成功的登录会话交给父组件。 */
+/** 呈现账号认证表单，将成功的登录会话交给父组件。 */
 export const AuthView: React.FC<AuthViewProps> = ({
   signalingUrl,
-  isNativeApp = false,
   clientName,
   themeMode,
   noticeMessage,
-  onUpdateSignalingUrl,
   onToggleThemeMode,
   onAuthenticated,
 }) => {
@@ -42,20 +38,12 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
-  const trimmedWs = signalingUrl.trim();
-  const needsServer = isNativeApp && !isValidSignalingWsUrl(trimmedWs);
-  const [showAdvanced, setShowAdvanced] = useState(needsServer);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   /** 校验表单并调用对应认证接口，分别提示接口错误与网络异常。 */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (needsServer) {
-      setShowAdvanced(true);
-      setError(COPY.auth.appServerUrlRequired);
-      return;
-    }
     const cleanEmail = email.trim();
     if (!cleanEmail.includes('@') || password.length < 8) {
       setError(COPY.auth.invalidEmailOrPass);
@@ -231,37 +219,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
               />
             </div>
           )}
-
-          <div>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              style={{ paddingLeft: 4 }}
-              onClick={() => setShowAdvanced((v) => !v)}
-              aria-expanded={showAdvanced}
-            >
-              {showAdvanced ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-              <span>{COPY.auth.serverHintToggle}</span>
-            </button>
-            {showAdvanced && (
-              <div className="view-enter" style={{ marginTop: 8 }}>
-                <label className="field-label" htmlFor="auth-server-url">
-                  {COPY.auth.serverUrlLabel}
-                </label>
-                <input
-                  id="auth-server-url"
-                  className="input mono"
-                  value={signalingUrl}
-                  onChange={(e) => onUpdateSignalingUrl(e.target.value)}
-                  placeholder={isNativeApp ? COPY.auth.appServerUrlPlaceholder : COPY.auth.serverUrlPlaceholder}
-                  aria-describedby={needsServer ? 'auth-server-hint' : undefined}
-                />
-                {needsServer && (
-                  <p id="auth-server-hint" className="field-hint">{COPY.auth.appServerUrlRequired}</p>
-                )}
-              </div>
-            )}
-          </div>
 
           <button
             type="submit"

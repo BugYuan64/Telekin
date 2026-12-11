@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{AgentActionOutcome, AgentActionRequest, ControlOwnershipState};
+use crate::agent::{
+    AgentActionOutcome, AgentActionRequest, AgentReportSnapshot, AgentTaskReport,
+    BuiltinAgentTaskRequest, ControlOwnershipState,
+};
 
 /// 指针 DataChannel 名称（配置为无序、零重传，优先保证最新光标位置）。
 pub const POINTER_CHANNEL_LABEL: &str = "pointer";
@@ -245,8 +248,23 @@ pub enum ControlMessage {
     },
     /// 人类控制端请求立即接管桌面对抗 Agent 动作（撤销 Agent 纪元并释放所有按住按键）。
     RequestHumanTakeover,
+    /// 人工显式允许或禁止外部 MCP Agent 申请桌面控制权。
+    SetExternalAgentAllowed { allowed: bool },
+    /// 人工通过控制端发起主机内置 AI Agent 任务。
+    BuiltinAgentStart { request: BuiltinAgentTaskRequest },
+    /// 人工取消正在执行的内置 AI Agent 任务。
+    BuiltinAgentCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
+    /// 控制端主动拉取最新的控制权与 Agent 任务汇报快照。
+    RequestAgentSnapshot,
     /// 主机广播当前人机控制权状态变更（用于 UI 接管横幅与状态对账）。
     ControlOwnershipChanged(ControlOwnershipState),
+    /// 主机推送内置或外部 Agent 的实时步骤进度与最终操控总结。
+    AgentTaskUpdate(AgentTaskReport),
+    /// 主机推送完整的控制权、当前任务与近期历史任务快照。
+    AgentReportSnapshot(AgentReportSnapshot),
     /// 通过受授权可靠通道下发的 Agent 结构化原子动作请求。
     AgentAction { request: AgentActionRequest },
     /// 主机返回的 Agent 动作确定性回执。

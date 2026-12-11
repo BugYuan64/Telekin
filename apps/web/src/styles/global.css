@@ -1427,6 +1427,199 @@ textarea:focus-visible {
   min-width: 0;
 }
 
+.remote-side-drawer[data-drawer='agent'] {
+  min-width: 0;
+  max-width: 100%;
+  gap: 12px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  animation-name: telekin-view-enter;
+}
+
+.agent-card {
+  display: grid;
+  flex: none;
+  min-width: 0;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--bg-elevated) 48%, var(--bg-surface));
+}
+
+.agent-heading,
+.agent-card-row,
+.agent-banner-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.agent-heading {
+  margin: 0;
+  font-size: 14px;
+}
+
+h2.agent-heading {
+  font-size: 17px;
+}
+
+.agent-heading svg {
+  flex: none;
+  color: var(--accent-primary);
+}
+
+.agent-banner-status {
+  overflow-wrap: anywhere;
+}
+
+.agent-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.agent-card .agent-meta,
+.agent-meta,
+.agent-banner-status span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.agent-card .pill,
+.agent-card .btn {
+  max-width: 100%;
+  min-height: 26px;
+  height: auto;
+  padding-block: 4px;
+  white-space: normal;
+}
+
+.agent-card .btn {
+  min-height: 32px;
+  justify-self: start;
+}
+
+.agent-permission,
+.agent-api-fields {
+  display: grid;
+  gap: 8px;
+}
+
+.agent-permission,
+.agent-api-overrides {
+  padding-top: 9px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.agent-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.agent-field {
+  min-width: 0;
+}
+
+.agent-field .input,
+.agent-field .select {
+  padding-inline: 8px;
+}
+
+.agent-goal {
+  display: block;
+  font-family: inherit;
+}
+
+.agent-api-overrides summary {
+  width: fit-content;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.agent-api-overrides summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.agent-api-fields {
+  margin-top: 10px;
+}
+
+.agent-progress-label {
+  justify-content: space-between;
+}
+
+.agent-progress-track {
+  height: 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-subtle) 72%, var(--bg-canvas));
+}
+
+.agent-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-primary);
+}
+
+.agent-step-list,
+.agent-history-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-step-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 8px 0;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 13px;
+}
+
+.agent-step-index {
+  display: grid;
+  place-items: center;
+  align-self: start;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent-primary) 14%, var(--bg-surface));
+  color: var(--accent-primary);
+  font-size: 11px;
+}
+
+.agent-summary-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-inline-start: 2px solid var(--accent-primary);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--accent-primary) 8%, var(--bg-surface));
+  white-space: pre-wrap;
+}
+
+.agent-section-label {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.agent-history-list li {
+  display: grid;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 /* Group codec and display controls and let their status badges wrap. */
 .stage3-section {
   margin-top: 12px;
@@ -1479,6 +1672,9 @@ textarea:focus-visible {
 @media (max-width: 960px) {
   .remote-body {
     flex-direction: column;
+  }
+  .remote-workspace[data-fullscreen='false'] .remote-body:has(> [data-drawer='agent']) {
+    flex: 1 0 auto;
   }
   .remote-side-drawer {
     width: 100%;
@@ -1892,6 +2088,19 @@ textarea:focus-visible {
 
   .remote-workspace[data-fullscreen='true'] .touch-controls-bar {
     max-height: min(74px, 35%);
+  }
+}
+
+@media (orientation: landscape) and (max-height: 520px) and (max-width: 960px) {
+  .remote-workspace[data-fullscreen='false'] .remote-body:has(> [data-drawer='agent']) {
+    flex: 1;
+    flex-direction: row;
+    min-height: 160px;
+  }
+
+  .remote-workspace[data-fullscreen='false'] .remote-side-drawer[data-drawer='agent'] {
+    width: min(320px, 46%);
+    max-height: none;
   }
 }
 

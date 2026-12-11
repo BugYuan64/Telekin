@@ -46,7 +46,9 @@ use webrtc::rtp_transceiver::rtp_codec::{
 use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
+use crate::agent_hub::{AgentControlHub, HostAgentEvent};
 use crate::audio::SystemAudioPipeline;
+use crate::builtin_agent::start_builtin_agent_task;
 use crate::capture::{create_frame_source, enumerate_monitors};
 use crate::config::{HostConfig, MAX_STREAM_BITRATE_KBPS, MAX_STREAM_FPS};
 use crate::desktop_controller::DesktopController;
@@ -219,6 +221,7 @@ async fn send_feature_result(dc: &RTCDataChannel, feature: &str, result: Result<
 async fn update_display(
     features: &SessionFeatures,
     live: &watch::Sender<LiveStreamState>,
+    agent_hub: &AgentControlHub,
     input: &Mutex<DesktopController>,
     test_pattern: bool,
     command: VirtualDisplayCommand,
@@ -243,7 +246,9 @@ async fn update_display(
             VirtualDisplayCommand::RefreshTopology => Ok("已刷新显示拓扑".into()),
         };
         // 恢复操作可能只成功一部分，仍须同步坐标并使旧观测失效。
-        replace_monitors(live, &mut controller, enumerate_monitors(test_pattern));
+        let fresh_monitors = enumerate_monitors(test_pattern);
+        agent_hub.update_monitors(fresh_monitors.clone());
+        replace_monitors(live, &mut controller, fresh_monitors);
         result
     })?;
     Ok(message)
@@ -318,13 +323,16 @@ pub struct HostRtcSession {
 impl HostRtcSession {
     /// 使用下发的 ICE 服务器和本地配置创建 PeerConnection、H.264 与 Opus 轨道及后台任务。
     /// 注册 ICE 回传和控制通道回调，初始化失败时返回出错阶段，供信令层通知控制端。
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         session_id: String,
+        client_name: String,
         ice_servers: Vec<IceServerConfig>,
         config: HostConfig,
         monitors: Vec<MonitorInfo>,
         resolved_encoder: ResolvedEncoder,
         signaling_tx: mpsc::Sender<SignalingMessage>,
+        agent_hub: Arc<AgentControlHub>,
     ) -> Result<Self, String> {
         let mut media_engine = MediaEngine::default();
 
@@ -446,14 +454,9 @@ impl HostRtcSession {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let initial_monitor = select_monitor(&monitors, config.monitor_index);
-        let controller = DesktopController::new_with_options(
-            initial_monitor,
-            config.disable_input,
-            config.clipboard_enabled,
-            config.test_pattern,
-        );
-        let takeover_signal = controller.human_takeover_signal();
-        let input = Arc::new(Mutex::new(controller));
+        let input = agent_hub.controller();
+        input.lock().await.set_active_monitor(initial_monitor);
+        let takeover_signal = agent_hub.takeover_signal();
         let counters = Arc::new(TelemetryCounters::new(&config));
         let control_dc_slot: DataChannelSlot = Arc::new(Mutex::new(None));
         let ffmpeg_path = config.ffmpeg_path.clone();
@@ -530,14 +533,14 @@ impl HostRtcSession {
                     ) {
                         let mut controller = input_ref.lock().await;
                         features.restore();
-                        controller.release_all();
+                        controller.human_release_all();
                         if state == RTCPeerConnectionState::Disconnected {
                             replace_monitors(
                                 &cfg_tx,
                                 &mut controller,
                                 enumerate_monitors(test_pattern),
                             );
-                        } else {
+                        } else if !controller.ownership_state().mode.is_agent() {
                             controller.invalidate_observations();
                         }
                         drop(controller);
@@ -602,6 +605,8 @@ impl HostRtcSession {
         // 4. 绑定控制端创建的 `pointer` 与 `control` 双 DataChannel
         {
             let input_ref = Arc::clone(&input);
+            let agent_hub_ref = Arc::clone(&agent_hub);
+            let client_name_ref = client_name.clone();
             let takeover_signal = takeover_signal.clone();
             let cfg_tx = stream_cfg_tx.clone();
             let features = Arc::clone(&features);
@@ -611,6 +616,8 @@ impl HostRtcSession {
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let label = dc.label().to_owned();
                 let input_ref = Arc::clone(&input_ref);
+                let agent_hub_ref = Arc::clone(&agent_hub_ref);
+                let client_name_ref = client_name_ref.clone();
                 let takeover_signal = takeover_signal.clone();
                 let cfg_tx = cfg_tx.clone();
                 let features = Arc::clone(&features);
@@ -660,22 +667,33 @@ impl HostRtcSession {
                         let dc_for_open = dc_for_reply.clone();
                         let features_for_open = Arc::downgrade(&features);
                         let cfg_tx_for_open = cfg_tx.clone();
+                        let hub_for_open = Arc::clone(&agent_hub_ref);
                         dc.on_open(Box::new(move || {
                             Box::pin(async move {
                                 if let (Some(dc), Some(features)) =
                                     (dc_for_open.upgrade(), features_for_open.upgrade())
                                 {
                                     features.send_snapshot(&dc, &cfg_tx_for_open).await;
+                                    let snapshot = hub_for_open.snapshot().await;
+                                    send_control(
+                                        &dc,
+                                        ControlMessage::AgentReportSnapshot(snapshot),
+                                    )
+                                    .await;
                                 }
                             })
                         }));
                         let input_for_msg = Arc::clone(&input_ref);
+                        let hub_for_msg = Arc::clone(&agent_hub_ref);
+                        let client_name_for_msg = client_name_ref.clone();
                         let cfg_tx_for_msg = cfg_tx.clone();
                         let features_for_msg = Arc::downgrade(&features);
 
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let dc_for_reply = dc_for_reply.clone();
                             let input_for_msg = Arc::clone(&input_for_msg);
+                            let hub_for_msg = Arc::clone(&hub_for_msg);
+                            let client_name_for_msg = client_name_for_msg.clone();
                             let takeover_signal = takeover_signal.clone();
                             let cfg_tx_for_msg = cfg_tx_for_msg.clone();
                             let features_for_msg = features_for_msg.clone();
@@ -737,11 +755,63 @@ impl HostRtcSession {
                                     }
                                     ControlMessage::RequestHumanTakeover => {
                                         takeover_signal.request();
-                                        let state =
-                                            input_for_msg.lock().await.request_human_takeover(None);
+                                        let state = hub_for_msg
+                                            .request_human_takeover(Some(
+                                                client_name_for_msg.clone(),
+                                            ))
+                                            .await;
                                         send_control(
                                             &dc_for_reply,
                                             ControlMessage::ControlOwnershipChanged(state),
+                                        )
+                                        .await;
+                                    }
+                                    ControlMessage::SetExternalAgentAllowed { allowed } => {
+                                        let state =
+                                            hub_for_msg.set_external_agent_allowed(allowed).await;
+                                        send_control(
+                                            &dc_for_reply,
+                                            ControlMessage::ControlOwnershipChanged(state),
+                                        )
+                                        .await;
+                                    }
+                                    ControlMessage::BuiltinAgentStart { request } => {
+                                        match start_builtin_agent_task(
+                                            Arc::clone(&hub_for_msg),
+                                            request,
+                                        )
+                                        .await
+                                        {
+                                            Ok((_task_id, state)) => {
+                                                send_control(
+                                                    &dc_for_reply,
+                                                    ControlMessage::ControlOwnershipChanged(state),
+                                                )
+                                                .await;
+                                            }
+                                            Err((_code, message)) => {
+                                                send_control(
+                                                    &dc_for_reply,
+                                                    ControlMessage::FeatureActionResult {
+                                                        ok: false,
+                                                        feature: "builtin_agent".into(),
+                                                        message,
+                                                    },
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                    ControlMessage::BuiltinAgentCancel { task_id } => {
+                                        let _ = hub_for_msg
+                                            .cancel_builtin_task(task_id.as_deref())
+                                            .await;
+                                    }
+                                    ControlMessage::RequestAgentSnapshot => {
+                                        let snapshot = hub_for_msg.snapshot().await;
+                                        send_control(
+                                            &dc_for_reply,
+                                            ControlMessage::AgentReportSnapshot(snapshot),
                                         )
                                         .await;
                                     }
@@ -795,6 +865,7 @@ impl HostRtcSession {
                                         let result = update_display(
                                             &features,
                                             &cfg_tx_for_msg,
+                                            &hub_for_msg,
                                             &input_for_msg,
                                             test_pattern,
                                             command,
@@ -892,6 +963,8 @@ impl HostRtcSession {
                                     | ControlMessage::FeatureActionResult { .. }
                                     | ControlMessage::ControlOwnershipChanged(_)
                                     | ControlMessage::AgentActionOutcome(_)
+                                    | ControlMessage::AgentTaskUpdate(_)
+                                    | ControlMessage::AgentReportSnapshot(_)
                                     | ControlMessage::HostTelemetry { .. }
                                     | ControlMessage::PongControl { .. }
                                     | ControlMessage::CursorShape { .. } => {}
@@ -1017,6 +1090,7 @@ impl HostRtcSession {
         // 9. 光标形状变化或控制通道更换时推送，发送失败则在下次轮询重试。
         {
             let test_pattern = config.test_pattern;
+            let dc_slot = Arc::clone(&control_dc_slot);
             let mut sd_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(120));
@@ -1028,7 +1102,7 @@ impl HostRtcSession {
                             if changed.is_err() || *sd_rx.borrow() { break; }
                         }
                         _ = ticker.tick() => {
-                            let dc = control_dc_slot.lock().await.clone();
+                            let dc = dc_slot.lock().await.clone();
                             let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) else {
                                 continue;
                             };
@@ -1047,6 +1121,43 @@ impl HostRtcSession {
                                 && dc.send_text(raw).await.is_ok()
                             {
                                 last_sent = Some((shape, Arc::downgrade(&dc)));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 10. 订阅主机级三方控制权与 Agent 任务进度/总结事件，实时推送给在线人类控制端。
+        {
+            let mut events_rx = agent_hub.subscribe();
+            let hub_for_events = Arc::clone(&agent_hub);
+            let dc_slot = Arc::clone(&control_dc_slot);
+            let mut sd_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = sd_rx.changed() => {
+                            if changed.is_err() || *sd_rx.borrow() { break; }
+                        }
+                        event = events_rx.recv() => {
+                            let msg = match event {
+                                Ok(HostAgentEvent::OwnershipChanged(state)) => {
+                                    ControlMessage::ControlOwnershipChanged(state)
+                                }
+                                Ok(HostAgentEvent::TaskUpdated(report)) => {
+                                    ControlMessage::AgentTaskUpdate(report)
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    ControlMessage::AgentReportSnapshot(
+                                        hub_for_events.snapshot().await,
+                                    )
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            };
+                            let dc = dc_slot.lock().await.clone();
+                            if let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) {
+                                send_control(&dc, msg).await;
                             }
                         }
                     }
@@ -1121,14 +1232,16 @@ impl HostRtcSession {
         self.close().await;
     }
 
-    /// 先恢复主机显示和输入状态，再关闭连接。
+    /// 先恢复主机显示和人工输入状态（不破坏仍在运行的 Agent 租约），再关闭连接。
     pub async fn close(&self) {
         let _ = self.shutdown_tx.send(true);
         {
             let mut controller = self.input.lock().await;
             self.cleanup.features.restore();
-            controller.release_all();
-            controller.invalidate_observations();
+            controller.human_release_all();
+            if !controller.ownership_state().mode.is_agent() {
+                controller.invalidate_observations();
+            }
         }
         let _ = self.pc.close().await;
     }
@@ -1147,8 +1260,10 @@ impl Drop for SessionCleanup {
         let _ = self.shutdown_tx.send(true);
         self.features.restore();
         if let Ok(mut input) = self.input.try_lock() {
-            input.release_all();
-            input.invalidate_observations();
+            input.human_release_all();
+            if !input.ownership_state().mode.is_agent() {
+                input.invalidate_observations();
+            }
         }
     }
 }
@@ -1474,7 +1589,7 @@ async fn run_audio_pipeline(
 }
 
 /// 根据协议索引选择显示器，索引不存在时使用列表首项，列表为空时提供默认 1280×720 描述。
-fn select_monitor(monitors: &[MonitorInfo], index: u32) -> MonitorInfo {
+pub(crate) fn select_monitor(monitors: &[MonitorInfo], index: u32) -> MonitorInfo {
     monitors
         .iter()
         .find(|m| m.index == index)

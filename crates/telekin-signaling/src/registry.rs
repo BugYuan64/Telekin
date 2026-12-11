@@ -103,16 +103,43 @@ pub struct SignalingState {
 }
 
 impl SignalingState {
-    /// 根据配置加载账号和绑定记录，并初始化空的在线注册表。
-    /// 仓储打开失败时返回初始化错误。
+    /// 根据配置同步加载本地 JSON 或内存账号仓储，并初始化空的在线注册表。
+    /// 若配置了 `database_url`，请调用异步构造器 [`SignalingState::new_async`]。
     pub fn new(config: SignalingConfig) -> Result<Self, String> {
+        if config
+            .database_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            return Err(
+                "已配置 database_url，请使用 SignalingState::new_async 初始化 PostgreSQL 仓储"
+                    .to_string(),
+            );
+        }
         let accounts = AccountStore::open(
             config.data_dir.as_deref(),
             config.auth_max_failures,
             config.auth_window_secs,
             config.token_ttl_days,
         )?;
-        Ok(Self {
+        Ok(Self::from_parts(config, accounts))
+    }
+
+    /// 根据配置异步初始化 PostgreSQL、本地 JSON 或内存账号仓储。
+    pub async fn new_async(config: SignalingConfig) -> Result<Self, String> {
+        let accounts = AccountStore::open_with_database(
+            config.data_dir.as_deref(),
+            config.database_url.as_deref(),
+            config.auth_max_failures,
+            config.auth_window_secs,
+            config.token_ttl_days,
+        )
+        .await?;
+        Ok(Self::from_parts(config, accounts))
+    }
+
+    fn from_parts(config: SignalingConfig, accounts: AccountStore) -> Self {
+        Self {
             config: Arc::new(config),
             accounts,
             runtime: Arc::new(RwLock::new(RuntimeInner {
@@ -121,7 +148,12 @@ impl SignalingState {
                 sessions: HashMap::new(),
                 account_active_session: HashMap::new(),
             })),
-        })
+        }
+    }
+
+    /// 返回当前生效的持久化存储后端类型（`postgres` / `json` / `memory`）。
+    pub fn storage_backend(&self) -> &'static str {
+        self.accounts.backend_name()
     }
 
     /// 访问持久化账号与设备绑定仓储。

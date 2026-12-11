@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub mod accounts;
 pub mod config;
 pub mod http;
+mod pg_store;
 pub mod registry;
 pub mod ws;
 

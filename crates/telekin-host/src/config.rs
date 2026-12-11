@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use telekin_protocol::{validate_email, validate_host_id};
+use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, validate_email, validate_host_id};
 
 /// 启动配置、运行期画质调整和信令能力通告共用的视频帧率上限。
 pub(crate) const MAX_STREAM_FPS: u32 = 120;
@@ -129,6 +129,12 @@ pub struct HostCli {
     /// FFmpeg 可执行路径。
     #[arg(long, env = "TELEKIN_FFMPEG_PATH")]
     pub ffmpeg_path: Option<String>,
+    /// 本机 MCP 外部 Agent 接入的 IPC 管道名称（Windows 命名管道）。
+    #[arg(long, env = "TELEKIN_IPC_PIPE")]
+    pub ipc_pipe: Option<String>,
+    /// 禁用本机外部 MCP Agent IPC 监听服务。
+    #[arg(long)]
+    pub no_ipc: bool,
 }
 
 /// 被控端 TOML 配置及启动后的生效值，供信令和媒体会话使用。
@@ -170,6 +176,10 @@ pub struct HostConfig {
     pub test_pattern: bool,
     #[serde(default = "default_ffmpeg_path")]
     pub ffmpeg_path: String,
+    #[serde(default = "default_ipc_pipe")]
+    pub ipc_pipe: String,
+    #[serde(default)]
+    pub disable_ipc: bool,
 }
 
 /// 持久化到 JSON 的登录会话缓存，通过信令服务地址和账号邮箱约束令牌复用范围。
@@ -180,8 +190,10 @@ pub struct CachedHostSession {
     pub access_token: String,
 }
 
+pub const DEFAULT_SIGNALING_URL: &str = "wss://remote.wsnbb.shop/ws";
+
 fn default_signaling_url() -> String {
-    "ws://127.0.0.1:9000/ws".to_string()
+    DEFAULT_SIGNALING_URL.to_string()
 }
 
 /// 优先使用 Windows 用户应用数据目录，其次使用用户主目录，最后使用当前目录。
@@ -259,6 +271,10 @@ fn default_ffmpeg_path() -> String {
     "ffmpeg".to_string()
 }
 
+fn default_ipc_pipe() -> String {
+    DEFAULT_WINDOWS_IPC_PIPE.to_string()
+}
+
 /// 去掉配置值首尾的空白并保留显式路径。对于空值或默认命令名，优先使用当前可执行文件
 /// 同目录下的 FFmpeg，找不到时返回 `ffmpeg` 供系统查找。
 pub fn resolve_ffmpeg_binary(configured: &str) -> String {
@@ -301,6 +317,8 @@ impl Default for HostConfig {
             disable_input: false,
             test_pattern: false,
             ffmpeg_path: default_ffmpeg_path(),
+            ipc_pipe: default_ipc_pipe(),
+            disable_ipc: false,
         }
     }
 }
@@ -368,6 +386,15 @@ impl HostConfig {
         }
         if let Some(ffmpeg) = &cli.ffmpeg_path {
             cfg.ffmpeg_path.clone_from(ffmpeg);
+        }
+        if let Some(ipc_pipe) = &cli.ipc_pipe {
+            let trimmed = ipc_pipe.trim();
+            if !trimmed.is_empty() {
+                cfg.ipc_pipe = trimmed.to_string();
+            }
+        }
+        if cli.no_ipc {
+            cfg.disable_ipc = true;
         }
 
         // 过滤模板占位符

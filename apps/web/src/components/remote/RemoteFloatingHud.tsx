@@ -1,7 +1,7 @@
 /** Displays remote session telemetry and dispatches toolbar actions to the viewport. */
 
 import { useEffect, useState } from 'react';
-import { ChevronDown, ChevronUp, Clipboard, Crosshair, Eye, EyeOff, Keyboard, KeyRound, Maximize2, Minimize2,
+import { Bot, ChevronDown, ChevronUp, Clipboard, Crosshair, Eye, EyeOff, Keyboard, KeyRound, Maximize2, Minimize2,
   Minus, MousePointer2, PhoneOff, Plus, RefreshCw, Sliders, Volume2, VolumeX } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
@@ -29,6 +29,7 @@ const DRAWER_OPTIONS = [
   { drawer: 'clipboard', label: COPY.remote.clipboardTitle, Icon: Clipboard },
   { drawer: 'quality', label: COPY.remote.qualityTitle, Icon: Sliders },
   { drawer: 'shortcuts', label: COPY.remote.shortcutsTitle, Icon: KeyRound },
+  { drawer: 'agent', label: COPY.remote.agent.title, Icon: Bot },
 ] as const;
 
 interface RemoteFloatingHudProps {

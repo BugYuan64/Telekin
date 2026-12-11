@@ -32,19 +32,21 @@ async fn main() {
     let listen_addr = config.listen_addr;
     let static_dir = config.static_dir.clone();
     let data_dir = config.data_dir.clone();
+    let db_summary = config.redacted_database_url();
     let ice_summary: Vec<String> = config
         .ice_servers
         .iter()
         .map(|s| s.redacted_summary())
         .collect();
 
-    let state = match SignalingState::new(config) {
+    let state = match SignalingState::new_async(config).await {
         Ok(s) => s,
         Err(err) => {
             error!("初始化信令与账号存储失败: {err}");
             std::process::exit(1);
         }
     };
+    let storage_backend = state.storage_backend();
     let app = build_router(state, static_dir.clone());
 
     let listener = match TcpListener::bind(listen_addr).await {
@@ -57,6 +59,8 @@ async fn main() {
 
     info!(
         listen_addr = %listen_addr,
+        storage = storage_backend,
+        database = ?db_summary,
         data_dir = ?data_dir,
         static_dir = ?static_dir,
         ice_servers = ?ice_summary,

@@ -10,6 +10,7 @@
 //! 通过 `tokio-tungstenite` 收发 `telekin_protocol` 定义的 JSON 消息。
 //! 服务端负责账号校验和会话授权，媒体及控制通道由 WebRTC 会话管理。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -19,9 +20,11 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
+use crate::agent_hub::AgentControlHub;
 use crate::config::{CachedHostSession, HostConfig, clear_cached_session, save_cached_session};
 use crate::encoder::ResolvedEncoder;
-use crate::rtc::HostRtcSession;
+use crate::ipc_server::run_ipc_server;
+use crate::rtc::{HostRtcSession, select_monitor};
 
 /// 被控端运行期状态，供命令行日志与 Windows 桌面一体端 UI 和系统托盘同步展示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,10 +82,33 @@ pub async fn run_host_agent_with_control<F>(
 ) where
     F: Fn(HostAgentStatus) + Send + Sync + 'static,
 {
+    let initial_monitor = select_monitor(&monitors, config.monitor_index);
+    let agent_hub = AgentControlHub::new(
+        initial_monitor,
+        monitors.clone(),
+        config.disable_input,
+        config.clipboard_enabled,
+        config.test_pattern,
+    );
+    let ipc_task = if !config.disable_ipc && !*shutdown_rx.borrow() {
+        let pipe_name = config.ipc_pipe.clone();
+        let hub_for_ipc = Arc::clone(&agent_hub);
+        let ipc_shutdown = shutdown_rx.clone();
+        info!(pipe = %pipe_name, "启动本机外部 MCP Agent IPC 监听服务");
+        Some(tokio::spawn(async move {
+            if let Err(err) = run_ipc_server(pipe_name.clone(), hub_for_ipc, ipc_shutdown).await {
+                warn!(pipe = %pipe_name, error = %err, "本机 MCP IPC 监听异常退出");
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut agent = HostAgent {
         config,
         monitors,
         resolved_encoder,
+        agent_hub: Arc::clone(&agent_hub),
         on_status: &on_status,
         backoff_secs: 1,
     };
@@ -96,6 +122,10 @@ pub async fn run_host_agent_with_control<F>(
             }
             Err(ConnectionOutcome::FatalAuth(message)) => {
                 error!(reason = %message, "账号认证失败，请检查邮箱/密码或重新登录");
+                let _ = agent_hub.cancel_builtin_task(None).await;
+                if let Some(task) = ipc_task {
+                    task.abort();
+                }
                 on_status(HostAgentStatus::Error { message });
                 return;
             }
@@ -114,6 +144,14 @@ pub async fn run_host_agent_with_control<F>(
                 agent.backoff_secs = (agent.backoff_secs * 2).min(15);
             }
         }
+    }
+    let _ = agent_hub.cancel_builtin_task(None).await;
+    if let Some(mut task) = ipc_task
+        && tokio::time::timeout(Duration::from_secs(1), &mut task)
+            .await
+            .is_err()
+    {
+        task.abort();
     }
     on_status(HostAgentStatus::Stopped);
 }
@@ -138,6 +176,7 @@ struct HostAgent<'a> {
     config: HostConfig,
     monitors: Vec<MonitorInfo>,
     resolved_encoder: ResolvedEncoder,
+    agent_hub: Arc<AgentControlHub>,
     on_status: &'a (dyn Fn(HostAgentStatus) + Send + Sync),
     backoff_secs: u64,
 }
@@ -350,11 +389,13 @@ impl HostAgent<'_> {
                 }
                 match HostRtcSession::start(
                     session_id.clone(),
+                    client_name.clone(),
                     ice_servers,
                     config.clone(),
                     self.monitors.clone(),
                     self.resolved_encoder,
                     out_tx.clone(),
+                    Arc::clone(&self.agent_hub),
                 )
                 .await
                 {
