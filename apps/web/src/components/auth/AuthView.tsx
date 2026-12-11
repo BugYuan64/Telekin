@@ -17,9 +17,11 @@ import type { ThemeMode } from '../../theme/themeStore';
 
 interface AuthViewProps {
   signalingUrl: string;
+  isCustomSignalingUrl?: boolean;
   clientName: string;
   themeMode: ThemeMode;
   noticeMessage?: string | null;
+  onResetSignalingUrl?: () => void;
   onToggleThemeMode: () => void;
   onAuthenticated: (session: AuthSession) => void;
 }
@@ -27,9 +29,11 @@ interface AuthViewProps {
 /** 呈现账号认证表单，将成功的登录会话交给父组件。 */
 export const AuthView: React.FC<AuthViewProps> = ({
   signalingUrl,
+  isCustomSignalingUrl = false,
   clientName,
   themeMode,
   noticeMessage,
+  onResetSignalingUrl,
   onToggleThemeMode,
   onAuthenticated,
 }) => {
@@ -40,16 +44,19 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [displayName, setDisplayName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [networkFailure, setNetworkFailure] = useState(false);
 
   /** 校验表单并调用对应认证接口，分别提示接口错误与网络异常。 */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanEmail = email.trim();
     if (!cleanEmail.includes('@') || password.length < 8) {
+      setNetworkFailure(false);
       setError(COPY.auth.invalidEmailOrPass);
       return;
     }
     setError(null);
+    setNetworkFailure(false);
     setSubmitting(true);
     try {
       const apiBase = resolveApiBaseUrl(signalingUrl);
@@ -68,8 +75,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
       onAuthenticated(session);
     } catch (err) {
       if (err instanceof AuthApiError) {
+        setNetworkFailure(err.code === 'network');
         setError(err.message);
       } else {
+        setNetworkFailure(true);
         setError(COPY.auth.networkError);
       }
     } finally {
@@ -153,10 +162,24 @@ export const AuthView: React.FC<AuthViewProps> = ({
             data-testid="auth-alert"
           >
             <span>{error || noticeMessage}</span>
+            {networkFailure && isCustomSignalingUrl && onResetSignalingUrl && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ marginLeft: 'auto', flexShrink: 0 }}
+                onClick={() => {
+                  onResetSignalingUrl();
+                  setError(null);
+                  setNetworkFailure(false);
+                }}
+              >
+                {COPY.auth.resetDefaultServer}
+              </button>
+            )}
           </div>
         )}
 
-        <form className="form-stack" onSubmit={handleSubmit}>
+        <form className="form-stack" onSubmit={handleSubmit} noValidate>
           <div>
             <label className="field-label" htmlFor="auth-email">
               {COPY.auth.emailLabel}

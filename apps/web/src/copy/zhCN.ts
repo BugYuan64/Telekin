@@ -34,6 +34,10 @@ export const COPY = {
     hidePassword: '隐藏密码',
     invalidEmailOrPass: '请输入有效邮箱且密码不少于 8 位字符',
     networkError: '无法连接服务端，请检查网络或信令地址',
+    networkErrorWithHost: (baseUrl: string) => `无法连接服务端（${baseUrl}），请检查手机网络或代理设置`,
+    timeoutErrorWithHost: (baseUrl: string, secs: number) =>
+      `连接服务端超时（${secs} 秒，${baseUrl}），请检查当前网络是否可访问服务端`,
+    resetDefaultServer: '恢复默认服务器',
   },
   clientNames: {
     android: 'Android 浏览器',

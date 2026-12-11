@@ -62,6 +62,7 @@ import {
   type HostFeatureState,
   type RemoteInputPreferences,
 } from '../protocol/messages';
+import { AuthApiError, loginAccount } from '../rtc/authApi';
 import { RemoteSessionController } from '../rtc/remoteSession';
 import {
   DEFAULT_THEMES,
@@ -197,6 +198,33 @@ describe('native signaling configuration & login/settings boundary', () => {
     );
     expect(settingsMarkup).toContain('set-signaling-url');
     expect(settingsMarkup).toContain(DEFAULT_SIGNALING_WS_URL);
+  });
+
+  it('aborts hung auth requests on timeout and surfaces the target host', async () => {
+    const fetchMock = vi.fn(
+      (_input: unknown, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await expect(
+        loginAccount(
+          'https://remote.wsnbb.shop',
+          { email: 'a@example.com', password: 'Password123' },
+          30,
+        ),
+      ).rejects.toMatchObject({
+        name: 'Error',
+        code: 'network',
+        message: expect.stringContaining('https://remote.wsnbb.shop'),
+      } satisfies Partial<AuthApiError>);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

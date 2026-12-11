@@ -335,6 +335,12 @@ impl AccountStore {
             }
         }
 
+        info!(
+            email = %normalized_email,
+            label = %token_label,
+            storage = self.backend_name(),
+            "邮箱账号登录成功"
+        );
         Ok((profile, raw_token))
     }
 

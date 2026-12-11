@@ -31,6 +31,8 @@ import {
   type RuntimePlatformInfo,
 } from './desktop/tauriBridge';
 import {
+  DEFAULT_SIGNALING_WS_URL,
+  getDefaultSignalingWsUrl,
   isValidSignalingWsUrl,
   loadAuthSession,
   loadClientSettings,
@@ -631,12 +633,18 @@ export const App: React.FC = () => {
   };
 
   if (!authSession) {
+    const isCustomSignalingUrl =
+      Boolean(settings.signalingUrl.trim()) &&
+      signalingWsUrl !== getDefaultSignalingWsUrl() &&
+      signalingWsUrl !== DEFAULT_SIGNALING_WS_URL;
     return (
       <AuthView
         signalingUrl={signalingWsUrl}
+        isCustomSignalingUrl={isCustomSignalingUrl}
         clientName={settings.clientName}
         themeMode={themeState.mode}
         noticeMessage={authNotice}
+        onResetSignalingUrl={() => handleSaveSettings({ ...settings, signalingUrl: '' })}
         onToggleThemeMode={handleToggleThemeMode}
         onAuthenticated={handleAuthenticated}
       />

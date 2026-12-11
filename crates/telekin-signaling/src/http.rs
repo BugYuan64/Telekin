@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use telekin_protocol::{ErrorCode, HostSummary, IceServerConfig, PROTOCOL_VERSION, UserProfile};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
+use tower_http::trace::TraceLayer;
 
 use crate::registry::SignalingState;
 use crate::ws::ws_handler;
@@ -80,8 +81,17 @@ struct OkResponse {
 pub fn build_router(state: SignalingState, static_dir: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+        ]);
 
     let router = Router::new()
         .route("/api/health", get(health_handler))
@@ -94,7 +104,8 @@ pub fn build_router(state: SignalingState, static_dir: Option<PathBuf>) -> Route
         .route("/api/ice-servers", get(ice_servers_handler))
         .route("/ws", get(ws_handler))
         .with_state(state)
-        .layer(cors);
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
 
     if let Some(dir) = static_dir.filter(|p| p.exists()) {
         let index_file = dir.join("index.html");
