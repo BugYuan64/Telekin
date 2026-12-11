@@ -10,6 +10,7 @@ import {
   computeAdaptiveTarget,
   computeMatchedDisplayMode,
   computeScaledVideoRect,
+  computeTrackpadCursorStep,
   computeTransformedPointToNormalized,
   createAdaptiveQualityState,
   cursorShapeToCss,
@@ -1399,5 +1400,80 @@ it.each(['builtin_agent', 'external_agent'] as const)('renders the %s takeover b
     } finally {
       banner.mockRestore();
     }
+  });
+});
+
+describe('mobile landscape remote layout & 1:1 relative cursor', () => {
+  it('moves the trackpad cursor 1:1 with touch pixel displacement across normal and zoomed views', () => {
+    const videoBox = { width: 800, height: 450 };
+    const start = { x: 0.5, y: 0.5 };
+
+    // 1x zoom, sensitivity 1.0: moving finger (+80px, -45px) moves normalized cursor (+0.1, -0.1) => exact (+80px, -45px) on screen.
+    const step1 = computeTrackpadCursorStep(start, 80, -45, videoBox, 1, 1);
+    expect(step1.x).toBeCloseTo(0.6, 6);
+    expect(step1.y).toBeCloseTo(0.4, 6);
+
+    // 2x zoom, sensitivity 1.0: displayed span doubles, so (+80px, +45px) moves normalized cursor (+0.05, +0.05) => still exact 1:1 on screen.
+    const stepZoomed = computeTrackpadCursorStep(start, 80, 45, videoBox, 2, 1);
+    expect(stepZoomed.x).toBeCloseTo(0.55, 6);
+    expect(stepZoomed.y).toBeCloseTo(0.55, 6);
+
+    // Clamps cleanly within [0, 1].
+    const clamped = computeTrackpadCursorStep({ x: 0.98, y: 0.02 }, 500, -500, videoBox, 1, 1);
+    expect(clamped).toEqual({ x: 1, y: 0 });
+  });
+
+  it('renders mobile landscape dock, floating mouse buttons, scroll track and always-visible cursor only on mobile controllers', () => {
+    const sampleHost = {
+      host_id: 'bjy',
+      display_name: 'BJY',
+      online: true,
+      monitors: [{ index: 0, name: 'Primary', width: 2560, height: 1600, left: 0, top: 0, primary: true }],
+      capabilities: { video_codecs: ['H264'], audio: true, clipboard: true, max_fps: 60 },
+      bound_at_ms: 1,
+      last_seen_ms: 2,
+      active_session: true,
+    };
+    const baseProps: ComponentProps<typeof RemoteViewport> = {
+      host: sampleHost,
+      sessionState: 'connected',
+      sessionController: null,
+      mediaStream: null,
+      stats: null,
+      remoteClipboardText: '',
+      remoteClipboardNotice: null,
+      defaultStreamConfig: { fps: 30, bitrate_kbps: 4000, max_width: 1920 },
+      errorMessage: null,
+      onGoDevices: () => {},
+      onDisconnect: () => {},
+    };
+
+    const mobileHtml = renderToStaticMarkup(
+      createElement(RemoteViewport, { ...baseProps, autoLandscape: true, mobileController: true }),
+    );
+    expect(mobileHtml).toContain('data-testid="mobile-remote-shell"');
+    expect(mobileHtml).toContain('data-testid="mobile-right-dock"');
+    expect(mobileHtml).toContain('data-testid="mobile-dock-ops"');
+    expect(mobileHtml).toContain('data-testid="mobile-dock-keyboard"');
+    expect(mobileHtml).toContain('data-testid="mobile-dock-desktop"');
+    expect(mobileHtml).toContain('data-testid="mobile-dock-taskview"');
+    expect(mobileHtml).toContain('操作');
+    expect(mobileHtml).toContain('键盘');
+    expect(mobileHtml).toContain('显示桌面');
+    expect(mobileHtml).toContain('展示所有窗口');
+    expect(mobileHtml).toContain('data-testid="mobile-mouse-left"');
+    expect(mobileHtml).toContain('data-testid="mobile-mouse-right"');
+    expect(mobileHtml).toContain('data-testid="mobile-mouse-middle"');
+    expect(mobileHtml).toContain('data-testid="mobile-scroll-track"');
+    expect(mobileHtml).toContain('data-testid="mobile-virtual-cursor"');
+    expect(mobileHtml).not.toContain('data-testid="right-click-mode-btn"');
+
+    const desktopHtml = renderToStaticMarkup(
+      createElement(RemoteViewport, { ...baseProps, autoLandscape: false, mobileController: false }),
+    );
+    expect(desktopHtml).toContain('data-testid="preset-smooth"');
+    expect(desktopHtml).toContain('data-testid="right-click-mode-btn"');
+    expect(desktopHtml).not.toContain('data-testid="mobile-right-dock"');
+    expect(desktopHtml).not.toContain('data-testid="mobile-mouse-overlay"');
   });
 });

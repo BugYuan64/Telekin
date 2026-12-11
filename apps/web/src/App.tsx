@@ -247,7 +247,7 @@ export const App: React.FC = () => {
   currentDeviceInfoRef.current = currentDeviceInfo;
   const isMobileClient = isMobileOrTouchClient(platform.os);
   const hasActiveSession = sessionState === 'negotiating' || sessionState === 'connected';
-  const immersiveSession = activeTab === 'session' && hasActiveSession;
+  const immersiveSession = isMobileClient && activeTab === 'session' && hasActiveSession;
 
   useEffect(() => {
     if (!accessToken) {
@@ -788,6 +788,7 @@ export const App: React.FC = () => {
           sessionController={sessionRef.current}
           mediaStream={mediaStream}
           autoLandscape={isMobileClient}
+          mobileController={isMobileClient}
           slowNegotiationNotice={slowNegotiationNotice}
           stats={stats}
           remoteClipboardText={remoteClipboardText}

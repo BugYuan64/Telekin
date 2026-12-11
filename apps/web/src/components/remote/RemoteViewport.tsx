@@ -8,12 +8,18 @@ import { enterRemoteLandscapeMode, exitRemoteLandscapeMode } from '../../desktop
 import { probeClientMediaCapabilities, isProfileSupportedByClient, type ClientMediaCapabilities } from '../../media/MediaCodecProbe';
 import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
-  clampNormalized, loadRemoteInputPreferences, saveRemoteInputPreferences,
+  loadRemoteInputPreferences, saveRemoteInputPreferences,
   type AgentTaskReport, type ChromaSubsampling, type ColorDepth, type ControlOwnershipState, type CursorShapeKind, type FeatureActionResult,
   type HostFeatureState, type HostSummary, type MediaTransportMode, type MouseButtonKind,
   type PrivacyScreenMode, type RemoteInputPreferences, type StreamConfig, type VideoCodec, type VirtualDisplayCommand,
 } from '../../protocol/messages';
 import type { ConnectionStats, RemoteSessionController } from '../../rtc/remoteSession';
+import {
+  MobileMouseOverlay,
+  MobileRemotePanels,
+  MobileRightDock,
+  type MobilePanelTab,
+} from './MobileRemoteControls';
 import { RemoteAgentTakeoverBanner } from './RemoteAgentDrawer';
 import { RemoteDraggableBall } from './RemoteDraggableBall';
 import { RemoteDrawers, RemoteFeatureNotice, type DisplayModePreset, type RemoteDrawer } from './RemoteDrawers';
@@ -23,6 +29,7 @@ import {
   clampPanOffset,
   computeMatchedDisplayMode,
   computeScaledVideoRect,
+  computeTrackpadCursorStep,
   computeTransformedPointToNormalized,
   createAdaptiveQualityState,
   cursorShapeToCss,
@@ -104,6 +111,7 @@ interface RemoteViewportProps {
   defaultStreamConfig: StreamConfig;
   errorMessage: string | null;
   autoLandscape?: boolean;
+  mobileController?: boolean;
   slowNegotiationNotice?: string | null;
   onGoDevices: () => void;
   onDisconnect: () => void;
@@ -112,9 +120,10 @@ interface RemoteViewportProps {
 /** Renders the stream and forwards stage input through the active session controller. */
 export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   host, sessionState, sessionController, mediaStream, stats, remoteClipboardText,
-  remoteClipboardNotice, defaultStreamConfig, errorMessage, autoLandscape, slowNegotiationNotice,
-  onGoDevices, onDisconnect,
+  remoteClipboardNotice, defaultStreamConfig, errorMessage, autoLandscape, mobileController,
+  slowNegotiationNotice, onGoDevices, onDisconnect,
 }) => {
+  const isMobileRemote = mobileController ?? Boolean(autoLandscape);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -157,7 +166,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [adaptiveDegraded, setAdaptiveDegraded] = useState(false);
   const [sessionNotice, setSessionNotice] = useState<{ message: string; tone?: 'warn' } | null>(null);
   const [drawerTab, setDrawerTab] = useState<RemoteDrawer | 'none'>('none');
-  const [touchMode, setTouchMode] = useState<TouchMode>('direct');
+  const [mobilePanel, setMobilePanel] = useState<MobilePanelTab>('none');
+  const [showFloatingMouse, setShowFloatingMouse] = useState(true);
+  const touchModeUserSetRef = useRef(false);
+  const [touchMode, setTouchModeState] = useState<TouchMode>(isMobileRemote ? 'trackpad' : 'direct');
+  const setTouchMode = useCallback((next: TouchMode | ((current: TouchMode) => TouchMode)) => {
+    touchModeUserSetRef.current = true;
+    setTouchModeState(next);
+  }, []);
   const [rightClickMode, setRightClickMode] = useState(false);
   const [dragLocked, setDragLocked] = useState(false);
   const [stickyModifiers, setStickyModifiers] = useState<ReadonlySet<string>>(stickyModifiersRef.current);
@@ -212,7 +228,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     && viewportSize.width > viewportSize.height;
   const hideLocalCursor = isPointerLocked || inputPrefs.hideLocalCursor;
 
-  /** ??????????????????????? */
+  /** 退出横屏锁定与沉浸模式，避免多次重复调用原生接口。 */
   const exitLandscape = useCallback(() => {
     if (!landscapeActiveRef.current) return;
     landscapeActiveRef.current = false;
@@ -225,6 +241,19 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     void enterRemoteLandscapeMode();
     return exitLandscape;
   }, [shouldUseLandscape, exitLandscape]);
+
+  useEffect(() => {
+    if (isMobileRemote && !touchModeUserSetRef.current) {
+      setTouchModeState('trackpad');
+    }
+  }, [isMobileRemote]);
+
+  // 移动端相对触控连接就绪时，主动将远端鼠标对齐到当前常驻虚拟光标位置。
+  useEffect(() => {
+    if (!isMobileRemote || touchMode !== 'trackpad' || sessionState !== 'connected' || !sessionController) return;
+    const pos = virtualCursorRef.current;
+    sessionController.sendMouseMove(pos.x, pos.y);
+  }, [isMobileRemote, sessionController, sessionState, touchMode]);
 
   useEffect(() => {
     saveRemoteInputPreferences(inputPrefs);
@@ -475,14 +504,20 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
-    const observer = new ResizeObserver(() => {
+    const syncStageSize = () => {
       setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
       const current = transformRef.current;
       updateTransform(current.zoom, current.pan);
-    });
+    };
+    syncStageSize();
+    const observer = new ResizeObserver(syncStageSize);
     observer.observe(stage);
-    return () => observer.disconnect();
-  }, [hasStage, updateTransform]);
+    window.addEventListener('orientationchange', syncStageSize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('orientationchange', syncStageSize);
+    };
+  }, [hasStage, isMobileRemote, updateTransform]);
 
   /** Releases physical keys when focus leaves the stage while preserving intentional sticky holds. */
   const releasePhysicalKeys = () => {
@@ -812,18 +847,19 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     sessionController?.sendMouseButton(button, false, point.x, point.y);
   };
 
-  /** Begins a touch sequence or upgrades it to a two-finger gesture. */
+  /** Begins a touch sequence or upgrades it to a two-finger gesture (scoped to stage touches). */
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!sessionController || e.touches.length === 0) return;
+    const touches = e.targetTouches.length > 0 ? e.targetTouches : e.touches;
+    if (!sessionController || touches.length === 0) return;
     const previous = touchTrackRef.current;
     window.clearTimeout(previous?.longPressTimer);
-    const { point, distance } = measureTouches(e.touches);
+    const { point, distance } = measureTouches(touches);
     const track: TouchTrack = {
       start: point,
       last: point,
       moved: previous?.moved ?? false,
-      fingerCount: e.touches.length,
-      pinch: e.touches.length >= 2 ? { initialDistance: distance, distance, active: false } : undefined,
+      fingerCount: touches.length,
+      pinch: touches.length >= 2 ? { initialDistance: distance, distance, active: false } : undefined,
     };
     touchTrackRef.current = track;
     if (touchMode !== 'direct' || track.fingerCount !== 1) return;
@@ -873,16 +909,18 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     pinch.distance = distance;
   };
 
-  /** Forwards one-finger motion against the same video geometry used for clicks. */
+  /** Forwards one-finger motion against the same video geometry used for clicks (1:1 relative in trackpad mode). */
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     const track = touchTrackRef.current;
     const stage = stageRef.current;
-    if (!sessionController || !stage || !track || !e.touches.length || e.touches.length !== track.fingerCount) return;
-    const { point, distance } = measureTouches(e.touches);
+    const touches = e.targetTouches.length > 0 ? e.targetTouches : e.touches;
+    if (!sessionController || !stage || !track || !touches.length || touches.length !== track.fingerCount) return;
+    const { point, distance } = measureTouches(touches);
     if (track.pinch) {
       moveTwoFingers(track, point, distance);
     } else {
-      if (Math.hypot(point.x - track.start.x, point.y - track.start.y) > 8) {
+      const moveThreshold = touchMode === 'trackpad' ? 4 : 8;
+      if (Math.hypot(point.x - track.start.x, point.y - track.start.y) > moveThreshold) {
         track.moved = true;
         window.clearTimeout(track.longPressTimer);
       }
@@ -892,13 +930,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         sessionController.sendMouseMove(pos.x, pos.y);
       } else {
         const box = computeScaledVideoRect(stage.clientWidth, stage.clientHeight, videoWidth, videoHeight, viewScaleMode);
-        const current = virtualCursorRef.current;
-        const scale = transformRef.current.zoom;
-        const sensitivity = 1.35 * inputPrefs.pointerSensitivity;
-        const next = {
-          x: clampNormalized(current.x + (point.x - track.last.x) * sensitivity / (box.width * scale)),
-          y: clampNormalized(current.y + (point.y - track.last.y) * sensitivity / (box.height * scale)),
-        };
+        const next = computeTrackpadCursorStep(
+          virtualCursorRef.current,
+          point.x - track.last.x,
+          point.y - track.last.y,
+          box,
+          transformRef.current.zoom,
+          inputPrefs.pointerSensitivity,
+        );
         virtualCursorRef.current = next;
         setVirtualCursor(next);
         sessionController.sendMouseMove(next.x, next.y);
@@ -1200,6 +1239,270 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const videoBox = computeScaledVideoRect(stageSize.width, stageSize.height, videoWidth, videoHeight, viewScaleMode);
   const clickPoint = () => touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
 
+  const handleMobileMouseButtonChange = useCallback((button: MouseButtonKind, pressed: boolean) => {
+    if (!sessionController) return;
+    const point = touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
+    if (pressed) {
+      pressedMouseButtonsRef.current.add(button);
+    } else {
+      pressedMouseButtonsRef.current.delete(button);
+    }
+    sessionController.sendMouseButton(button, pressed, point.x, point.y);
+  }, [sessionController, touchMode]);
+
+  const handleMobileScrollWheel = useCallback((deltaY: number) => {
+    if (!sessionController) return;
+    const { deltaX, deltaY: scaledY } = applyWheelPreferences(0, deltaY, 0, inputPrefs);
+    sessionController.sendMouseWheel(deltaX, scaledY);
+  }, [inputPrefs, sessionController]);
+
+  const showAlwaysVisibleCursor = touchMode === 'trackpad' && !isPointerLocked && !sessionEnded;
+  const cursorStyle: React.CSSProperties = stageSize.width > 0 && stageSize.height > 0
+    ? {
+        left: stageSize.width / 2 + pan.x + (videoBox.left + virtualCursor.x * videoBox.width - stageSize.width / 2) * zoom,
+        top: stageSize.height / 2 + pan.y + (videoBox.top + virtualCursor.y * videoBox.height - stageSize.height / 2) * zoom,
+      }
+    : {
+        left: `${virtualCursor.x * 100}%`,
+        top: `${virtualCursor.y * 100}%`,
+      };
+
+  const renderStageMedia = (touchEndUsesTargetTouches: boolean) => (
+    <div
+      ref={stageRef}
+      className={isMobileRemote ? 'viewport-stage viewport-stage-mobile' : 'viewport-stage'}
+      tabIndex={0}
+      data-hide-local-cursor={hideLocalCursor ? 'true' : 'false'}
+      style={{ cursor: hideLocalCursor ? 'none' : cursorShapeToCss(remoteCursorShape) }}
+      onMouseMove={handleMouseMove}
+      onMouseDown={(e) => handleMouseButton(e, true)}
+      onMouseUp={(e) => handleMouseButton(e, false)}
+      onContextMenu={(e) => e.preventDefault()}
+      onKeyDown={handleKeyDown}
+      onKeyUp={handleKeyUp}
+      onBlur={releasePhysicalKeys}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={(e) => finishTouch(touchEndUsesTargetTouches ? e.targetTouches.length : e.touches.length, false)}
+      onTouchCancel={() => finishTouch(0, true)}
+      data-pointer-locked={isPointerLocked}
+      data-testid="remote-viewport"
+    >
+      <div
+        className="viewport-video-frame"
+        style={{
+          position: 'absolute', inset: 0, transformOrigin: 'center', pointerEvents: 'none',
+          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+        }}
+      >
+        <video
+          ref={videoRef}
+          className="viewport-video"
+          autoPlay
+          playsInline
+          hidden={useWebCodecsCanvas}
+          style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
+          onLoadedMetadata={handleVideoReady}
+          onCanPlay={handleVideoReady}
+          onResize={(e) => {
+            const { videoWidth: width, videoHeight: height } = e.currentTarget;
+            setRtcVideoSize({ width, height });
+          }}
+          data-scale-mode={viewScaleMode}
+          data-testid="remote-video"
+        />
+        <canvas
+          ref={canvasRef}
+          className="viewport-canvas"
+          hidden={!useWebCodecsCanvas}
+          style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
+          data-scale-mode={viewScaleMode}
+          data-testid="remote-canvas"
+        />
+      </div>
+
+      {showAlwaysVisibleCursor && (
+        isMobileRemote ? (
+          <div
+            className="mobile-virtual-cursor"
+            style={cursorStyle}
+            aria-hidden="true"
+            data-testid="mobile-virtual-cursor"
+          >
+            <svg viewBox="0 0 24 28" width="22" height="26" fill="none">
+              <path
+                d="M2.5 2.5L2.5 22.8L7.6 17.8L11.2 25.2L14.4 23.6L10.8 16.3L17.9 16.3L2.5 2.5Z"
+                fill="#d8ff2e"
+                stroke="#111827"
+                strokeWidth="1.9"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+        ) : sessionState === 'connected' ? (
+          <div className="virtual-cursor" style={cursorStyle} />
+        ) : null
+      )}
+
+      {!((mediaStream && hasVideoFrame) || hasRawVideoFrame) && (
+        <div className="viewport-overlay-center">
+          <div className="waiting-radar" aria-hidden="true" />
+          <strong style={{ fontSize: 15 }}>{COPY.sessionState[sessionState]}</strong>
+          <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+            {COPY.remote.waitingVideo}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+
+  if (isMobileRemote) {
+    return (
+      <div
+        ref={workspaceRef}
+        className="mobile-remote-shell"
+        data-testid="mobile-remote-shell"
+        onBlur={(e) => {
+          if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) releaseInputs();
+        }}
+      >
+        <div className="mobile-remote-stage-wrap">
+          {renderStageMedia(true)}
+
+          <MobileMouseOverlay
+            visible={showFloatingMouse && !sessionEnded}
+            onMouseButtonChange={handleMobileMouseButtonChange}
+            onScrollWheel={handleMobileScrollWheel}
+          />
+
+          <div className="mobile-remote-banners">
+            <RemoteAgentTakeoverBanner
+              ownershipState={ownershipState}
+              agentTask={agentTask}
+              isFullscreen={false}
+              onHumanTakeover={handleHumanTakeover}
+            />
+            {errorMessage && (
+              <div className="alert-banner" data-tone="danger">
+                <span>{errorMessage}</span>
+              </div>
+            )}
+            {slowNegotiationNotice && !hasVideoFrame && !useWebCodecsCanvas && (
+              <div className="alert-banner" data-tone="warn" role="status">
+                <span>{slowNegotiationNotice}</span>
+              </div>
+            )}
+            {audioBlocked && (
+              <div className="alert-banner" data-tone="warn">
+                <span>{COPY.remote.unlockAudioPrompt}</span>
+                <button type="button" className="btn btn-sm btn-primary" onClick={unlockAudio}>
+                  {COPY.remote.audioOn}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <MobileRemotePanels
+            activePanel={mobilePanel}
+            onClose={() => setMobilePanel('none')}
+            host={host}
+            sessionState={sessionState}
+            stats={stats}
+            monitorIndex={streamConfigRef.current.monitor_index ?? reportedMonitor}
+            activePreset={activePreset}
+            touchMode={touchMode}
+            onTouchModeChange={setTouchMode}
+            showFloatingMouse={showFloatingMouse}
+            onToggleFloatingMouse={setShowFloatingMouse}
+            audioMuted={audioMuted}
+            onAudioToggle={() => (audioMuted ? unlockAudio() : setAudioMuted(true))}
+            privacyActive={privacyActive}
+            onPrivacyToggle={sessionState === 'connected' ? togglePrivacy : undefined}
+            inputPrefs={inputPrefs}
+            onInputPrefChange={onInputPrefChange}
+            onMonitorSelect={selectMonitor}
+            onPresetSelect={selectPreset}
+            onRequestKeyframe={() => sessionController?.requestKeyframe()}
+            onOpenDrawer={(drawer) => setDrawerTab(drawer)}
+            onGoDevices={goDevices}
+            onDisconnect={disconnect}
+            stickyModifiers={stickyModifiers}
+            onToggleStickyModifier={toggleStickyModifier}
+            onSendShortcut={sendShortcut}
+            onSendSas={handleSendSas}
+            onReleaseInputs={releaseInputs}
+            mobileTextDraft={mobileTextDraft}
+            onMobileTextDraftChange={setMobileTextDraft}
+            onDirectTextSubmit={handleDirectText}
+            onMobilePasteText={handleMobilePasteText}
+          />
+
+          {drawerTab !== 'none' && (
+            <div
+              className="mobile-panel-backdrop"
+              onClick={() => setDrawerTab('none')}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchMove={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+            >
+              <div className="mobile-secondary-drawer" onClick={(e) => e.stopPropagation()}>
+                <div className="mobile-secondary-drawer-top">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setDrawerTab('none')}
+                    aria-label={COPY.remote.mobileDock.closePanel}
+                  >
+                    <X size={16} />
+                    <span>{COPY.remote.mobileDock.closePanel}</span>
+                  </button>
+                </div>
+                <RemoteDrawers
+                  activeDrawer={drawerTab}
+                  agent={{
+                    connected: sessionState === 'connected' && Boolean(sessionController),
+                    ownershipState, agentTask, recentTasks: recentAgentTasks, monitorIndex,
+                    onHumanTakeover: handleHumanTakeover,
+                    onStart: (request) => sessionController?.startBuiltinAgent(request) ?? false,
+                    onCancel: (taskId) => sessionController?.cancelBuiltinAgent(taskId) ?? false,
+                    onSetExternalAllowed: (allowed) => sessionController?.setExternalAgentAllowed(allowed) ?? false,
+                  }}
+                  clipboard={{
+                    remoteClipboardNotice, clipboardStatus, clipboardDraft, setClipboardDraft,
+                    handlePushClipboard, handleCopyLocal, handleReadLocalAndPush,
+                  }}
+                  quality={{
+                    host, fps, setFps, bitrateKbps, setBitrateKbps, maxWidth, setMaxWidth, monitorIndex, setMonitorDraft,
+                    audioVolume, setAudioVolume, useWebCodecsCanvas, codec, setCodec, chroma, setChroma, colorDepth, setColorDepth,
+                    virtualDisplayDriver: hostFeatureState?.virtual_display_driver,
+                    displayMode, setDisplayMode, sendDisplayCommand, onMatchClientResolution: matchClientResolution,
+                    inputPrefs, onInputPrefChange, handleApplyQuality,
+                  }}
+                  shortcuts={{
+                    sendShortcut, releaseInputs, handleSyncLockKeys, handleResetInput,
+                    privilegeLevel: hostFeatureState?.privilege_level,
+                    handleSendSas, privacyActive, togglePrivacy, featureNotice, mobileTextDraft, setMobileTextDraft,
+                    handleDirectText, handleMobilePasteText,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        <MobileRightDock
+          activePanel={mobilePanel}
+          onTogglePanel={(panel) => {
+            setDrawerTab('none');
+            setMobilePanel((current) => (current === panel ? 'none' : panel));
+          }}
+          onShowDesktop={() => sendShortcut(['MetaLeft', 'KeyD'])}
+          onShowTaskView={() => sendShortcut(['MetaLeft', 'Tab'])}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       ref={workspaceRef}
@@ -1330,79 +1633,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
       <div className="remote-body" style={isFullscreen ? { minHeight: 'min(260px, 45dvh)' } : undefined}>
         <div className="remote-stage-layout" style={{ position: 'relative', display: 'flex', flex: 1, minWidth: 0 }}>
-          <div
-            ref={stageRef}
-            className="viewport-stage"
-            tabIndex={0}
-            data-hide-local-cursor={hideLocalCursor ? 'true' : 'false'}
-            style={{ cursor: hideLocalCursor ? 'none' : cursorShapeToCss(remoteCursorShape) }}
-            onMouseMove={handleMouseMove}
-            onMouseDown={(e) => handleMouseButton(e, true)}
-            onMouseUp={(e) => handleMouseButton(e, false)}
-            onContextMenu={(e) => e.preventDefault()}
-            onKeyDown={handleKeyDown}
-            onKeyUp={handleKeyUp}
-            onBlur={releasePhysicalKeys}
-            onTouchStart={handleTouchStart}
-            onTouchMove={handleTouchMove}
-            onTouchEnd={(e) => finishTouch(e.touches.length, false)}
-            onTouchCancel={() => finishTouch(0, true)}
-            data-pointer-locked={isPointerLocked}
-            data-testid="remote-viewport"
-          >
-            <div
-              className="viewport-video-frame"
-              style={{
-                position: 'absolute', inset: 0, transformOrigin: 'center', pointerEvents: 'none',
-                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-              }}
-            >
-              <video
-                ref={videoRef}
-                className="viewport-video"
-                autoPlay
-                playsInline
-                hidden={useWebCodecsCanvas}
-                style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
-                onLoadedMetadata={handleVideoReady}
-                onCanPlay={handleVideoReady}
-                onResize={(e) => {
-                  const { videoWidth: width, videoHeight: height } = e.currentTarget;
-                  setRtcVideoSize({ width, height });
-                }}
-                data-scale-mode={viewScaleMode}
-                data-testid="remote-video"
-              />
-              <canvas
-                ref={canvasRef}
-                className="viewport-canvas"
-                hidden={!useWebCodecsCanvas}
-                style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
-                data-scale-mode={viewScaleMode}
-                data-testid="remote-canvas"
-              />
-            </div>
-
-            {touchMode === 'trackpad' && sessionState === 'connected' && !isPointerLocked && (
-              <div
-                className="virtual-cursor"
-                style={{
-                  left: stageSize.width / 2 + pan.x + (videoBox.left + virtualCursor.x * videoBox.width - stageSize.width / 2) * zoom,
-                  top: stageSize.height / 2 + pan.y + (videoBox.top + virtualCursor.y * videoBox.height - stageSize.height / 2) * zoom,
-                }}
-              />
-            )}
-
-            {!((mediaStream && hasVideoFrame) || hasRawVideoFrame) && (
-              <div className="viewport-overlay-center">
-                <div className="waiting-radar" aria-hidden="true" />
-                <strong style={{ fontSize: 15 }}>{COPY.sessionState[sessionState]}</strong>
-                <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-                  {COPY.remote.waitingVideo}
-                </span>
-              </div>
-            )}
-          </div>
+          {renderStageMedia(false)}
           {hasStage && (isCompactViewport || (isFullscreen && hudCollapsed)) && (
             <RemoteDraggableBall
               touchMode={touchMode}

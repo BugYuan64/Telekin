@@ -490,6 +490,24 @@ textarea:focus-visible {
   }
 }
 
+/* 移动端进入远控后无论横屏宽度是否超过 900px，均彻底隐藏应用侧栏并铺满纯黑视口。 */
+.app-shell[data-immersive-session='true'] .app-rail,
+.app-shell[data-immersive-session='true'] .mobile-topbar,
+.app-shell[data-immersive-session='true'] .mobile-tab-bar {
+  display: none !important;
+}
+
+.app-shell[data-immersive-session='true'] .main-canvas-frame {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: #000000;
+}
+
+.app-shell[data-immersive-session='true'] .page-scroll.remote-full-bleed {
+  padding: 0;
+}
+
 .sidebar-brand-mark {
   width: 40px;
   height: 40px;
@@ -1546,6 +1564,376 @@ button.device-row-main:focus-visible {
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 6;
+}
+
+/* ==================== 手机/安卓横屏专属远控布局 ==================== */
+
+.mobile-remote-shell {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background-color: #000000;
+  color: #f3f6fb;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mobile-remote-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  background-color: #000000;
+  overflow: hidden;
+}
+
+.viewport-stage-mobile {
+  border: 0;
+  border-radius: 0;
+  min-height: 0;
+  background-color: #000000;
+  box-shadow: none;
+}
+
+.viewport-stage-mobile .viewport-video,
+.viewport-stage-mobile .viewport-canvas {
+  background-color: #000000;
+  box-shadow: none;
+}
+
+/* 移动端常驻高对比指针光标（锚点严格对齐箭头尖端）。 */
+.mobile-virtual-cursor {
+  position: absolute;
+  width: 22px;
+  height: 26px;
+  transform: translate(-2px, -2px);
+  pointer-events: none;
+  z-index: 8;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.72));
+  will-change: left, top;
+}
+
+/* 悬浮鼠标圆钮与右侧竖向滚轮条容器，非控件区完全穿透到触控舞台。 */
+.mobile-mouse-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.mobile-mouse-bottom-pair {
+  position: absolute;
+  left: 50%;
+  bottom: max(15%, 44px);
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  pointer-events: none;
+}
+
+.mobile-mouse-right-cluster {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.mobile-mouse-btn {
+  pointer-events: auto;
+  width: 60px;
+  height: 60px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  background-color: rgba(114, 120, 130, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  touch-action: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34);
+  transition: transform 90ms ease, background-color 90ms ease, border-color 90ms ease;
+}
+
+.mobile-mouse-btn-middle {
+  width: 56px;
+  height: 56px;
+}
+
+.mobile-mouse-btn[data-pressed='true'],
+.mobile-mouse-btn:active {
+  transform: scale(0.93);
+  background-color: rgba(43, 124, 255, 0.42);
+  border-color: rgba(125, 180, 255, 0.8);
+}
+
+.mobile-scroll-track {
+  pointer-events: auto;
+  width: 34px;
+  height: 152px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background-color: rgba(84, 90, 100, 0.54);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34);
+}
+
+.mobile-scroll-thumb {
+  width: 26px;
+  height: 56px;
+  border-radius: 999px;
+  background-color: rgba(226, 230, 237, 0.94);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: transform 60ms linear;
+}
+
+.mobile-scroll-arrow {
+  width: 0;
+  height: 0;
+  border-left: 4.5px solid transparent;
+  border-right: 4.5px solid transparent;
+}
+
+.mobile-scroll-arrow-up {
+  border-bottom: 6px solid #2b7cff;
+}
+
+.mobile-scroll-arrow-down {
+  border-top: 6px solid #2b7cff;
+}
+
+.mobile-scroll-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: #2b7cff;
+}
+
+/* 右侧固定极简深色操作栏（操作 / 键盘 / 显示桌面 / 展示所有窗口）。 */
+.mobile-right-dock {
+  flex: 0 0 calc(78px + env(safe-area-inset-right));
+  width: calc(78px + env(safe-area-inset-right));
+  padding: max(8px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) 4px;
+  background-color: #090a0d;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-evenly;
+  gap: 6px;
+  z-index: 20;
+}
+
+.mobile-dock-btn {
+  width: 100%;
+  padding: 8px 2px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(228, 233, 242, 0.88);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  text-align: center;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.mobile-dock-btn:active,
+.mobile-dock-btn[data-active='true'] {
+  background-color: rgba(43, 124, 255, 0.2);
+  color: #60a5fa;
+}
+
+.mobile-remote-banners {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(520px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 16;
+}
+
+.mobile-remote-banners > * {
+  pointer-events: auto;
+}
+
+.mobile-panel-backdrop {
+  position: absolute;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.45);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 25;
+}
+
+.mobile-panel-sheet {
+  width: min(360px, 88%);
+  height: 100%;
+  background-color: rgba(16, 21, 30, 0.96);
+  color: #e6edf7;
+  border-left: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  animation: telekin-slide-in-right 180ms var(--ease-out-expo) both;
+}
+
+.mobile-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.mobile-panel-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: #f8fafc;
+}
+
+.mobile-panel-subtitle {
+  margin-top: 3px;
+  font-size: 11px;
+  color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mobile-panel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-panel-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.mobile-panel-toggle {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background-color: rgba(255, 255, 255, 0.04);
+  color: #e6edf7;
+}
+
+.mobile-panel-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mobile-panel-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  gap: 8px;
+}
+
+.mobile-keyboard-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mobile-secondary-drawer {
+  width: min(380px, 90%);
+  height: 100%;
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mobile-secondary-drawer-top {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 10px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.mobile-secondary-drawer .remote-side-drawer {
+  width: 100%;
+  max-height: none;
+  flex: 1;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+@media (max-height: 430px) {
+  .mobile-mouse-bottom-pair {
+    bottom: 24px;
+    gap: 18px;
+  }
+
+  .mobile-mouse-btn {
+    width: 52px;
+    height: 52px;
+  }
+
+  .mobile-mouse-btn-middle {
+    width: 48px;
+    height: 48px;
+  }
+
+  .mobile-scroll-track {
+    height: 128px;
+  }
+
+  .mobile-right-dock {
+    flex-basis: calc(76px + env(safe-area-inset-right));
+    width: calc(76px + env(safe-area-inset-right));
+  }
 }
 
 .remote-side-drawer {

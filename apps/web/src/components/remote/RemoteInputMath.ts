@@ -131,6 +131,31 @@ export function clientPointToNormalized(
   return computeTransformedPointToNormalized(clientX, clientY, elementRect, videoWidth, videoHeight, 'fit', 1, 0, 0);
 }
 
+/**
+ * Computes the next normalized cursor coordinates for relative touch-pad motion.
+ * At sensitivity 1.0, moving a finger by (deltaX, deltaY) CSS pixels moves the
+ * rendered cursor by the exact same (deltaX, deltaY) CSS pixels on screen (1:1).
+ */
+export function computeTrackpadCursorStep(
+  current: { x: number; y: number },
+  deltaX: number,
+  deltaY: number,
+  videoBox: Pick<VideoBox, 'width' | 'height'>,
+  zoom: number,
+  sensitivity = 1,
+): { x: number; y: number } {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const safeSens = Number.isFinite(sensitivity) && sensitivity > 0 ? sensitivity : 1;
+  const spanX = Math.max(1, (Number.isFinite(videoBox.width) ? videoBox.width : 1) * safeZoom);
+  const spanY = Math.max(1, (Number.isFinite(videoBox.height) ? videoBox.height : 1) * safeZoom);
+  const dx = Number.isFinite(deltaX) ? (deltaX * safeSens) / spanX : 0;
+  const dy = Number.isFinite(deltaY) ? (deltaY * safeSens) / spanY : 0;
+  return {
+    x: clampNormalized(current.x + dx),
+    y: clampNormalized(current.y + dy),
+  };
+}
+
 /** Converts browser wheel units to Windows deltas while preserving fractional trackpad motion. */
 export function normalizeWheelDelta(
   deltaX: number,
