@@ -9,6 +9,7 @@ interface RemoteDraggableBallProps {
   touchMode: 'direct' | 'trackpad';
   rightClickMode: boolean;
   dragLocked: boolean;
+  privacyScreenActive?: boolean;
   onTouchModeToggle: () => void;
   onRightClickModeToggle: () => void;
   onDragLockToggle: () => void;
@@ -16,6 +17,8 @@ interface RemoteDraggableBallProps {
   onResetInput: () => void;
   onOpenQuality: () => void;
   onOpenShortcuts: () => void;
+  onPrivacyToggle?: () => void;
+  onSendSas?: () => void;
   onDisconnect: () => void;
 }
 
@@ -41,6 +44,7 @@ function clampPosition(point: Point, bounds: Point): Point {
 export function RemoteDraggableBall({
   touchMode, rightClickMode, dragLocked, onTouchModeToggle, onRightClickModeToggle, onDragLockToggle,
   onSyncLockKeys, onResetInput, onOpenQuality, onOpenShortcuts, onDisconnect,
+  privacyScreenActive = false, onPrivacyToggle, onSendSas,
 }: RemoteDraggableBallProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const dragRef = useRef<Drag | null>(null);
@@ -112,6 +116,12 @@ export function RemoteDraggableBall({
     { label: COPY.remote.resetInput, run: onResetInput },
     { label: COPY.remote.qualityTitle, run: onOpenQuality },
     { label: COPY.remote.shortcutsTitle, run: onOpenShortcuts },
+    ...(onPrivacyToggle ? [{
+      label: privacyScreenActive ? COPY.remote.privacyScreenOn : COPY.remote.privacyScreenOff,
+      run: onPrivacyToggle,
+      pressed: privacyScreenActive,
+    }] : []),
+    ...(onSendSas ? [{ label: COPY.remote.sendSas, run: onSendSas }] : []),
     { label: COPY.remote.disconnect, run: onDisconnect, danger: true },
   ];
   const y = position?.y ?? 0;

@@ -9,7 +9,7 @@
  * - 保证侧栏折叠/展开前后所有图标高度与纵坐标不变，完全隐藏时提供外部恢复按钮。
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -34,6 +34,8 @@ export type NavTab = 'session' | 'devices' | 'settings';
 export type DesktopSidebarMode = 'expanded' | 'collapsed' | 'hidden';
 
 const SIDEBAR_STORAGE_KEY = 'telekin.sidebar.desktop.v1';
+// Keep in sync with the sidebar drawer breakpoint in global.css.
+const SIDEBAR_MOBILE_QUERY = '(max-width: 899px)';
 
 interface AppShellProps {
   user: UserProfile;
@@ -85,6 +87,21 @@ export const AppShell: React.FC<AppShellProps> = ({
 }) => {
   const [desktopMode, setDesktopMode] = useState<DesktopSidebarMode>(loadDesktopSidebarMode);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
+
+  /** Removes offscreen sidebar controls from keyboard navigation, including on resize. */
+  useLayoutEffect(() => {
+    const asideEl = sidebarRef.current;
+    if (!asideEl) return;
+    const mobileQuery = window.matchMedia(SIDEBAR_MOBILE_QUERY);
+    const syncSidebarInert = () => {
+      const isHiddenOffscreen = mobileQuery.matches ? !mobileOpen : desktopMode === 'hidden';
+      asideEl.inert = isHiddenOffscreen;
+    };
+    syncSidebarInert();
+    mobileQuery.addEventListener('change', syncSidebarInert);
+    return () => mobileQuery.removeEventListener('change', syncSidebarInert);
+  }, [desktopMode, mobileOpen]);
 
   /** 同步更新并持久化桌面侧栏布局。 */
   const updateDesktopMode = (next: DesktopSidebarMode) => {
@@ -147,6 +164,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       )}
 
       <aside
+        ref={sidebarRef}
         className="sidebar"
         data-mode={desktopMode}
         data-mobile-open={mobileOpen ? 'true' : 'false'}

@@ -1,0 +1,66 @@
+; Telekin standalone UMDF indirect display package.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = Display
+ClassGuid = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider = %ProviderName%
+CatalogFile = TelekinVdd.cat
+DriverVer = 12/11/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Models,NTamd64.10.0...19041,NTarm64.10.0...19041
+
+[Models.NTamd64.10.0...19041]
+%DeviceName% = TelekinVdd_Install,Root\TelekinVdd
+
+[Models.NTarm64.10.0...19041]
+%DeviceName% = TelekinVdd_Install,Root\TelekinVdd
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+TelekinVdd.dll = 1
+
+[DestinationDirs]
+TelekinVdd_CopyFiles = 13
+
+[TelekinVdd_Install.NT]
+CopyFiles = TelekinVdd_CopyFiles
+
+[TelekinVdd_CopyFiles]
+TelekinVdd.dll
+
+[TelekinVdd_Install.NT.HW]
+AddReg = TelekinVdd_Hardware
+
+[TelekinVdd_Hardware]
+HKR,,UpperFilters,0x00010000,"IndirectKmd"
+HKR,WUDF,DeviceGroupId,0x00000000,"TelekinVdd"
+
+[TelekinVdd_Install.NT.Services]
+AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName = %ReflectorName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[TelekinVdd_Install.NT.Wdf]
+UmdfService = TelekinVdd,TelekinVdd_Service
+UmdfServiceOrder = TelekinVdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[TelekinVdd_Service]
+UmdfLibraryVersion = 2.27.0
+ServiceBinary = %13%\TelekinVdd.dll
+UmdfExtensions = IddCx0104
+
+[Strings]
+ProviderName = "Telekin"
+DeviceName = "Telekin Virtual Display"
+DiskName = "Telekin Virtual Display Driver Package"
+ReflectorName = "Windows Driver Foundation - User-mode Driver Framework Reflector"

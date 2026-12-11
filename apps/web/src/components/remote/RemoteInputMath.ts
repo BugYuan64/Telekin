@@ -23,6 +23,23 @@ export const QUALITY_PRESETS: readonly QualityPreset[] = [
   { id: 'nativeHighFps', fps: 120, bitrateKbps: 25000, maxWidth: 0 },
 ];
 
+/** Maps a CSS viewport to an even, supported virtual-display size in physical pixels. */
+export function computeMatchedDisplayMode(
+  viewportWidth: number,
+  viewportHeight: number,
+  dpr: number,
+  preferredHz?: number,
+): { width: number; height: number; refreshHz: number } {
+  const scale = Number.isFinite(dpr) ? Math.min(2, Math.max(1, dpr)) : 1;
+  const rawWidth = Math.round((Number.isFinite(viewportWidth) ? viewportWidth : 1920) * scale);
+  const rawHeight = Math.round((Number.isFinite(viewportHeight) ? viewportHeight : 1080) * scale);
+  return {
+    width: Math.min(3840, Math.max(640, rawWidth)) & ~1,
+    height: Math.min(2160, Math.max(480, rawHeight)) & ~1,
+    refreshHz: preferredHz != null && Number.isFinite(preferredHz) && preferredHz >= 90 ? 120 : 60,
+  };
+}
+
 /** Returns the centered, letterboxed video rectangle in container coordinates. */
 export function computeContainedVideoRect(
   containerWidth: number,
@@ -185,8 +202,10 @@ export function evaluateAdaptiveQuality(
     sample.rttMs != null && sample.rttMs >= 180 && sample.videoFps > 0
     && sample.videoFps < Math.max(12, userTarget.fps * 0.65)
   );
-  const isGood = sample.packetsLostDelta <= 2 && (sample.rttMs == null || sample.rttMs < 110);
-  const nextState = { level: state.level, badStreak: 0, goodStreak: 0 };
+  // A quiet stream with no delivered frames supplies no recovery evidence.
+  const noData = sample.videoFps === 0 && sample.packetsLostDelta === 0;
+  const isGood = !noData && sample.packetsLostDelta <= 2 && (sample.rttMs == null || sample.rttMs < 110);
+  const nextState = { level: state.level, badStreak: 0, goodStreak: noData ? state.goodStreak : 0 };
   let direction: AdaptiveQualityDecision['direction'] = 'none';
 
   if (isBad) {

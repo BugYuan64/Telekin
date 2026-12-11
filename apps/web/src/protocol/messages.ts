@@ -11,6 +11,7 @@ import { isTauriRuntime, type HostEncoderPreference } from '../desktop/tauriBrid
 
 export const POINTER_CHANNEL_LABEL = 'pointer';
 export const CONTROL_CHANNEL_LABEL = 'control';
+export const MEDIA_CHANNEL_LABEL = 'media_raw';
 
 export interface UserProfile {
   user_id: string;
@@ -140,12 +141,131 @@ export type CursorShapeKind =
   | 'not_allowed'
   | 'hidden';
 
+export type VideoCodec = 'h264' | 'h265' | 'av1';
+export type ChromaSubsampling = 'yuv420' | 'yuv444';
+export type ColorDepth = 'bit8' | 'bit10_hdr10';
+export type MediaTransportMode = 'webrtc_rtp' | 'webcodecs_dc';
+export type PrivilegeLevel = 'standard_user' | 'elevated_admin' | 'system_service';
+export type PrivacyScreenMode = 'off' | 'dwm_curtain' | 'virtual_display_only';
+export type ControlOwnershipMode = 'unowned' | 'human' | 'agent';
+
+export interface ControlOwnershipState {
+  mode: ControlOwnershipMode;
+  epoch: number;
+  agent_paused: boolean;
+  active_actor?: string | null;
+}
+
+export interface AgentPoint {
+  x: number;
+  y: number;
+}
+
+export interface ObservationSnapshotMeta {
+  observation_id: number;
+  topology_generation: number;
+  monitor_index: number;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  captured_at_ms: number;
+}
+
+export type AgentAction =
+  | { kind: 'screenshot_observe'; monitor_index: number }
+  | { kind: 'move'; at: AgentPoint }
+  | { kind: 'click'; at: AgentPoint; button: MouseButtonKind }
+  | { kind: 'double_click'; at: AgentPoint; button: MouseButtonKind }
+  | { kind: 'drag'; from: AgentPoint; to: AgentPoint; button: MouseButtonKind; duration_ms: number }
+  | { kind: 'scroll'; at: AgentPoint; delta_x: number; delta_y: number }
+  | { kind: 'type_text'; text: string }
+  | { kind: 'key_press'; code: string }
+  | { kind: 'shortcut'; codes: string[] }
+  | { kind: 'sync_lock_keys'; caps_lock: boolean; num_lock: boolean; scroll_lock: boolean }
+  | { kind: 'clipboard_read' }
+  | { kind: 'clipboard_write'; text: string }
+  | { kind: 'release_all' };
+
+export interface AgentActionRequest {
+  request_id: string;
+  expected_control_epoch?: number;
+  observation_id?: number;
+  action: AgentAction;
+}
+
+export type AgentActionStatus =
+  | 'observed'
+  | 'injected'
+  | 'dry_run'
+  | 'rejected'
+  | 'interrupted'
+  | 'partially_injected';
+
+export type AgentErrorCode =
+  | 'invalid_action'
+  | 'stale_observation'
+  | 'out_of_bounds_target'
+  | 'ownership_changed'
+  | 'permission_denied'
+  | 'rate_limited'
+  | 'unsupported_platform'
+  | 'capture_unavailable'
+  | 'injection_failed';
+
+export interface AgentActionOutcome {
+  request_id: string;
+  status: AgentActionStatus;
+  control_epoch: number;
+  error_code?: AgentErrorCode | null;
+  message: string;
+  events_accepted: number;
+  clipboard_text?: string | null;
+  observation?: ObservationSnapshotMeta | null;
+}
+
+export type VirtualDisplayCommand =
+  | {
+      op: 'apply_mode';
+      monitor_index: number;
+      width: number;
+      height: number;
+      refresh_hz: number;
+    }
+  | { op: 'restore_all' }
+  | { op: 'refresh_topology' };
+
+export interface HostFeatureState {
+  privilege_level: PrivilegeLevel;
+  can_send_sas: boolean;
+  privacy_screen: PrivacyScreenMode;
+  virtual_display_driver?: string | null;
+  virtual_monitor_count: number;
+  active_codec: VideoCodec;
+  active_chroma: ChromaSubsampling;
+  active_color_depth: ColorDepth;
+  active_transport: MediaTransportMode;
+  supported_codecs: VideoCodec[];
+  supports_yuv444: boolean;
+  supports_hdr10: boolean;
+}
+
+export interface FeatureActionResult {
+  ok: boolean;
+  feature: string;
+  message: string;
+}
+
 export interface StreamConfig {
   fps: number;
   bitrate_kbps: number;
   monitor_index?: number;
   audio_enabled?: boolean;
   max_width?: number;
+  codec?: VideoCodec;
+  chroma?: ChromaSubsampling;
+  color_depth?: ColorDepth;
+  transport_mode?: MediaTransportMode;
 }
 
 export type PointerMessage =
@@ -186,6 +306,15 @@ export type ControlMessage =
   | { type: 'clipboard_sync'; text: string; seq: number; source: ClipboardSource }
   | ({ type: 'stream_config' } & StreamConfig)
   | { type: 'request_keyframe' }
+  | { type: 'send_sas' }
+  | { type: 'set_privacy_screen'; enabled: boolean }
+  | { type: 'virtual_display_control'; command: VirtualDisplayCommand }
+  | ({ type: 'host_feature_state' } & HostFeatureState)
+  | ({ type: 'feature_action_result' } & FeatureActionResult)
+  | { type: 'request_human_takeover' }
+  | ({ type: 'control_ownership_changed' } & ControlOwnershipState)
+  | { type: 'agent_action'; request: AgentActionRequest }
+  | ({ type: 'agent_action_outcome' } & AgentActionOutcome)
   | ({ type: 'host_telemetry' } & HostTelemetry)
   | { type: 'ping_control'; ts_ms: number }
   | { type: 'pong_control'; ts_ms: number };

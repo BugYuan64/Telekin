@@ -139,6 +139,33 @@ fn bgra_len(width: u32, height: u32) -> Option<usize> {
         .checked_mul(4)
 }
 
+/// 验证 DXGI 映射的行跨度、源偏移和目标容量，返回每行实际复制的 BGRA 字节数。
+#[cfg(any(windows, test))]
+fn validate_copy_bounds(
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+    dst_len: usize,
+) -> Result<usize, String> {
+    let row_bytes = bgra_len(width, 1)
+        .filter(|&len| len > 0)
+        .ok_or_else(|| "无效的 DXGI 帧行宽".to_string())?;
+    bgra_len(width, height)
+        .filter(|&len| len > 0 && len <= dst_len)
+        .ok_or_else(|| "DXGI 帧尺寸无效或目标缓冲区不足".to_string())?;
+    if row_pitch < row_bytes {
+        return Err("DXGI 映射行跨度小于帧行宽".to_string());
+    }
+    if row_pitch
+        .checked_mul(height as usize - 1)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .is_none_or(|span| span > isize::MAX as usize)
+    {
+        return Err("DXGI 映射行偏移超出地址范围".to_string());
+    }
+    Ok(row_bytes)
+}
+
 /// 计算裁剪后的逐行字节范围，返回桌面起点、光标起点和共同字节数。
 fn cursor_rows(
     [frame_w, frame_h]: [u32; 2],
@@ -397,7 +424,9 @@ mod win_capture {
     };
     use windows::core::Interface;
 
-    use super::{CapturedFrame, FrameSource, bgra_len, blend_cursor_bgra, cursor_rows};
+    use super::{
+        CapturedFrame, FrameSource, bgra_len, blend_cursor_bgra, cursor_rows, validate_copy_bounds,
+    };
 
     /// 独占设备上下文及其选入的 32 位 BGRA 位图。绘制后先刷新 GDI，再访问像素。
     struct Dib {
@@ -860,6 +889,7 @@ mod win_capture {
                 let width = dup_desc.ModeDesc.Width.max(monitor.width);
                 let height = dup_desc.ModeDesc.Height.max(monitor.height);
 
+                let frame_len = dxgi_frame_len(width, height)?;
                 let staging = create_staging_texture(&device, width, height)?;
 
                 Ok(Self {
@@ -870,7 +900,7 @@ mod win_capture {
                     staging: Some(staging),
                     width,
                     height,
-                    last_frame: vec![0u8; (width * height * 4) as usize],
+                    last_frame: vec![0u8; frame_len],
                     fallback_gdi: None,
                 })
             }
@@ -904,6 +934,13 @@ mod win_capture {
                 bgra,
             }
         }
+    }
+
+    /// 计算可分配为单个字节缓冲区的紧密 BGRA 帧长度。
+    fn dxgi_frame_len(width: u32, height: u32) -> Result<usize, String> {
+        bgra_len(width, height)
+            .filter(|&len| len > 0 && len <= isize::MAX as usize)
+            .ok_or_else(|| "无效的 DXGI 帧尺寸".to_string())
     }
 
     /// 创建与桌面 BGRA 纹理同尺寸的 D3D11 暂存纹理，供 CPU 映射读回。
@@ -960,16 +997,17 @@ mod win_capture {
 
                             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
                             tex.GetDesc(&mut tex_desc);
-                            if tex_desc.Width != self.width || tex_desc.Height != self.height {
-                                self.width = tex_desc.Width;
-                                self.height = tex_desc.Height;
-                                self.staging = Some(create_staging_texture(
-                                    &self.device,
-                                    self.width,
-                                    self.height,
-                                )?);
-                                self.last_frame
-                                    .resize((self.width * self.height * 4) as usize, 0);
+                            let (new_w, new_h) = (tex_desc.Width, tex_desc.Height);
+                            if (new_w, new_h) != (self.width, self.height) {
+                                let checked_bgra_len = dxgi_frame_len(new_w, new_h)?;
+                                let new_staging =
+                                    create_staging_texture(&self.device, new_w, new_h)?;
+                                let new_buf = vec![0u8; checked_bgra_len];
+                                // 纹理和缓冲均准备成功后再提交尺寸，分配失败时下一帧仍会重试。
+                                self.staging = Some(new_staging);
+                                self.last_frame = new_buf;
+                                self.width = new_w;
+                                self.height = new_h;
                             }
 
                             let staging = self
@@ -983,16 +1021,28 @@ mod win_capture {
                                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                                 .map_err(|e| format!("映射 Staging 纹理失败: {e}"))?;
 
-                            let row_bytes = (self.width * 4) as usize;
                             let src_pitch = mapped.RowPitch as usize;
-                            let src_base = mapped.pData as *const u8;
-                            for y in 0..(self.height as usize) {
-                                let src = src_base.add(y * src_pitch);
-                                let dst = self.last_frame.as_mut_ptr().add(y * row_bytes);
-                                copy_nonoverlapping(src, dst, row_bytes);
-                            }
+                            let result = validate_copy_bounds(
+                                src_pitch,
+                                self.width,
+                                self.height,
+                                self.last_frame.len(),
+                            )
+                            .and_then(|row_bytes| {
+                                let src_base = mapped.pData.cast::<u8>();
+                                if src_base.is_null() {
+                                    return Err("DXGI 映射返回空指针".to_string());
+                                }
+                                for y in 0..self.height as usize {
+                                    let src = src_base.add(y * src_pitch);
+                                    let dst = self.last_frame.as_mut_ptr().add(y * row_bytes);
+                                    copy_nonoverlapping(src, dst, row_bytes);
+                                }
+                                Ok(())
+                            });
+                            // 校验失败时仍须解除映射，再由外层归还桌面复制帧。
                             self.context.Unmap(staging, 0);
-                            Ok(())
+                            result
                         })();
 
                         let _ = duplication.ReleaseFrame();
@@ -1118,6 +1168,15 @@ mod win_capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_dxgi_copy_bounds() {
+        assert_eq!(validate_copy_bounds(16, 3, 2, 24), Ok(12));
+        assert!(validate_copy_bounds(11, 3, 2, 24).is_err());
+        assert!(validate_copy_bounds(16, 3, 2, 23).is_err());
+        assert!(validate_copy_bounds(usize::MAX, 3, 2, 24).is_err());
+        assert!(validate_copy_bounds(16, 3, 0, 24).is_err());
+    }
 
     #[test]
     fn classifies_hidden_standard_and_unknown_cursor_handles() {

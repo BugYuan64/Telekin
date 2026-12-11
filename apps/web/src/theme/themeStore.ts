@@ -87,16 +87,8 @@ export const DERIVED_THEME_VARS = {
   scrimBackdrop: '--scrim-backdrop',
 } as const;
 
-/**
- * 基于 WCAG 2.1 相对亮度计算强调色上的高对比度前景色。
- *
- * @param hex 合法 `#rrggbb` 十六进制色值；非法输入自动回退为深色前景 `#09101d`。
- * @returns 当背景亮度较高时返回深墨色 `#09101d`，否则返回纯白 `#ffffff`。
- */
-export function computeContrastColor(hex: string): string {
-  if (!HEX_COLOR_RE.test(hex)) {
-    return '#09101d';
-  }
+/** Computes WCAG 2.1 relative luminance from a valid six-digit sRGB color. */
+function relativeLuminance(hex: string): number {
   const toLinear = (channel: number): number => {
     const srgb = channel / 255;
     return srgb <= 0.03928 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
@@ -104,8 +96,24 @@ export function computeContrastColor(hex: string): string {
   const r = parseInt(hex.slice(1, 3), 16);
   const g = parseInt(hex.slice(3, 5), 16);
   const b = parseInt(hex.slice(5, 7), 16);
-  const luminance = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
-  return luminance > 0.36 ? '#09101d' : '#ffffff';
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/** Computes the WCAG 2.1 contrast ratio between two relative luminances. */
+function contrastRatio(l1: number, l2: number): number {
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+/** Selects the foreground with higher contrast, with dark as the invalid-input fallback. */
+export function computeContrastColor(hex: string): string {
+  const dark = '#09101d';
+  const light = '#ffffff';
+  if (!HEX_COLOR_RE.test(hex)) return dark;
+
+  const luminance = relativeLuminance(hex);
+  return contrastRatio(luminance, relativeLuminance(dark)) > contrastRatio(luminance, relativeLuminance(light))
+    ? dark
+    : light;
 }
 
 /**
@@ -224,7 +232,7 @@ let activeViewTransition: { skipTransition?: () => void } | null = null;
  */
 export function transitionThemeMode(
   mode: ThemeMode,
-  tokens: ThemeTokens,
+  tokens: ThemeTokens | (() => ThemeTokens),
   onCommit?: () => void,
 ): void {
   if (typeof document === 'undefined') {
@@ -258,7 +266,8 @@ export function transitionThemeMode(
     if (seq !== activeTransitionSeq) {
       return;
     }
-    applyThemeToDocument(mode, tokens);
+    // A view transition can commit after settings have already changed its target tokens.
+    applyThemeToDocument(mode, typeof tokens === 'function' ? tokens() : tokens);
     onCommit?.();
   };
 

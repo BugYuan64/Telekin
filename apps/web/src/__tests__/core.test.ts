@@ -6,6 +6,7 @@ import {
   QUALITY_PRESETS,
   clampPanOffset,
   computeAdaptiveTarget,
+  computeMatchedDisplayMode,
   computeScaledVideoRect,
   computeTransformedPointToNormalized,
   createAdaptiveQualityState,
@@ -16,6 +17,22 @@ import {
 import { computeContainedVideoRect } from '../components/remote/RemoteViewport';
 import { COPY } from '../copy/zhCN';
 import {
+  getWebCodecsCodecString,
+  isProfileSupportedByClient,
+  probeClientMediaCapabilities,
+  type ClientMediaCapabilities,
+} from '../media/MediaCodecProbe';
+import {
+  MAX_PENDING_MEDIA_BYTES,
+  MEDIA_FRAME_HEADER_LEN,
+  MEDIA_FLAG_KEYFRAME,
+  MEDIA_FLAG_YUV444,
+  MEDIA_FLAG_HDR10,
+  MediaFrameAssembler,
+  parseMediaChunkHeader,
+} from '../media/MediaFrameAssembler';
+import {
+  CONTROL_CHANNEL_LABEL,
   ERROR_CODES,
   clampNormalized,
   createDefaultLocalHostSettings,
@@ -26,9 +43,12 @@ import {
   resolveSignalingWsUrl,
   saveLocalHostSettings,
   saveRemoteInputPreferences,
+  type ControlOwnershipState,
   type CursorShapeKind,
+  type HostFeatureState,
   type RemoteInputPreferences,
 } from '../protocol/messages';
+import { RemoteSessionController } from '../rtc/remoteSession';
 import {
   DEFAULT_THEMES,
   DERIVED_THEME_VARS,
@@ -47,6 +67,15 @@ describe('themeStore', () => {
     ['#1e1b4b', '#ffffff'],
     ['invalid', '#09101d'],
   ])('chooses a contrast color for %s', (accent, expected) => {
+    expect(computeContrastColor(accent)).toBe(expected);
+  });
+
+  // WCAG 2.1 reference contrasts for the midtone are 6.116:1 with dark ink and 3.112:1 with white.
+  it.each([
+    ['#929292', '#09101d'],
+    ['#1e3a8a', '#ffffff'],
+    ['#38bdf8', '#09101d'],
+  ])('chooses the foreground with higher WCAG contrast on %s', (accent, expected) => {
     expect(computeContrastColor(accent)).toBe(expected);
   });
 
@@ -209,6 +238,16 @@ describe('viewport coordinate mapping', () => {
 
 describe('remote input math', () => {
   it.each([
+    ['desktop', [1440, 900, 1], { width: 1440, height: 900, refreshHz: 60 }],
+    ['HiDPI desktop at 120 Hz', [1440, 900, 2, 120], { width: 2880, height: 1800, refreshHz: 120 }],
+    ['mobile landscape', [844, 390, 2], { width: 1688, height: 780, refreshHz: 60 }],
+    ['mobile landscape below the minimum height', [844, 390, 1], { width: 844, height: 480, refreshHz: 60 }],
+    ['odd pixel dimensions', [1365, 767, 1], { width: 1364, height: 766, refreshHz: 60 }],
+  ] as const)('matches the client display mode for %s', (_label, args, expected) => {
+    const [width, height, dpr, preferredHz] = args;
+    expect(computeMatchedDisplayMode(width, height, dpr, preferredHz)).toStrictEqual(expected);
+  });
+  it.each([
     ['fit', { left: 0, top: 100, width: 400, height: 200 }],
     ['fill', { left: -200, top: 0, width: 800, height: 400 }],
     ['native', { left: -400, top: -100, width: 1200, height: 600 }],
@@ -359,6 +398,20 @@ describe('weak-network adaptive quality', () => {
     }
   });
 
+  it('stays degraded for fifteen ticks while video is stalled on a healthy connection', () => {
+    const stalledTick = { videoFps: 0, packetsLostDelta: 0, rttMs: 30 };
+    let state = { ...createAdaptiveQualityState(), level: 1 };
+
+    for (let tick = 1; tick <= 15; tick += 1) {
+      const decision = evaluateAdaptiveQuality(state, stalledTick, userTarget);
+      expect(decision, `stalled tick ${tick}`).toMatchObject({
+        changed: false,
+        nextState: { level: 1 },
+      });
+      state = decision.nextState;
+    }
+  });
+
   it('applies width caps to an unrestricted target and respects a narrower user limit', () => {
     const nativeTarget = { ...userTarget, maxWidth: 0 };
     expect(computeAdaptiveTarget(nativeTarget, 0)).toEqual(nativeTarget);
@@ -409,7 +462,349 @@ describe('remote input preferences persistence', () => {
   );
 });
 
+/** 按 Rust media_frame.rs 的 24 字节小端格式生成测试分片。 */
+function buildMediaChunk(
+  payload: Uint8Array,
+  {
+    codecId = 0,
+    flags = 0,
+    frameId = 0x0102_0304,
+    chunkIndex = 0,
+    chunkCount = 1,
+    timestampUs = 0x1_1234_5678,
+    width = 1920,
+    height = 1080,
+  } = {},
+): ArrayBuffer {
+  const packet = new ArrayBuffer(MEDIA_FRAME_HEADER_LEN + payload.byteLength);
+  const header = new DataView(packet);
+  header.setUint8(0, 0x54); // T
+  header.setUint8(1, 0x4b); // K
+  header.setUint8(2, codecId);
+  header.setUint8(3, flags);
+  header.setUint32(4, frameId, true);
+  header.setUint16(8, chunkIndex, true);
+  header.setUint16(10, chunkCount, true);
+  header.setBigUint64(12, BigInt(timestampUs), true);
+  header.setUint16(20, width, true);
+  header.setUint16(22, height, true);
+  new Uint8Array(packet).set(payload, MEDIA_FRAME_HEADER_LEN);
+  return packet;
+}
+
+describe('stage 3 binary media frame assembler', () => {
+  it('parses and immediately assembles a single-chunk H.264 4:4:4 keyframe', () => {
+    expect(MEDIA_FRAME_HEADER_LEN).toBe(24);
+    expect([MEDIA_FLAG_KEYFRAME, MEDIA_FLAG_YUV444, MEDIA_FLAG_HDR10]).toEqual([0x01, 0x02, 0x04]);
+
+    const payload = Uint8Array.of(0, 0, 1, 0x65, 0x9a);
+    const packet = buildMediaChunk(payload, { flags: MEDIA_FLAG_KEYFRAME | MEDIA_FLAG_YUV444 });
+    const padded = new Uint8Array(packet.byteLength + 4);
+    padded.set(new Uint8Array(packet), 2);
+
+    const metadata = {
+      codec: 'h264',
+      chroma: 'yuv444',
+      colorDepth: 'bit8',
+      keyframe: true,
+      frameId: 0x0102_0304,
+      timestampUs: 0x1_1234_5678,
+      width: 1920,
+      height: 1080,
+    };
+    expect(parseMediaChunkHeader(padded.subarray(2, 2 + packet.byteLength))).toEqual({
+      header: { ...metadata, chunkIndex: 0, chunkCount: 1 },
+      payload,
+    });
+    expect(new MediaFrameAssembler().pushChunk(packet)).toMatchObject({ ...metadata, data: payload });
+  });
+
+  it('reassembles a 3840×2160 H.265 HDR10 frame received in chunk order 2, 0, 1', () => {
+    const assembler = new MediaFrameAssembler();
+    const payload = Uint8Array.from({ length: 31_500 }, (_, index) => index % 251);
+    const chunks = [0, 1, 2].map((chunkIndex) => buildMediaChunk(
+      payload.subarray(chunkIndex * 14_000, (chunkIndex + 1) * 14_000),
+      { codecId: 1, flags: MEDIA_FLAG_HDR10, chunkIndex, chunkCount: 3, width: 3840, height: 2160 },
+    ));
+
+    expect(assembler.pushChunk(chunks[2])).toBeNull();
+    expect(assembler.pushChunk(chunks[0])).toBeNull();
+    const frame = assembler.pushChunk(chunks[1]);
+    expect(frame).toMatchObject({
+      codec: 'h265',
+      chroma: 'yuv420',
+      colorDepth: 'bit10_hdr10',
+      keyframe: false,
+      frameId: 0x0102_0304,
+      timestampUs: 0x1_1234_5678,
+      width: 3840,
+      height: 2160,
+    });
+    expect(frame?.data).toEqual(payload);
+  });
+
+  it.each([
+    ['invalid magic', 0, 0x58],
+    ['unknown codec ID', 2, 3],
+    ['chunk index equal to chunk count', 8, 1],
+    ['zero chunk count', 10, 0],
+  ] as const)('rejects a packet with %s', (_reason, byteOffset, value) => {
+    const packet = new Uint8Array(buildMediaChunk(Uint8Array.of(0xff)));
+    packet[byteOffset] = value;
+
+    expect(parseMediaChunkHeader(packet)).toBeNull();
+    expect(new MediaFrameAssembler().pushChunk(packet)).toBeNull();
+  });
+
+  it('rejects a packet shorter than the 24-byte header', () => {
+    const packet = buildMediaChunk(Uint8Array.of(0xff)).slice(0, 23);
+
+    expect(parseMediaChunkHeader(packet)).toBeNull();
+    expect(new MediaFrameAssembler().pushChunk(packet)).toBeNull();
+  });
+
+  it('rejects stale single-chunk frames and accepts frames at the reordering boundary', () => {
+    const assembler = new MediaFrameAssembler();
+    const payload = Uint8Array.of(0xff);
+
+    expect(assembler.pushChunk(buildMediaChunk(payload, { frameId: 10 })))
+      .toMatchObject({ frameId: 10, data: payload });
+    expect(assembler.pushChunk(buildMediaChunk(payload, { frameId: 7 }))).toBeNull();
+    expect(assembler.pushChunk(buildMediaChunk(payload, { frameId: 8 })))
+      .toMatchObject({ frameId: 8, data: payload });
+  });
+
+  it('evicts the oldest incomplete frame when pending payloads exceed the byte cap', () => {
+    const assembler = new MediaFrameAssembler();
+    const oldest = { frameId: 20, chunkCount: 2 };
+    const newest = { frameId: 21, chunkCount: 2 };
+    // Two incomplete frames exceed the byte cap while staying under the frame-count cap.
+    const largePayload = new Uint8Array(Math.floor(MAX_PENDING_MEDIA_BYTES / 2) + 1);
+    const tail = Uint8Array.of(0xa1);
+
+    expect(assembler.pushChunk(buildMediaChunk(largePayload, oldest))).toBeNull();
+    expect(assembler.pushChunk(buildMediaChunk(largePayload, newest))).toBeNull();
+
+    const retained = assembler.pushChunk(buildMediaChunk(tail, { ...newest, chunkIndex: 1 }));
+    expect(retained?.frameId).toBe(newest.frameId);
+    expect(retained?.data.byteLength).toBe(largePayload.byteLength + tail.byteLength);
+    expect(retained?.data.at(-1)).toBe(tail[0]);
+    // The older frame is still within the reordering window, so this probes byte-cap eviction.
+    expect(assembler.pushChunk(buildMediaChunk(tail, { ...oldest, chunkIndex: 1 }))).toBeNull();
+
+    // Completing and evicting frames must free enough budget for another large frame.
+    const next = { frameId: 22, chunkCount: 2 };
+    expect(assembler.pushChunk(buildMediaChunk(largePayload, next))).toBeNull();
+    const recovered = assembler.pushChunk(buildMediaChunk(tail, { ...next, chunkIndex: 1 }));
+    expect(recovered?.frameId).toBe(next.frameId);
+    expect(recovered?.data.byteLength).toBe(largePayload.byteLength + tail.byteLength);
+    expect(recovered?.data.at(-1)).toBe(tail[0]);
+  });
+
+  it('evicts stale incomplete frames and preserves nearby frames as newer frames complete', () => {
+    const assembler = new MediaFrameAssembler();
+    const stale = { frameId: 10, chunkCount: 2 };
+    const nearby = { frameId: 11, chunkCount: 2 };
+
+    expect(assembler.pushChunk(buildMediaChunk(Uint8Array.of(0xc0), nearby))).toBeNull();
+    expect(assembler.pushChunk(buildMediaChunk(Uint8Array.of(0xa0), stale))).toBeNull();
+    expect(assembler.pushChunk(buildMediaChunk(Uint8Array.of(0xd0), { frameId: 13 })))
+      .toMatchObject({ frameId: 13, data: Uint8Array.of(0xd0) });
+    expect(assembler.pushChunk(buildMediaChunk(Uint8Array.of(0xa1), { ...stale, chunkIndex: 1 })))
+      .toBeNull();
+
+    // Frame 11 still fits within the four pending slots after frame 10 is evicted.
+    for (const frameId of [14, 15, 16]) {
+      expect(assembler.pushChunk(buildMediaChunk(Uint8Array.of(frameId), { frameId, chunkCount: 2 })))
+        .toBeNull();
+    }
+    expect(assembler.pushChunk(buildMediaChunk(Uint8Array.of(0xc1), { ...nearby, chunkIndex: 1 })))
+      .toMatchObject({ frameId: 11, data: Uint8Array.of(0xc0, 0xc1) });
+  });
+});
+
+describe('stage 3 client codec capability probing', () => {
+  const baselineCapabilities: ClientMediaCapabilities = {
+    webCodecsAvailable: false,
+    h264_420: true,
+    h264_444: false,
+    h265_8bit: false,
+    h265_hdr10: false,
+    av1_8bit: false,
+    av1_10bit: false,
+    displayHdr: false,
+    displayP3: false,
+  };
+  const advancedProfiles = [
+    ['h264', 'yuv444', 'bit8', 'h264_444'],
+    ['h265', 'yuv420', 'bit8', 'h265_8bit'],
+    ['h265', 'yuv420', 'bit10_hdr10', 'h265_hdr10'],
+    ['av1', 'yuv420', 'bit8', 'av1_8bit'],
+    ['av1', 'yuv420', 'bit10_hdr10', 'av1_10bit'],
+  ] as const satisfies ReadonlyArray<[
+    ...Parameters<typeof getWebCodecsCodecString>,
+    keyof ClientMediaCapabilities,
+  ]>;
+
+  it.each([
+    ['h264', 'yuv444', 'bit8', 'avc1.f40033'],
+    ['h264', 'yuv420', 'bit8', 'avc1.42e01f'],
+    ['h265', 'yuv420', 'bit10_hdr10', 'hvc1.2.4.L150.B0'],
+    ['h265', 'yuv420', 'bit8', 'hvc1.1.6.L120.B0'],
+    ['av1', 'yuv420', 'bit10_hdr10', 'av01.0.12M.10'],
+    ['av1', 'yuv420', 'bit8', 'av01.0.08M.08'],
+  ] as const)('uses the expected WebCodecs string for %s %s %s', (codec, chroma, depth, expected) => {
+    expect(getWebCodecsCodecString(codec, chroma, depth)).toBe(expected);
+  });
+
+  it.each([false, true])('keeps baseline H.264 available with WebCodecs availability set to %s', (webCodecsAvailable) => {
+    expect(isProfileSupportedByClient({ ...baselineCapabilities, webCodecsAvailable }, 'h264', 'yuv420', 'bit8'))
+      .toBe(true);
+  });
+
+  it.each(advancedProfiles)('blocks %s %s %s without WebCodecs', (codec, chroma, depth, flag) => {
+    const caps = { ...baselineCapabilities, [flag]: true };
+    expect(isProfileSupportedByClient(caps, codec, chroma, depth)).toBe(false);
+  });
+
+  it.each(advancedProfiles)('gates %s %s %s on %s', (codec, chroma, depth, flag) => {
+    const caps = { ...baselineCapabilities, webCodecsAvailable: true };
+    expect(isProfileSupportedByClient(caps, codec, chroma, depth)).toBe(false);
+    expect(isProfileSupportedByClient({ ...caps, [flag]: true }, codec, chroma, depth)).toBe(true);
+  });
+
+  it.each(['yuv420', 'yuv444'] as const)('rejects H.264 HDR10 with %s even when H.264 is available', (chroma) => {
+    const caps = { ...baselineCapabilities, webCodecsAvailable: true, h264_444: true };
+    expect(isProfileSupportedByClient(caps, 'h264', chroma, 'bit10_hdr10')).toBe(false);
+  });
+
+  it('resolves to baseline capabilities in Node without WebCodecs', async () => {
+    await expect(probeClientMediaCapabilities()).resolves.toEqual(baselineCapabilities);
+  });
+});
+
+/** Runs one controller against synchronous WebRTC stubs and restores browser globals after the test. */
+function withRemoteSession(
+  run: (
+    controller: RemoteSessionController,
+    channels: Map<string, ReturnType<typeof createDataChannel>>,
+    closePeer: ReturnType<typeof vi.fn>,
+  ) => void,
+): void {
+  function createDataChannel() {
+    const channel = {
+      readyState: 'open' as RTCDataChannelState,
+      onmessage: null as ((event: Pick<MessageEvent<string>, 'data'>) => void) | null,
+      send: vi.fn<(data: string) => void>(),
+      close: vi.fn(() => { channel.readyState = 'closed'; }),
+    };
+    return channel;
+  }
+
+  const channels = new Map<string, ReturnType<typeof createDataChannel>>();
+  const closePeer = vi.fn();
+  class PeerConnectionStub {
+    addTransceiver = vi.fn();
+    close = closePeer;
+
+    createDataChannel(label: string) {
+      const channel = createDataChannel();
+      channels.set(label, channel);
+      return channel;
+    }
+  }
+
+  try {
+    vi.stubGlobal('MediaStream', class MediaStreamStub {});
+    vi.stubGlobal('RTCPeerConnection', PeerConnectionStub);
+    const controller = new RemoteSessionController('test-session', [], {
+      onSendOffer: vi.fn(),
+      onSendIceCandidate: vi.fn(),
+      onMediaStream: vi.fn(),
+      onStats: vi.fn(),
+      onClipboardFromHost: vi.fn(),
+      onDataChannelReady: vi.fn(),
+      onConnectionClosed: vi.fn(),
+    });
+    try {
+      run(controller, channels, closePeer);
+    } finally {
+      controller.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}
+
+describe('remote session controller lifecycle', () => {
+  it('sends the key release on the open control channel before closing the connection', () => {
+    withRemoteSession((controller, channels, closePeer) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      control.send.mockImplementation(() => { expect(control.readyState).toBe('open'); });
+
+      controller.dispose();
+
+      expect(control.send.mock.calls).toStrictEqual([['{"type":"release_all_keys"}']]);
+      const [releaseOrder] = control.send.mock.invocationCallOrder;
+      for (const channel of channels.values()) {
+        expect(channel.close).toHaveBeenCalledOnce();
+        expect(releaseOrder).toBeLessThan(channel.close.mock.invocationCallOrder[0]);
+      }
+      expect(closePeer).toHaveBeenCalledOnce();
+      expect(releaseOrder).toBeLessThan(closePeer.mock.invocationCallOrder[0]);
+    });
+  });
+
+  it('immediately replays cached feature and ownership state to late listeners', () => {
+    withRemoteSession((controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const featureState: HostFeatureState = {
+        privilege_level: 'elevated_admin',
+        can_send_sas: true,
+        privacy_screen: 'off',
+        virtual_display_driver: 'test-driver',
+        virtual_monitor_count: 1,
+        active_codec: 'h264',
+        active_chroma: 'yuv420',
+        active_color_depth: 'bit8',
+        active_transport: 'webrtc_rtp',
+        supported_codecs: ['h264', 'h265'],
+        supports_yuv444: false,
+        supports_hdr10: true,
+      };
+      const ownership: ControlOwnershipState = {
+        mode: 'agent',
+        epoch: 7,
+        agent_paused: false,
+        active_actor: 'test-agent',
+      };
+      control.onmessage!({ data: JSON.stringify({ type: 'host_feature_state', ...featureState }) });
+      control.onmessage!({ data: JSON.stringify({ type: 'control_ownership_changed', ...ownership }) });
+
+      const featureListener = vi.fn();
+      controller.setFeatureStateListener(featureListener);
+      expect(featureListener.mock.calls).toStrictEqual([[featureState]]);
+
+      const ownershipListener = vi.fn();
+      controller.setOwnershipListener(ownershipListener);
+      expect(ownershipListener.mock.calls).toStrictEqual([[ownership]]);
+    });
+  });
+});
+
 describe('remote workspace copy', () => {
+  it('provides a localized message when copying a device command fails', () => {
+    expect(COPY.devices.copyCommandFailed).toMatch(/\S/);
+  });
+
+  const remoteControlKeys = [
+    'matchClientResolution', 'privilegeAdminBadge', 'imeCaptureToggle', 'imeCaptureActiveHint',
+    'fullscreenFallbackNotice', 'humanTakeoverAction', 'agentControllingBanner', 'humanTakeoverDone',
+  ] satisfies Array<keyof typeof COPY.remote>;
+
+  it.each(remoteControlKeys)('provides localized remote text for %s', (key) => {
+    expect(COPY.remote[key]).toMatch(/\S/);
+  });
   it('provides localized labels and hints for the upgraded controls', () => {
     const keys: Array<keyof typeof COPY.remote> = [
       'pointerLockEnter', 'pointerLockActive', 'pointerLockHint', 'pointerLockUnsupported',
@@ -432,5 +827,29 @@ describe('remote workspace copy', () => {
 
   it.each(wave2Keys)('provides localized text for %s', (key) => {
     expect(COPY.remote[key]).toMatch(/\S/);
+  });
+
+  const stage3RemoteKeys = [
+    'sendSas', 'sendSasNeedService', 'privacyScreenOn', 'privacyScreenOff', 'privacyScreenBadge',
+    'codecSectionTitle', 'codecLabel', 'codecH264', 'codecH265', 'codecAv1',
+    'chromaLabel', 'chroma420', 'chroma444', 'colorDepthLabel', 'colorDepth8', 'colorDepth10Hdr',
+    'transportWebRtc', 'transportWebCodecs', 'webCodecsFallbackNotice', 'virtualDisplayTitle',
+    'virtualDisplayDetectedPrefix', 'virtualDisplayNoneHint', 'displayModePresetLabel',
+    'applyDisplayMode', 'restoreDisplayMode', 'refreshDisplayTopology', 'privilegeSystemBadge',
+    'privilegeStandardBadge',
+  ] satisfies Array<keyof typeof COPY.remote>;
+
+  it.each(stage3RemoteKeys)('provides Stage 3 remote text for %s', (key) => {
+    expect(COPY.remote[key]).toMatch(/\S/);
+  });
+
+  const stage3LocalHostKeys = [
+    'privilegeLabel', 'privilegeStandard', 'privilegeAdmin', 'privilegeSystem',
+    'serviceInstallAction', 'serviceUninstallAction', 'serviceStatusPrefix', 'vddDriverPrefix',
+    'vddNotDetected', 'codecsPrefix',
+  ] satisfies Array<keyof typeof COPY.localHost>;
+
+  it.each(stage3LocalHostKeys)('provides Stage 3 local host text for %s', (key) => {
+    expect(COPY.localHost[key]).toMatch(/\S/);
   });
 });

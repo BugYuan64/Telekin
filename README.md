@@ -4,17 +4,17 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
 
 ## 客户端下载（GitHub Releases）
 
-可直接从 [Telekin Releases (v0.2.0)](https://github.com/BugYuan64/Telekin/releases/tag/v0.2.0) 单独下载各平台客户端安装包：
+可直接从 [Telekin Releases (v0.3.0)](https://github.com/BugYuan64/Telekin/releases/tag/v0.3.0) 单独下载各平台客户端安装包：
 
 | 平台 | 客户端形态 | 直接下载链接 |
 | --- | --- | --- |
-| **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [Telekin-v0.2.0-Windows-x64-setup.exe](https://github.com/BugYuan64/Telekin/releases/download/v0.2.0/Telekin-v0.2.0-Windows-x64-setup.exe) |
-| **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [Telekin-v0.2.0-Windows-x64.msi](https://github.com/BugYuan64/Telekin/releases/download/v0.2.0/Telekin-v0.2.0-Windows-x64.msi) |
-| **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [Telekin-v0.2.0-Android-universal.apk](https://github.com/BugYuan64/Telekin/releases/download/v0.2.0/Telekin-v0.2.0-Android-universal.apk) |
+| **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [Telekin-v0.3.0-Windows-x64-setup.exe](https://github.com/BugYuan64/Telekin/releases/download/v0.3.0/Telekin-v0.3.0-Windows-x64-setup.exe) |
+| **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [Telekin-v0.3.0-Windows-x64.msi](https://github.com/BugYuan64/Telekin/releases/download/v0.3.0/Telekin-v0.3.0-Windows-x64.msi) |
+| **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [Telekin-v0.3.0-Android-universal.apk](https://github.com/BugYuan64/Telekin/releases/download/v0.3.0/Telekin-v0.3.0-Android-universal.apk) |
 
 ## 功能与演进阶段
 
-### 已实现（阶段一 + 阶段二：Web 端 + Windows 控/被控一体桌面端 + Android App）
+### 已实现（阶段一 + 阶段二 + 阶段三核心解耦架构）
 - **Rust 共享协议 (`telekin-protocol`, v2)**：邮箱/密码与设备标识校验、令牌 SHA-256 摘要、账号资料与绑定设备摘要（含在线/离线、当前占用控制端名称与控制态）、WebRTC 双 DataChannel 控制帧及 `already_controlling` / `host_busy` 互斥错误码。
 - **Rust 信令与账号服务端 (`telekin-signaling`)**：
   - 基于 **Argon2id** 的邮箱注册、登录、会话令牌签发/过期校验/主动注销与登录失败滑动窗口限流；
@@ -33,9 +33,16 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
   - **Windows 控/被控一体桌面端**：进程内直接嵌入 `telekin-host`，登录后在「我的设备」顶部一键开启/停止本机被控服务（复用当前登录令牌，无需重复输入密码），支持系统托盘常驻、关闭主窗口最小化到托盘保持在线、硬件编码/显示器环境检测及防本机自连保护；
   - **Android 手机控制端**：基于同一套 React 前端打包零 Windows 依赖的轻量原生壳，支持 ARM64 + ARMv7 通用签名 APK、WebRTC 音频与局域网/公网信令连接；
   - **GitHub Actions 双端自动发布 (`.github/workflows/release.yml`)**：推送 `v*` 标签自动并行构建 Windows NSIS/MSI 与 Android 已签名 APK 并发布带独立下载链接的 GitHub Release。
+- **阶段三解耦高阶能力（Windows Service + 虚拟屏/隐私黑屏 + 4:4:4 / HDR10 / H.265 / AV1 媒体管线）**：
+  - **Windows Service 与安全桌面接管 (`telekin-host/src/service.rs`)**：提供 `telekin-host service install|uninstall|status|run` 子命令、SCM 生命周期管理、`OpenInputDesktop`/`SetThreadDesktop` 安全桌面切换与动态加载 `sas.dll` 的真实 `SendSAS`（`Ctrl+Alt+Del`），并在 Tauri 桌面端提供权限与服务管理 IPC；
+  - **虚拟显示器与零驱动隐私黑屏 (`telekin-host/src/display.rs` + `drivers/telekin-vdd/`)**：探测已安装的 IddCx 虚拟显示器驱动并支持动态分辨率/刷新率切换与断连自动恢复；在 Windows 10 2004+ / Windows 11 上基于 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实现对物理屏全黑、远端 DXGI 正常采集的隐私黑屏与 `Drop` 自动撤幕；另提供独立解耦的 `drivers/telekin-vdd/` UMDF 2 / IddCx 1.4 C++ 驱动参考源码与 WDK 编译签名指南；
+  - **4:4:4 / HDR10 / H.265 / AV1 双通道解耦媒体引擎 (`telekin-protocol/src/media_frame.rs` + `telekin-host/src/media_transport.rs` + `apps/web/src/media/`)**：默认保留 WebRTC H.264 4:2:0 零开销通路；当选择 H.264 4:4:4、H.265 10-bit HDR10 或 AV1 时，自动切换至 24 字节小端二进制分片通道 `media_raw`（含 8 MiB 待组装字节预算与防过期丢弃）与浏览器/WebView2 原生 WebCodecs `VideoDecoder` `<canvas>` 渲染器（带实测帧率统计、瞬态关键帧自恢复与失败自动回退）；
+  - **面向 AI Agent / Computer-Use 的无头控制门面 (`telekin-protocol/src/agent.rs` + `telekin-host/src/desktop_controller.rs`)**：将屏幕观测元数据、结构化原子 GUI 动作（单击/双击/拖拽/滚轮/键入/快捷键/剪贴板/截图）、边界与上限校验、干跑模式、脱敏审计钩子及人机控制权纪元/一键接管（HITL Takeover）彻底从 WebRTC 传输层解耦，供后续无缝接入本地 MCP Server 或远程 GUI Agent。
 
-### 规划中（尚未实现）
-- **阶段三**：Windows Service 锁屏/UAC 接管、IddCx 虚拟显示器驱动、H.265/AV1 与 4:4:4 色度采样扩展。
+### 已知部署与环境边界（未内置预编译内核驱动）
+- `drivers/telekin-vdd/` 仅提供可编译的 UMDF 2 / IddCx 源码与 INF 模板，仓库不随包分发未签名驱动二进制（需借助 Windows WDK 编译并完成测试签名或微软签名后加载，或配合已签名的社区 IddCx 驱动使用）；
+- 真实 UAC 弹窗与锁屏输入密码接管需以管理员权限安装并运行 `TelekinHostService`（`SYSTEM` 权限）；
+- 10-bit HDR10 编码当前对桌面 BGRA 帧附加 BT.2020 / PQ 色彩元数据与 10-bit 编码输出，原生 16-bit/10-bit DXGI HDR 桌面采集留作后续增强。
 
 ## 实际目录结构
 
@@ -59,14 +66,17 @@ Telekin/
 ├── crates/
 │   ├── telekin-protocol/
 │   │   ├── Cargo.toml
-│   │   └── src/ (lib.rs, auth.rs, control.rs, ice.rs, signaling.rs)
+│   │   └── src/ (lib.rs, agent.rs, auth.rs, control.rs, ice.rs, media_frame.rs, signaling.rs)
 │   ├── telekin-signaling/
 │   │   ├── Cargo.toml
 │   │   ├── src/ (lib.rs, main.rs, accounts.rs, config.rs, http.rs, registry.rs, ws.rs)
 │   │   └── tests/signaling_flow.rs
 │   └── telekin-host/
 │       ├── Cargo.toml
-│       └── src/ (lib.rs, main.rs, audio.rs, capture.rs, clipboard.rs, config.rs, encoder.rs, input.rs, rtc.rs, signaling.rs)
+│       └── src/ (lib.rs, main.rs, audio.rs, capture.rs, clipboard.rs, config.rs, desktop_controller.rs, display.rs, encoder.rs, input.rs, media_transport.rs, rtc.rs, service.rs, signaling.rs)
+├── drivers/
+│   └── telekin-vdd/
+│       └── (README.md, TelekinVdd.inf, Driver.h, Driver.cpp)
 └── apps/
     └── web/
         ├── .env.example
@@ -78,12 +88,13 @@ Telekin/
         │   ├── Cargo.toml, build.rs, tauri.conf.json
         │   ├── capabilities/default.json
         │   ├── icons/ (Windows/macOS/Android/iOS 全套应用图标)
-        │   └── src/ (lib.rs, main.rs, host_service.rs, tray.rs)
+        │   └── src/ (lib.rs, main.rs, host_service.rs, system_bridge.rs, tray.rs)
         └── src/
             ├── App.tsx, main.tsx, vite-env.d.ts
             ├── __tests__/core.test.ts
             ├── copy/zhCN.ts
             ├── desktop/tauriBridge.ts
+            ├── media/ (MediaCodecProbe.ts, MediaFrameAssembler.ts, WebCodecsRenderer.ts)
             ├── protocol/messages.ts
             ├── rtc/ (authApi.ts, signalingClient.ts, remoteSession.ts)
             ├── theme/themeStore.ts
@@ -92,7 +103,7 @@ Telekin/
                 ├── auth/AuthView.tsx
                 ├── shell/AppShell.tsx
                 ├── devices/ (DevicesView.tsx, LocalHostPanel.tsx)
-                ├── remote/ (RemoteViewport.tsx, RemoteFloatingHud.tsx, RemoteDraggableBall.tsx, RemoteInputMath.ts)
+                ├── remote/ (RemoteViewport.tsx, RemoteFloatingHud.tsx, RemoteDrawers.tsx, RemoteTouchBar.tsx, RemoteDraggableBall.tsx, RemoteInputMath.ts)
                 └── settings/SettingsView.tsx
 ```
 

@@ -292,7 +292,7 @@ impl SignalingState {
         Ok(())
     }
 
-    /// 移除账号名下的绑定和在线登记，并释放设备的活跃会话。
+    /// 移除账号名下的绑定，先通知活跃会话的双方，再移除在线登记并广播设备列表。
     /// 返回是否移除了持久化记录。仓储失败时直接返回其错误。
     pub async fn unbind_user_device(
         &self,
@@ -304,15 +304,18 @@ impl SignalingState {
             user_id: user_id.to_string(),
             host_id: host_id.to_string(),
         };
-        {
+        let was_online = {
             let mut rt = self.runtime.write().await;
-            if let Some(online_host) = rt.hosts.remove(&key)
-                && let Some(sid) = online_host.active_session_id
+            if let Some(sid) = rt
+                .hosts
+                .get(&key)
+                .and_then(|host| host.active_session_id.clone())
             {
                 close_session_locked(&mut rt, &sid, Some("device_unbound"));
             }
-        }
-        if removed {
+            rt.hosts.remove(&key).is_some()
+        };
+        if removed || was_online {
             self.broadcast_user_host_list(user_id).await;
         }
         Ok(removed)

@@ -7,37 +7,54 @@
 //!
 //! WASAPI 和 COM 调用集中在专用采集线程，音轨和运行期开关由会话层管理。
 
+#[cfg(windows)]
 use std::io::Read;
+#[cfg(windows)]
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::mpsc as std_mpsc;
 use std::thread;
+#[cfg(windows)]
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+#[cfg(windows)]
 use tracing::{debug, warn};
+
+#[cfg(windows)]
+const AUDIO_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// 持有系统音频采集线程及停止信号，析构时通知线程清理 FFmpeg 并等待线程退出。
 pub struct SystemAudioPipeline {
     stop_flag: Arc<AtomicBool>,
     capture_thread: Option<thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    stop_tx: std_mpsc::Sender<()>,
 }
 
 impl SystemAudioPipeline {
     /// 启动采集线程并返回管线句柄及接收 20 毫秒 Opus 裸包的通道。
-    /// WASAPI 或 FFmpeg 在线程内启动失败时记录日志，接收端通过通道关闭得知管线结束。
-    pub fn start(
-        ffmpeg_path: String,
-    ) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
+    /// WASAPI 或 FFmpeg 失败时延迟关闭输出通道，限制会话层重启频率。
+    pub fn start(ffmpeg_path: String) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<Bytes>(16);
         let thread_stop = Arc::clone(&stop_flag);
 
         #[cfg(windows)]
+        let (stop_tx, stop_rx) = std_mpsc::channel();
+        #[cfg(windows)]
         let capture_thread = thread::spawn(move || {
-            if let Err(err) = win_audio::run_wasapi_loopback(&ffmpeg_path, thread_stop, tx) {
+            if let Err(err) = win_audio::run_wasapi_loopback(&ffmpeg_path, &thread_stop, tx.clone())
+                && !thread_stop.load(Ordering::Relaxed)
+            {
                 warn!(error = %err, "WASAPI 系统音频采集结束或不可用");
+                // 保留输出发送端，等退避结束再让会话层收到 EOF。停止信号可提前唤醒等待。
+                let _ = stop_rx.recv_timeout(AUDIO_RETRY_DELAY);
             }
+            drop(tx);
         });
 
         #[cfg(not(windows))]
@@ -49,6 +66,8 @@ impl SystemAudioPipeline {
             Self {
                 stop_flag,
                 capture_thread: Some(capture_thread),
+                #[cfg(windows)]
+                stop_tx,
             },
             rx,
         ))
@@ -59,6 +78,8 @@ impl Drop for SystemAudioPipeline {
     /// 请求停止采集并等待线程退出。
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        let _ = self.stop_tx.send(());
         if let Some(handle) = self.capture_thread.take() {
             let _ = handle.join();
         }
@@ -198,8 +219,11 @@ fn spawn_opus_encoder(
                 Ok(0) => break,
                 Ok(n) => {
                     for pkt in extractor.push_bytes(&buf[..n]) {
-                        if tx.blocking_send(pkt).is_err() {
-                            return;
+                        match tx.try_send(pkt) {
+                            Ok(()) => {}
+                            // 持续排空编码管道，避免音轨积压时阻塞进程清理。
+                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
                         }
                     }
                 }
@@ -218,7 +242,6 @@ fn spawn_opus_encoder(
 mod win_audio {
     use std::io::Write;
     use std::slice;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -233,7 +256,9 @@ mod win_audio {
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
     };
-    use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+    use windows::Win32::Media::Multimedia::{
+        KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
+    };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
@@ -244,7 +269,7 @@ mod win_audio {
     /// 在采集线程初始化 COM，执行 WASAPI 回采并返回管线结果。COM 初始化成功后在同线程反初始化。
     pub fn run_wasapi_loopback(
         ffmpeg_path: &str,
-        stop: Arc<AtomicBool>,
+        stop: &AtomicBool,
         tx: mpsc::Sender<Bytes>,
     ) -> Result<(), String> {
         unsafe {
@@ -266,7 +291,7 @@ mod win_audio {
     /// 初始化失败时返回错误，正常退出或 PCM 写入中断时停止音频客户端并回收子进程。
     fn run_wasapi_inner(
         ffmpeg_path: &str,
-        stop: Arc<AtomicBool>,
+        stop: &AtomicBool,
         tx: mpsc::Sender<Bytes>,
     ) -> Result<(), String> {
         unsafe {
@@ -291,19 +316,22 @@ mod win_audio {
             let sample_rate = wf.nSamplesPerSec;
             let channels = wf.nChannels;
             let block_align = wf.nBlockAlign as usize;
-            let sample_fmt = detect_ffmpeg_pcm_format(mix_ptr)?;
-
-            // 100ms 共享模式环回缓冲（单位 100ns）
-            let init_res = audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                1_000_000,
-                0,
-                mix_ptr,
-                None,
-            );
-            CoTaskMemFree(Some(mix_ptr as *const _));
-            init_res.map_err(|e| format!("WASAPI Loopback Initialize 失败: {e}"))?;
+            let init_result = detect_ffmpeg_pcm_format(mix_ptr).and_then(|sample_fmt| {
+                // 100ms 共享模式环回缓冲（单位 100ns）
+                audio_client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        1_000_000,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                    .map_err(|e| format!("WASAPI Loopback Initialize 失败: {e}"))?;
+                Ok(sample_fmt)
+            });
+            CoTaskMemFree(Some(mix_ptr.cast()));
+            let sample_fmt = init_result?;
 
             let capture_client: IAudioCaptureClient = audio_client
                 .GetService()
@@ -313,7 +341,10 @@ mod win_audio {
                 .map_err(|e| format!("启动 WASAPI 捕获失败: {e}"))?;
 
             let (mut child, mut stdin, reader) =
-                spawn_opus_encoder(ffmpeg_path, sample_fmt, sample_rate, channels, tx)?;
+                spawn_opus_encoder(ffmpeg_path, sample_fmt, sample_rate, channels, tx)
+                    .inspect_err(|_| {
+                        let _ = audio_client.Stop();
+                    })?;
 
             info!(
                 sample_rate = sample_rate,
@@ -325,61 +356,65 @@ mod win_audio {
             let silence_20ms = vec![0u8; ((sample_rate as usize / 50).max(1)) * block_align];
             let mut idle_ticks = 0u32;
 
-            while !stop.load(Ordering::Relaxed) {
-                let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
-                if packet_len == 0 {
-                    std::thread::sleep(Duration::from_millis(5));
-                    idle_ticks += 1;
-                    // 系统完全无声时定期补静音帧，保证 WebRTC 音轨时钟连续
-                    if idle_ticks >= 4 {
-                        idle_ticks = 0;
-                        if stdin.write_all(&silence_20ms).is_err() {
-                            break;
-                        }
+            // 采集或编码出错时跳出循环，统一释放音频客户端和子进程。
+            let capture_result = (|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(status) = child
+                        .try_wait()
+                        .map_err(|e| format!("查询 Opus 编码器状态失败: {e}"))?
+                    {
+                        return Err(format!("Opus 编码器提前退出: {status}"));
                     }
-                    continue;
-                }
-                idle_ticks = 0;
+                    if reader.is_finished() {
+                        return Err("Opus 编码器输出已结束".to_string());
+                    }
+                    let packet_len = capture_client
+                        .GetNextPacketSize()
+                        .map_err(|e| format!("查询 WASAPI 音频包失败: {e}"))?;
+                    if packet_len == 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        idle_ticks += 1;
+                        // 系统完全无声时定期补静音帧，保证 WebRTC 音轨时钟连续。
+                        if idle_ticks >= 4 {
+                            idle_ticks = 0;
+                            stdin
+                                .write_all(&silence_20ms)
+                                .map_err(|e| format!("写入 Opus 编码器静音帧失败: {e}"))?;
+                        }
+                        continue;
+                    }
+                    idle_ticks = 0;
 
-                while packet_len > 0 && !stop.load(Ordering::Relaxed) {
                     let mut data_ptr = std::ptr::null_mut();
                     let mut frames_available = 0u32;
                     let mut flags = 0u32;
-                    if capture_client
+                    capture_client
                         .GetBuffer(&mut data_ptr, &mut frames_available, &mut flags, None, None)
-                        .is_err()
-                    {
-                        break;
-                    }
+                        .map_err(|e| format!("读取 WASAPI 音频包失败: {e}"))?;
 
                     let byte_count = (frames_available as usize) * block_align;
-                    let write_ok = if byte_count > 0 {
-                        if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
-                            let zeros = vec![0u8; byte_count];
-                            stdin.write_all(&zeros).is_ok()
-                        } else {
-                            let pcm = slice::from_raw_parts(data_ptr, byte_count);
-                            stdin.write_all(pcm).is_ok()
-                        }
+                    let write_result = if byte_count == 0 {
+                        Ok(())
+                    } else if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0
+                        || data_ptr.is_null()
+                    {
+                        stdin.write_all(&vec![0u8; byte_count])
                     } else {
-                        true
+                        stdin.write_all(slice::from_raw_parts(data_ptr, byte_count))
                     };
-
-                    let _ = capture_client.ReleaseBuffer(frames_available);
-                    if !write_ok {
-                        stop.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+                    let release_result = capture_client.ReleaseBuffer(frames_available);
+                    write_result.map_err(|e| format!("写入 Opus 编码器失败: {e}"))?;
+                    release_result.map_err(|e| format!("释放 WASAPI 音频包失败: {e}"))?;
                 }
-            }
+                Ok(())
+            })();
 
             let _ = audio_client.Stop();
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
-            Ok(())
+            capture_result
         }
     }
 
@@ -435,6 +470,26 @@ mod tests {
             page.extend_from_slice(seg);
         }
         page
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn audio_start_failure_delays_eof() {
+        let (_pipeline, mut packets) = SystemAudioPipeline::start(
+            "\0".to_string(), // 含 NUL 的路径无法启动进程，也无需安装 FFmpeg。
+        )
+        .expect("start capture thread");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), packets.recv())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), packets.recv())
+                .await
+                .expect("pipeline terminates after backoff")
+                .is_none()
+        );
     }
 
     #[test]

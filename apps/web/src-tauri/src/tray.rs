@@ -36,17 +36,14 @@ pub fn setup_tray<R: tauri::Runtime>(
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
-            "stop_host" | "quit" => {
-                let quit = event.id().as_ref() == "quit";
+            "stop_host" => {
                 let app = app.clone();
                 let manager = Arc::clone(&manager);
                 tauri::async_runtime::spawn(async move {
                     manager.stop(&app).await;
-                    if quit {
-                        app.exit(0);
-                    }
                 });
             }
+            "quit" => crate::request_desktop_exit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

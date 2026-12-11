@@ -116,6 +116,16 @@ impl ClipboardBridge {
     }
 }
 
+/// 在已知有效的 UTF-16 范围内查找终止符，缺少终止符时解码整个范围。
+#[cfg(any(windows, test))]
+fn decode_bounded_utf16_z(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ptr::copy_nonoverlapping;
@@ -126,8 +136,10 @@ mod platform {
         OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
+
+    use super::{MAX_CLIPBOARD_BYTES, decode_bounded_utf16_z};
 
     /// Win32 `CF_UNICODETEXT` 标准剪贴板格式常量。
     const CF_UNICODETEXT_FMT: u32 = 13;
@@ -159,16 +171,17 @@ mod platform {
                 return finish_read(Ok(None));
             }
             let hglobal = HGLOBAL(handle.0);
+            let byte_len = GlobalSize(hglobal);
+            // 保留读取上限，且只读取句柄内完整的 UTF-16 单元。
+            let max_u16 = (byte_len / size_of::<u16>()).min(MAX_CLIPBOARD_BYTES / 2);
+            if max_u16 == 0 {
+                return finish_read(Ok(None));
+            }
             let ptr = GlobalLock(hglobal) as *const u16;
             if ptr.is_null() {
                 return finish_read(Ok(None));
             }
-            let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 131_072 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            let text = String::from_utf16_lossy(slice);
+            let text = decode_bounded_utf16_z(std::slice::from_raw_parts(ptr, max_u16));
             let _ = GlobalUnlock(hglobal);
             Ok(Some(text))
         };
@@ -246,6 +259,14 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_bounded_utf16_with_or_without_terminator() {
+        assert_eq!(decode_bounded_utf16_z(&[0x41, 0, 0x42]), "A");
+        assert_eq!(decode_bounded_utf16_z(&[0x41, 0x597d]), "A好");
+        assert_eq!(decode_bounded_utf16_z(&[0xd800]), "\u{fffd}");
+        assert_eq!(decode_bounded_utf16_z(&[]), "");
+    }
 
     #[test]
     fn clipboard_hash_is_deterministic_and_distinct() {

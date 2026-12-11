@@ -2,24 +2,32 @@
  * 浏览器侧 WebRTC 远程会话控制器。
  *
  * 职责：
- * - 创建并管理 `RTCPeerConnection`，协商 H.264 视频轨、Opus 音频轨与双 DataChannel；
+ * - 创建并管理 `RTCPeerConnection`，协商 H.264 视频轨、Opus 音频轨与数据通道；
  * - 缓存远端在 `setRemoteDescription` 前到达的 Trickle ICE 候选；
  * - 周期采集 `getStats()`（FPS、分辨率、码率、丢包、RTT 与 ICE 路径类型 P2P/TURN）；
- * - 提供键鼠、滚轮、快捷键、画质调节、关键帧请求和剪贴板同步发送方法。
+ * - 提供输入、画质调节、远端系统功能和剪贴板同步接口，并重组原始媒体帧。
  */
 
 import { COPY } from '../copy/zhCN';
+import { MediaFrameAssembler, type AssembledMediaFrame } from '../media/MediaFrameAssembler';
 import {
   CONTROL_CHANNEL_LABEL,
+  MEDIA_CHANNEL_LABEL,
   POINTER_CHANNEL_LABEL,
   clampNormalized,
+  type AgentActionOutcome,
+  type AgentActionRequest,
   type ControlMessage,
+  type ControlOwnershipState,
   type CursorShapeKind,
+  type FeatureActionResult,
+  type HostFeatureState,
   type HostTelemetry,
   type IceServerConfig,
   type MouseButtonKind,
   type PointerMessage,
   type StreamConfig,
+  type VirtualDisplayCommand,
 } from '../protocol/messages';
 
 export type IcePathKind = 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
@@ -59,6 +67,8 @@ export class RemoteSessionController {
   private readonly pc: RTCPeerConnection;
   private readonly pointerChannel: RTCDataChannel;
   private readonly controlChannel: RTCDataChannel;
+  private readonly mediaChannel: RTCDataChannel;
+  private readonly mediaAssembler = new MediaFrameAssembler();
   private readonly remoteStream: MediaStream;
   private readonly callbacks: RemoteSessionCallbacks;
   private readonly pendingRemoteCandidates: RTCIceCandidateInit[] = [];
@@ -68,12 +78,20 @@ export class RemoteSessionController {
   private lastPacketsLost = 0;
   private lastStatsTimestamp = 0;
   private lastHostTelemetry: HostTelemetry | null = null;
+  private lastFeatureState: HostFeatureState | null = null;
+  private lastCursorShape: CursorShapeKind = 'default';
+  private lastOwnershipState: ControlOwnershipState | null = null;
   private cursorShapeListener: ((shape: CursorShapeKind) => void) | null = null;
+  private featureStateListener: ((state: HostFeatureState) => void) | null = null;
+  private featureResultListener: ((result: FeatureActionResult) => void) | null = null;
+  private ownershipListener: ((state: ControlOwnershipState) => void) | null = null;
+  private agentOutcomeListener: ((outcome: AgentActionOutcome) => void) | null = null;
+  private rawMediaFrameListener: ((frame: AssembledMediaFrame) => void) | null = null;
   private controlRttMs: number | null = null;
   private clipboardSeq = 0;
   private disposed = false;
 
-  /** 根据会话 ID 和 ICE 配置创建接收端连接与双数据通道，初始化失败时抛出浏览器异常。 */
+  /** 根据会话 ID 和 ICE 配置创建接收端连接与数据通道，初始化失败时抛出浏览器异常。 */
   constructor(
     sessionId: string,
     iceServers: IceServerConfig[],
@@ -106,6 +124,13 @@ export class RemoteSessionController {
       ordered: true,
     });
 
+    // 原始媒体分片允许乱序到达，避免重传阻塞后续视频帧。
+    this.mediaChannel = this.pc.createDataChannel(MEDIA_CHANNEL_LABEL, {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+    this.mediaChannel.binaryType = 'arraybuffer';
+
     this.bindPeerEvents();
     this.bindChannelEvents();
   }
@@ -113,7 +138,9 @@ export class RemoteSessionController {
   /** 创建并转发 SDP Offer，协商失败或 SDP 为空时拒绝 Promise。 */
   public async startOffer(): Promise<void> {
     const offer = await this.pc.createOffer();
+    if (this.disposed) return;
     await this.pc.setLocalDescription(offer);
+    if (this.disposed) return;
     if (!offer.sdp) {
       throw new Error(COPY.remote.offerEmptyError);
     }
@@ -235,6 +262,7 @@ export class RemoteSessionController {
   /** 注册远端 Windows 光标形态变更监听器，供视口即时同步 CSS 光标。 */
   public setCursorShapeListener(listener: ((shape: CursorShapeKind) => void) | null): void {
     this.cursorShapeListener = listener;
+    listener?.(this.lastCursorShape);
   }
 
   /** 推送文本至被控端 Windows 剪贴板。 */
@@ -261,12 +289,77 @@ export class RemoteSessionController {
     return this.sendControl({ type: 'request_keyframe' });
   }
 
-  /** 释放连接与定时采集器。 */
+  /** Requests human control over the current session. */
+  public requestHumanTakeover(): boolean {
+    return this.sendControl({ type: 'request_human_takeover' });
+  }
+
+  /** Forwards an agent action to the host for execution. */
+  public sendAgentAction(request: AgentActionRequest): boolean {
+    return this.sendControl({ type: 'agent_action', request });
+  }
+
+  /** 请求被控端发送 Windows 安全注意序列。 */
+  public sendSas(): boolean {
+    return this.sendControl({ type: 'send_sas' });
+  }
+
+  /** 请求被控端打开或关闭隐私屏。 */
+  public setPrivacyScreen(enabled: boolean): boolean {
+    return this.sendControl({ type: 'set_privacy_screen', enabled });
+  }
+
+  /** 将虚拟显示器操作交给被控端执行。 */
+  public sendVirtualDisplayCommand(command: VirtualDisplayCommand): boolean {
+    return this.sendControl({ type: 'virtual_display_control', command });
+  }
+
+  /** Registers a feature listener and replays the last host snapshot. */
+  public setFeatureStateListener(listener: ((state: HostFeatureState) => void) | null): void {
+    this.featureStateListener = listener;
+    if (this.lastFeatureState !== null) listener?.(this.lastFeatureState);
+  }
+
+  /** Registers an ownership listener and replays the last host snapshot. */
+  public setOwnershipListener(listener: ((state: ControlOwnershipState) => void) | null): void {
+    this.ownershipListener = listener;
+    if (this.lastOwnershipState !== null) listener?.(this.lastOwnershipState);
+  }
+
+  /** Subscribes to new agent action outcomes for the current view. */
+  public setAgentOutcomeListener(listener: ((outcome: AgentActionOutcome) => void) | null): void {
+    this.agentOutcomeListener = listener;
+  }
+
+  /** 注册或注销远端功能操作结果监听器。 */
+  public setFeatureResultListener(listener: ((result: FeatureActionResult) => void) | null): void {
+    this.featureResultListener = listener;
+  }
+
+  /** 注册或注销完整编码帧监听器。 */
+  public setRawMediaFrameListener(listener: ((frame: AssembledMediaFrame) => void) | null): void {
+    this.rawMediaFrameListener = listener;
+  }
+
+  /** 清理监听器和媒体缓存，并释放连接与定时采集器。 */
   public dispose(): void {
     if (this.disposed) return;
+    this.releaseAllKeys();
     this.disposed = true;
     this.cursorShapeListener = null;
-    this.releaseAllKeys();
+    this.featureStateListener = null;
+    this.featureResultListener = null;
+    this.ownershipListener = null;
+    this.agentOutcomeListener = null;
+    this.rawMediaFrameListener = null;
+    this.pc.onicecandidate = null;
+    this.pc.ontrack = null;
+    this.pc.onconnectionstatechange = null;
+    this.pc.oniceconnectionstatechange = null;
+    this.controlChannel.onopen = null;
+    this.controlChannel.onmessage = null;
+    this.mediaChannel.onmessage = null;
+    this.mediaAssembler.reset();
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -274,6 +367,7 @@ export class RemoteSessionController {
     try {
       this.pointerChannel.close();
       this.controlChannel.close();
+      this.mediaChannel.close();
       this.pc.close();
     } catch {
       // 忽略已关闭资源的清理异常
@@ -291,8 +385,13 @@ export class RemoteSessionController {
   /** 通过可靠通道排队发送控制帧，连接已释放或通道未就绪时返回 false。 */
   private sendControl(message: ControlMessage): boolean {
     if (this.disposed || this.controlChannel.readyState !== 'open') return false;
-    this.controlChannel.send(JSON.stringify(message));
-    return true;
+    try {
+      this.controlChannel.send(JSON.stringify(message));
+      return true;
+    } catch {
+      // Sending can fail if the channel closes or its send buffer fills.
+      return false;
+    }
   }
 
   /** 转发本地 ICE 候选、合并远端媒体轨，并报告终止状态。 */
@@ -335,12 +434,18 @@ export class RemoteSessionController {
     };
   }
 
-  /** 控制通道就绪后请求关键帧，并接收剪贴板、遥测和心跳响应。 */
+  /** 处理控制消息及原始媒体分片，向监听器交付完整帧。 */
   private bindChannelEvents(): void {
     this.controlChannel.onopen = () => {
       if (this.disposed) return;
       this.callbacks.onDataChannelReady();
       this.requestKeyframe();
+    };
+
+    this.mediaChannel.onmessage = ({ data }) => {
+      if (this.disposed || !(data instanceof ArrayBuffer || data instanceof Uint8Array)) return;
+      const frame = this.mediaAssembler.pushChunk(data);
+      if (frame) this.rawMediaFrameListener?.(frame);
     };
 
     this.controlChannel.onmessage = (event) => {
@@ -361,7 +466,22 @@ export class RemoteSessionController {
             bitrate_kbps: msg.bitrate_kbps,
           };
         } else if (msg.type === 'cursor_shape') {
+          this.lastCursorShape = msg.shape;
           this.cursorShapeListener?.(msg.shape);
+        } else if (msg.type === 'host_feature_state') {
+          const { type: _type, ...state } = msg;
+          this.lastFeatureState = state;
+          this.featureStateListener?.(state);
+        } else if (msg.type === 'control_ownership_changed') {
+          const { type: _type, ...state } = msg;
+          this.lastOwnershipState = state;
+          this.ownershipListener?.(state);
+        } else if (msg.type === 'agent_action_outcome') {
+          const { type: _type, ...outcome } = msg;
+          this.agentOutcomeListener?.(outcome);
+        } else if (msg.type === 'feature_action_result') {
+          const { type: _type, ...result } = msg;
+          this.featureResultListener?.(result);
         } else if (msg.type === 'pong_control') {
           this.controlRttMs = Math.max(0, Date.now() - msg.ts_ms);
         }
@@ -390,7 +510,7 @@ export class RemoteSessionController {
 
   /** 启动周期性统计与心跳采样，忽略单次 getStats 读取失败。 */
   private startStatsLoop(): void {
-    if (this.statsTimer !== null) return;
+    if (this.disposed || this.statsTimer !== null) return;
     this.statsTimer = window.setInterval(async () => {
       if (this.disposed) return;
       if (this.controlChannel.readyState === 'open') {
@@ -398,6 +518,7 @@ export class RemoteSessionController {
       }
       try {
         const report = await this.pc.getStats();
+        if (this.disposed) return;
         let videoFps = 0;
         let videoWidth = this.lastHostTelemetry?.width ?? 0;
         let videoHeight = this.lastHostTelemetry?.height ?? 0;

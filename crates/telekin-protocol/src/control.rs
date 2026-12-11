@@ -6,11 +6,109 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{AgentActionOutcome, AgentActionRequest, ControlOwnershipState};
+
 /// 指针 DataChannel 名称（配置为无序、零重传，优先保证最新光标位置）。
 pub const POINTER_CHANNEL_LABEL: &str = "pointer";
 
 /// 控制 DataChannel 名称（配置为可靠有序，用于按键、点击、剪贴板与参数控制）。
 pub const CONTROL_CHANNEL_LABEL: &str = "control";
+
+/// 高精度媒体裸流 DataChannel 名称（用于 H.264 4:4:4 / H.265 10-bit HDR10 / AV1 二进制分片帧）。
+pub const MEDIA_CHANNEL_LABEL: &str = "media_raw";
+
+/// 视频编解码器类型。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+    Av1,
+}
+
+/// 色度子采样格式（4:2:0 兼顾全平台兼容，4:4:4 保留彩色小字与细线全像素锐度）。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaSubsampling {
+    #[default]
+    Yuv420,
+    Yuv444,
+}
+
+/// 视频色彩位深与动态范围。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorDepth {
+    #[default]
+    Bit8,
+    Bit10Hdr10,
+}
+
+/// 媒体传输管线模式：标准 WebRTC RTP (`<video>`) 或高精度二进制 DataChannel (`WebCodecs`)。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MediaTransportMode {
+    #[default]
+    #[serde(rename = "webrtc_rtp")]
+    WebRtcRtp,
+    #[serde(rename = "webcodecs_dc")]
+    WebCodecsDataChannel,
+}
+
+/// Windows 被控端当前进程运行权限层级。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivilegeLevel {
+    #[default]
+    StandardUser,
+    ElevatedAdmin,
+    SystemService,
+}
+
+/// 被控端隐私黑屏当前状态。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyScreenMode {
+    #[default]
+    Off,
+    DwmCurtain,
+    VirtualDisplayOnly,
+}
+
+/// 虚拟显示器控制指令（动态分辨率/刷新率切换与拓扑恢复）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VirtualDisplayCommand {
+    /// 调整指定显示器的分辨率与刷新率（适用于已安装的 IddCx 虚拟显示器或物理屏）。
+    ApplyMode {
+        monitor_index: u32,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    },
+    /// 恢复本会话变更前的原始显示拓扑与分辨率。
+    RestoreAll,
+    /// 重新枚举显示器并向控制端刷新功能状态。
+    RefreshTopology,
+}
+
+/// 被控端阶段三高级能力与实时状态快照（经 `control` 通道推送给控制端）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostFeatureState {
+    pub privilege_level: PrivilegeLevel,
+    pub can_send_sas: bool,
+    pub privacy_screen: PrivacyScreenMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_display_driver: Option<String>,
+    pub virtual_monitor_count: u32,
+    pub active_codec: VideoCodec,
+    pub active_chroma: ChromaSubsampling,
+    pub active_color_depth: ColorDepth,
+    pub active_transport: MediaTransportMode,
+    pub supported_codecs: Vec<VideoCodec>,
+    pub supports_yuv444: bool,
+    pub supports_hdr10: bool,
+}
 
 /// 鼠标按键枚举。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,6 +164,18 @@ pub struct StreamConfig {
     /// 期望输出最大宽度（用于手机弱网等比缩放，省略则使用原分辨率或当前配置）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_width: Option<u32>,
+    /// 目标视频编解码器（省略则保持当前编码器）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<VideoCodec>,
+    /// 目标色度采样格式（省略则保持当前配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<ChromaSubsampling>,
+    /// 目标位深/动态范围（省略则保持当前配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_depth: Option<ColorDepth>,
+    /// 媒体传输模式（4:4:4 / HEVC / AV1 / HDR10 时切换至 `webcodecs_dc`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<MediaTransportMode>,
 }
 
 /// 高频无序 `pointer` DataChannel 消息。
@@ -115,10 +225,32 @@ pub enum ControlMessage {
         seq: u64,
         source: ClipboardSource,
     },
-    /// 动态更新串流帧率、码率、显示器或音频开关。
+    /// 动态更新串流帧率、码率、显示器、编解码与色度参数。
     StreamConfig(StreamConfig),
-    /// 控制端主动请求立即发送 H.264 关键帧（IDR）。
+    /// 控制端主动请求立即发送关键帧（IDR）。
     RequestKeyframe,
+    /// 触发被控端安全注意序列（真实 `Ctrl+Alt+Del` SAS，需提权 Windows Service）。
+    SendSas,
+    /// 启停被控端本地物理屏幕隐私黑屏（对本地旁观者全黑，远端 DXGI 采集正常可见）。
+    SetPrivacyScreen { enabled: bool },
+    /// 控制被控端虚拟显示器/显示模式与拓扑恢复。
+    VirtualDisplayControl { command: VirtualDisplayCommand },
+    /// 被控端推送阶段三能力快照（权限级别、隐私黑屏、虚拟屏驱动与编解码状态）。
+    HostFeatureState(HostFeatureState),
+    /// 被控端对高阶控制指令的明确执行结果反馈（含失败原因或权限指引）。
+    FeatureActionResult {
+        ok: bool,
+        feature: String,
+        message: String,
+    },
+    /// 人类控制端请求立即接管桌面对抗 Agent 动作（撤销 Agent 纪元并释放所有按住按键）。
+    RequestHumanTakeover,
+    /// 主机广播当前人机控制权状态变更（用于 UI 接管横幅与状态对账）。
+    ControlOwnershipChanged(ControlOwnershipState),
+    /// 通过受授权可靠通道下发的 Agent 结构化原子动作请求。
+    AgentAction { request: AgentActionRequest },
+    /// 主机返回的 Agent 动作确定性回执。
+    AgentActionOutcome(AgentActionOutcome),
     /// 被控端周期上报的实时性能与编码状态遥测。
     HostTelemetry {
         capture_fps: f32,
@@ -195,5 +327,50 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&cursor).expect("serialize cursor"))
                 .expect("deserialize cursor");
         assert_eq!(cursor, cursor_decoded);
+
+        let sas = ControlMessage::SendSas;
+        let sas_decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&sas).expect("serialize sas"))
+                .expect("deserialize sas");
+        assert_eq!(sas, sas_decoded);
+
+        let privacy = ControlMessage::SetPrivacyScreen { enabled: true };
+        let privacy_decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&privacy).expect("serialize privacy"))
+                .expect("deserialize privacy");
+        assert_eq!(privacy, privacy_decoded);
+
+        let vdd = ControlMessage::VirtualDisplayControl {
+            command: VirtualDisplayCommand::ApplyMode {
+                monitor_index: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 120,
+            },
+        };
+        let vdd_decoded: ControlMessage =
+            serde_json::from_str(&serde_json::to_string(&vdd).expect("serialize vdd"))
+                .expect("deserialize vdd");
+        assert_eq!(vdd, vdd_decoded);
+
+        let feature_state = ControlMessage::HostFeatureState(HostFeatureState {
+            privilege_level: PrivilegeLevel::SystemService,
+            can_send_sas: true,
+            privacy_screen: PrivacyScreenMode::DwmCurtain,
+            virtual_display_driver: Some("Telekin Virtual Display".to_string()),
+            virtual_monitor_count: 1,
+            active_codec: VideoCodec::H265,
+            active_chroma: ChromaSubsampling::Yuv444,
+            active_color_depth: ColorDepth::Bit10Hdr10,
+            active_transport: MediaTransportMode::WebCodecsDataChannel,
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
+            supports_yuv444: true,
+            supports_hdr10: true,
+        });
+        let fs_decoded: ControlMessage = serde_json::from_str(
+            &serde_json::to_string(&feature_state).expect("serialize feature_state"),
+        )
+        .expect("deserialize feature_state");
+        assert_eq!(feature_state, fs_decoded);
     }
 }

@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use telekin_protocol::{validate_email, validate_host_id};
 
@@ -40,12 +40,40 @@ pub enum EncoderPreference {
     X264,
 }
 
+/// 被控端的可选管理命令。
+#[derive(Debug, Clone, Subcommand)]
+pub enum HostCommand {
+    /// 管理以 SYSTEM 身份运行的 Windows 服务。
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+/// Windows 服务管理操作。
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServiceAction {
+    /// 安装或更新以 SYSTEM 身份运行的自动启动服务。
+    Install,
+    /// 停止并卸载 Windows 服务。
+    Uninstall,
+    /// 查询 Windows 服务和虚拟显示器状态。
+    Status,
+    /// 由 Windows 服务管理器启动被控端。
+    Run,
+}
+
 /// 由 `clap` 解析的启动参数，支持为指定选项从环境变量取值。
 #[derive(Debug, Parser)]
-#[command(name = "telekin-host", about = "Telekin Windows Rust 远程桌面被控端（邮箱账号自动绑定）")]
+#[command(
+    name = "telekin-host",
+    about = "Telekin Windows Rust 远程桌面被控端（邮箱账号自动绑定）"
+)]
 pub struct HostCli {
+    #[command(subcommand)]
+    pub command: Option<HostCommand>,
     /// 可选 TOML 配置文件路径。
-    #[arg(short, long, env = "TELEKIN_HOST_CONFIG")]
+    #[arg(short, long, global = true, env = "TELEKIN_HOST_CONFIG")]
     pub config: Option<PathBuf>,
     /// 信令服务 WebSocket 地址（例如 `wss://<SIGNALING_HOST>/ws`）。
     #[arg(long, env = "TELEKIN_SIGNALING_URL")]
@@ -435,7 +463,54 @@ pub fn clear_cached_session(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_ffmpeg_binary;
+    use clap::Parser;
+
+    use super::{HostCli, HostCommand, ServiceAction, resolve_ffmpeg_binary};
+
+    #[test]
+    fn parses_foreground_cli_and_service_commands() {
+        let cli = HostCli::try_parse_from(["telekin-host", "--signaling-url", "ws://localhost/ws"])
+            .unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.signaling_url.as_deref(), Some("ws://localhost/ws"));
+
+        let cli = HostCli::try_parse_from([
+            "telekin-host",
+            "service",
+            "run",
+            "--config",
+            "my config.toml",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(HostCommand::Service {
+                action: ServiceAction::Run
+            })
+        ));
+        assert_eq!(
+            cli.config.as_deref(),
+            Some(std::path::Path::new("my config.toml"))
+        );
+        let cli = HostCli::try_parse_from([
+            "telekin-host",
+            "--config",
+            "host.toml",
+            "service",
+            "install",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(HostCommand::Service {
+                action: ServiceAction::Install
+            })
+        ));
+        assert_eq!(
+            cli.config.as_deref(),
+            Some(std::path::Path::new("host.toml"))
+        );
+    }
 
     /// 验证显式路径只裁剪空白，默认命令名在可执行文件同目录与系统路径之间选择。
     #[test]

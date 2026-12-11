@@ -1,11 +1,15 @@
-/** Windows 设备页的本机被控服务面板，负责展示环境、实时状态与可编辑的启动偏好。 */
+/** Displays the local Windows host environment, runtime status, and startup preferences. */
 
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronUp, Cpu, Monitor, Power, RefreshCw, Square } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { HostEncoderPreference, LocalHostEnvInfo, LocalHostLifecycle, LocalHostStatusSnapshot } from '../../desktop/tauriBridge';
-import type { LocalHostSettings } from '../../protocol/messages';
+import {
+  manageWindowsService, probeStage3Capabilities,
+  type HostEncoderPreference, type LocalHostEnvInfo, type LocalHostLifecycle, type LocalHostStatusSnapshot,
+  type Stage3CapabilitiesSnapshot,
+} from '../../desktop/tauriBridge';
+import type { LocalHostSettings, PrivilegeLevel } from '../../protocol/messages';
 
 interface LocalHostPanelProps {
   env?: LocalHostEnvInfo | null;
@@ -36,18 +40,26 @@ const encoderLabels: Record<HostEncoderPreference, string> = {
   mf: copy.encoderMf,
   x264: copy.encoderX264,
 };
+const privilegeLabels: Record<PrivilegeLevel, string> = {
+  standard_user: copy.privilegeStandard,
+  elevated_admin: copy.privilegeAdmin,
+  system_service: copy.privilegeSystem,
+};
 const qualityFields = [
   { key: 'fps', label: copy.fpsLabel, min: 5, max: 120 },
   { key: 'bitrateKbps', label: copy.bitrateLabel, min: 300, max: 50_000 },
   { key: 'maxWidth', label: copy.maxWidthLabel, min: 0, max: 0xffffffff },
 ] as const;
 
-/** 展示原生命令状态，运行期间锁定启动参数并保留托盘偏好开关。 */
+/** Locks startup settings while the host is running and keeps tray preferences editable. */
 export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
   env, status, busy, errorMessage, settings, onChangeSettings, onToggleMinimizeToTray,
   onStart, onStop, onReprobe,
 }) => {
   const [expanded, setExpanded] = useState(false);
+  const [stage3Caps, setStage3Caps] = useState<Stage3CapabilitiesSnapshot | null>(null);
+  const [serviceBusy, setServiceBusy] = useState(false);
+  const [serviceNotice, setServiceNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const configId = useId();
   const lifecycle = status?.lifecycle ?? 'stopped';
   const { label, tone } = statusLabels[lifecycle];
@@ -59,8 +71,43 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
   const error = errorMessage || status?.last_error;
   const encoder = running ? status?.encoder_label || env?.detected_encoder : env?.detected_encoder;
   const monitorCount = running && status?.monitor_count ? status.monitor_count : env?.monitors.length;
+  const serviceStatus = stage3Caps?.service_installed ? copy.serviceInstalled : copy.serviceNotInstalled;
 
-  /** 将单项编辑合并回父组件的持久化设置。 */
+  // Refresh after service actions and ignore older probes when the environment changes.
+  useEffect(() => {
+    if (serviceBusy) return;
+    let cancelled = false;
+    void probeStage3Capabilities(settings.ffmpegPath).then((snapshot) => {
+      if (!cancelled) setStage3Caps(snapshot);
+    });
+    return () => { cancelled = true; };
+  }, [env, settings.ffmpegPath, serviceBusy]);
+
+  /** Reports the native service result while the capability probe refreshes. */
+  const handleServiceAction = async (action: 'install' | 'uninstall') => {
+    if (serviceBusy) return;
+    setServiceBusy(true);
+    setServiceNotice(null);
+    try {
+      const result = await manageWindowsService(action);
+      if (!result) return;
+      const { ok, message, snapshot } = result;
+      setServiceNotice({ ok, message });
+      // The action probes the default FFmpeg path. Keep the configured path's codec results.
+      setStage3Caps((current) => current && {
+        ...snapshot,
+        supported_codecs: current.supported_codecs,
+        supports_yuv444: current.supports_yuv444,
+        supports_hdr10: current.supports_hdr10,
+      });
+    } catch (error) {
+      setServiceNotice({ ok: false, message: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setServiceBusy(false);
+    }
+  };
+
+  /** Merges a field edit into the settings persisted by the parent. */
   const update = <K extends keyof LocalHostSettings>(key: K, value: LocalHostSettings[K]) => {
     onChangeSettings?.({ ...settings, [key]: value });
   };
@@ -113,6 +160,16 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
           {monitorCount !== undefined && (
             <span className="pill"><Monitor size={13} />{monitorCount}{copy.monitorsCountSuffix}</span>
           )}
+        </div>
+      )}
+      {stage3Caps && (
+        <div className="stage3-badges-row">
+          <span className="pill">{copy.privilegeLabel} · {privilegeLabels[stage3Caps.privilege_level]}</span>
+          <span className="pill">{copy.vddDriverPrefix}{stage3Caps.virtual_display_driver ?? copy.vddNotDetected}</span>
+          <span className="pill">
+            {copy.codecsPrefix}{stage3Caps.supported_codecs.map((codec) => codec.toUpperCase()).join(', ')}
+            {stage3Caps.supports_yuv444 && ' + 4:4:4'}{stage3Caps.supports_hdr10 && ' + HDR10'}
+          </span>
         </div>
       )}
       {env && !env.ffmpeg_available && (
@@ -201,6 +258,29 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
                 />
               </label>
             </div>
+            {stage3Caps?.native_platform === 'windows' && (
+              <section className="stage3-section">
+                <div>
+                  <strong>{copy.serviceStatusPrefix}{serviceStatus}{stage3Caps.service_running && ` · ${copy.serviceRunning}`}</strong>
+                  {stage3Caps.service_detail && <p className="field-hint">{stage3Caps.service_detail}</p>}
+                </div>
+                <div className="stage3-badges-row">
+                  <button type="button" className="btn btn-sm" disabled={serviceBusy || stage3Caps.service_installed}
+                    onClick={() => void handleServiceAction('install')}>
+                    {copy.serviceInstallAction}
+                  </button>
+                  <button type="button" className="btn btn-sm" disabled={serviceBusy || !stage3Caps.service_installed}
+                    onClick={() => void handleServiceAction('uninstall')}>
+                    {copy.serviceUninstallAction}
+                  </button>
+                </div>
+                {serviceNotice && (
+                  <div className="alert-banner" role="status" data-tone={serviceNotice.ok ? 'ok' : 'danger'}>
+                    <span>{serviceNotice.message}</span>
+                  </div>
+                )}
+              </section>
+            )}
           </>
         )}
       </div>

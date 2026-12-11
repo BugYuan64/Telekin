@@ -53,6 +53,7 @@ export class SignalingClient {
   private socket: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
+  private lastPongAt = 0;
   private reconnectAttempt = 0;
   private closedManually = false;
 
@@ -120,9 +121,10 @@ export class SignalingClient {
     ws.onopen = () => {
       if (this.socket !== ws) return;
       this.reconnectAttempt = 0;
+      this.lastPongAt = Date.now();
       // 建连后立刻发送账号令牌认证，通过后再进入 connected 态
       this.send({ type: 'client_auth', token: this.accessToken });
-      this.startHeartbeat();
+      this.startHeartbeat(ws);
     };
 
     ws.onmessage = (event) => {
@@ -139,16 +141,19 @@ export class SignalingClient {
       // 由 onclose 统一触发状态更新与退避重连
     };
 
-    ws.onclose = () => {
-      if (this.socket !== ws) return;
-      this.socket = null;
-      this.clearHeartbeat();
-      if (this.closedManually) {
-        this.events.onStatusChange('disconnected');
-      } else {
-        this.scheduleReconnect();
-      }
-    };
+    ws.onclose = () => this.handleSocketClosed(ws);
+  }
+
+  /** Retires the current socket and starts reconnecting even if its close handshake stalls. */
+  private handleSocketClosed(ws: WebSocket): void {
+    if (this.socket !== ws) return;
+    this.socket = null;
+    this.clearHeartbeat();
+    if (this.closedManually) {
+      this.events.onStatusChange('disconnected');
+    } else {
+      this.scheduleReconnect();
+    }
   }
 
   /** 按协议帧类型分发事件，认证失效时停止重连并通知调用方。 */
@@ -196,17 +201,26 @@ export class SignalingClient {
         }
         break;
       case 'pong':
+        this.lastPongAt = Date.now();
+        break;
       case 'ping':
         break;
     }
   }
 
-  /** 替换旧心跳定时器，为当前连接定期发送 ping。 */
-  private startHeartbeat(): void {
+  /** Sends a heartbeat every 15 seconds and retires a connection that stops acknowledging it. */
+  private startHeartbeat(ws: WebSocket): void {
     this.clearHeartbeat();
     this.heartbeatTimer = window.setInterval(() => {
-      this.send({ type: 'ping', ts_ms: Date.now() });
-    }, 20_000);
+      if (this.socket !== ws) return;
+      const now = Date.now();
+      if (now - this.lastPongAt > 35_000) {
+        ws.close(4000, 'heartbeat_timeout');
+        this.handleSocketClosed(ws);
+        return;
+      }
+      this.send({ type: 'ping', ts_ms: now });
+    }, 15_000);
   }
 
   /** 以有上限的指数退避重连，期间主动断开时取消重试。 */

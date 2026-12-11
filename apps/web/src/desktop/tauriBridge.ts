@@ -4,11 +4,11 @@
  * 职责：
  * - 运行期自动识别当前是否运行在 Tauri 桌面/移动容器内，纯网页浏览器中安全降级零报错；
  * - 统一封装与 `apps/web/src-tauri` 对应的 IPC 命令与事件订阅（运行平台、本机被控环境探测、
- *   进程内 `telekin-host` 启停与状态推送、Windows 托盘最小化偏好）；
+ *   进程内 `telekin-host` 启停与状态推送、Windows 托盘最小化偏好、系统能力探测与服务管理）；
  * - 作为前端组件与 Rust Tauri 后端之间唯一的类型化契约来源。
  */
 
-import type { MonitorInfo } from '../protocol/messages';
+import type { MonitorInfo, PrivilegeLevel, VideoCodec } from '../protocol/messages';
 
 /** 运行时平台信息（与 Rust `RuntimePlatformInfo` 一一对应）。 */
 export interface RuntimePlatformInfo {
@@ -27,6 +27,28 @@ export interface LocalHostEnvInfo {
   ffmpeg_available: boolean;
   detected_encoder: string | null;
   ffmpeg_error: string | null;
+}
+
+/** 本机特权、Windows 服务、虚拟显示器与编码能力快照。 */
+export interface Stage3CapabilitiesSnapshot {
+  privilege_level: PrivilegeLevel;
+  service_installed: boolean;
+  service_running: boolean;
+  can_send_sas: boolean;
+  service_detail: string;
+  virtual_display_driver: string | null;
+  virtual_monitor_count: number;
+  supported_codecs: VideoCodec[];
+  supports_yuv444: boolean;
+  supports_hdr10: boolean;
+  native_platform: string;
+}
+
+/** Windows 服务操作结果及操作完成后的能力快照。 */
+export interface ServiceActionResult {
+  ok: boolean;
+  message: string;
+  snapshot: Stage3CapabilitiesSnapshot;
 }
 
 /** 本机内嵌被控服务生命周期状态。 */
@@ -136,6 +158,26 @@ export async function probeLocalHostEnv(ffmpegPath?: string): Promise<LocalHostE
   return invokeTauri<LocalHostEnvInfo>('probe_local_host_env', {
     ffmpegPath: ffmpegPath?.trim() || undefined,
   });
+}
+
+/** 探测本机能力，网页环境或 IPC 调用失败时返回 null。 */
+export async function probeStage3Capabilities(ffmpegPath?: string): Promise<Stage3CapabilitiesSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invokeTauri<Stage3CapabilitiesSnapshot>('probe_stage3_capabilities', {
+      ffmpegPath: ffmpegPath?.trim() || undefined,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** 执行 Windows 服务操作，网页环境返回 null，IPC 失败交由调用方处理。 */
+export async function manageWindowsService(
+  action: 'install' | 'uninstall' | 'status',
+): Promise<ServiceActionResult | null> {
+  if (!isTauriRuntime()) return null;
+  return invokeTauri<ServiceActionResult>('manage_windows_service', { action });
 }
 
 /** 获取当前内嵌被控服务状态快照。 */

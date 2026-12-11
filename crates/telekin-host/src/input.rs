@@ -201,26 +201,94 @@ pub fn lock_key_toggles_needed(
     .collect()
 }
 
-/// 维护单个远程会话的目标显示器与仍按下的键鼠状态，供主动释放和析构清理。
+/// 单个输入事件。Unicode 单元一次提交按下和抬起。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    AbsoluteMove(i32, i32),
+    RelativeMove(i32, i32),
+    MouseButton(MouseButtonKind, bool),
+    Wheel { horizontal: bool, amount: i32 },
+    Key(WinKeyMapping, bool),
+    Unicode(u16),
+}
+
+/// 提供可替换的系统输入及状态查询，便于在无桌面副作用的环境中验证执行结果。
+pub trait InputBackend: Send {
+    /// 返回平台实际接受的事件数。
+    fn send(&mut self, event: InputEvent) -> u32;
+
+    fn virtual_desktop_bounds(&self) -> Option<VirtualDesktopBounds> {
+        None
+    }
+
+    fn lock_key_states(&self) -> Option<(bool, bool, bool)> {
+        None
+    }
+}
+
+struct SystemInputBackend;
+
+impl InputBackend for SystemInputBackend {
+    fn send(&mut self, event: InputEvent) -> u32 {
+        match event {
+            InputEvent::AbsoluteMove(x, y) => platform::send_mouse_move(x, y),
+            InputEvent::RelativeMove(x, y) => platform::send_mouse_move_relative(x, y),
+            InputEvent::MouseButton(button, pressed) => {
+                platform::send_mouse_button(button, pressed)
+            }
+            InputEvent::Wheel { horizontal, amount } => {
+                platform::send_mouse_wheel(horizontal, amount)
+            }
+            InputEvent::Key(mapping, pressed) => platform::send_key(mapping, pressed),
+            InputEvent::Unicode(unit) => platform::send_unicode_unit(unit),
+        }
+    }
+
+    fn virtual_desktop_bounds(&self) -> Option<VirtualDesktopBounds> {
+        platform::virtual_desktop_bounds()
+    }
+
+    fn lock_key_states(&self) -> Option<(bool, bool, bool)> {
+        #[cfg(windows)]
+        return Some(platform::query_lock_key_states());
+        #[cfg(not(windows))]
+        None
+    }
+}
+
+/// 维护目标显示器与仍按下的输入，供所有权变更和析构时清理。
 pub struct InputInjector {
     disabled: bool,
     active_monitor: MonitorInfo,
+    backend: Box<dyn InputBackend>,
     pressed_keys: HashSet<String>,
     pressed_buttons: HashSet<u8>,
     rel_rem_x: f64,
     rel_rem_y: f64,
+    failed_events: u64,
 }
 
 impl InputInjector {
-    /// 创建绑定到指定显示器的输入注入器，`disabled` 启用观摩模式。
+    /// 创建绑定到指定显示器的系统输入注入器。
     pub fn new(active_monitor: MonitorInfo, disabled: bool) -> Self {
+        Self::with_backend(active_monitor, disabled, Box::new(SystemInputBackend))
+    }
+
+    /// 使用可替换后端，同时保留观摩模式和按下状态管理。
+    pub fn with_backend(
+        active_monitor: MonitorInfo,
+        disabled: bool,
+        backend: Box<dyn InputBackend>,
+    ) -> Self {
         Self {
             disabled,
             active_monitor,
+            backend,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             rel_rem_x: 0.0,
             rel_rem_y: 0.0,
+            failed_events: 0,
         }
     }
 
@@ -229,168 +297,282 @@ impl InputInjector {
         self.active_monitor = monitor;
     }
 
-    /// 将目标屏的归一化位置 `(nx, ny)` 映射到虚拟桌面并移动光标，观摩模式下跳过注入。
-    pub fn move_mouse(&mut self, nx: f64, ny: f64) {
-        if self.disabled {
-            return;
-        }
-        let desktop = current_virtual_desktop_bounds(&self.active_monitor);
-        let (abs_x, abs_y) =
-            map_normalized_to_virtual_desktop(nx, ny, &self.active_monitor, desktop);
-        platform::send_mouse_move(abs_x, abs_y);
+    pub fn active_monitor(&self) -> &MonitorInfo {
+        &self.active_monitor
     }
 
-    /// 注入相对位移并保留小数余量，观摩模式或无效坐标直接跳过。
-    pub fn move_mouse_relative(&mut self, dx: f64, dy: f64) {
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// 累计未被平台接受的事件数，用于识别部分注入。
+    pub(crate) fn failed_events(&self) -> u64 {
+        self.failed_events
+    }
+
+    fn send(&mut self, event: InputEvent) -> u32 {
+        let expected: u32 = if matches!(event, InputEvent::Unicode(_)) {
+            2
+        } else {
+            1
+        };
+        let accepted = self.backend.send(event);
+        self.failed_events = self
+            .failed_events
+            .wrapping_add(u64::from(expected.saturating_sub(accepted)));
+        accepted
+    }
+
+    /// 将目标屏的归一化位置映射到虚拟桌面。
+    pub fn move_mouse(&mut self, nx: f64, ny: f64) -> u32 {
+        if self.disabled {
+            return 0;
+        }
+        let monitor = &self.active_monitor;
+        let desktop = self
+            .backend
+            .virtual_desktop_bounds()
+            .unwrap_or(VirtualDesktopBounds {
+                left: monitor.left,
+                top: monitor.top,
+                width: monitor.width as i32,
+                height: monitor.height as i32,
+            });
+        let (abs_x, abs_y) = map_normalized_to_virtual_desktop(nx, ny, monitor, desktop);
+        self.send(InputEvent::AbsoluteMove(abs_x, abs_y))
+    }
+
+    /// 注入相对位移并保留小数余量。
+    pub fn move_mouse_relative(&mut self, dx: f64, dy: f64) -> u32 {
         if self.disabled || !dx.is_finite() || !dy.is_finite() {
-            return;
+            return 0;
         }
         let step_x = accumulate_relative_delta(&mut self.rel_rem_x, dx);
         let step_y = accumulate_relative_delta(&mut self.rel_rem_y, dy);
-        if step_x != 0 || step_y != 0 {
-            platform::send_mouse_move_relative(step_x, step_y);
+        if step_x == 0 && step_y == 0 {
+            return 0;
         }
+        self.send(InputEvent::RelativeMove(step_x, step_y))
     }
 
-    /// 更新按键跟踪并注入按下或抬起事件。两个归一化坐标均给出时先移动再点击。
+    /// 注入按下或抬起事件，仅跟踪平台接受的状态变化。
     pub fn mouse_button(
         &mut self,
         button: MouseButtonKind,
         pressed: bool,
         nx: Option<f64>,
         ny: Option<f64>,
-    ) {
+    ) -> u32 {
         if self.disabled {
-            return;
+            return 0;
         }
+        let mut count = 0;
         if let (Some(x), Some(y)) = (nx, ny) {
-            self.move_mouse(x, y);
-        }
-        let id = button_id(button);
-        if pressed {
-            self.pressed_buttons.insert(id);
-        } else {
-            self.pressed_buttons.remove(&id);
-        }
-        platform::send_mouse_button(button, pressed);
-    }
-
-    /// 将浏览器滚动增量裁剪并转换为 Win32 滚轮事件，其中垂直轴方向取反。
-    pub fn mouse_wheel(&mut self, delta_x: f64, delta_y: f64) {
-        if self.disabled {
-            return;
-        }
-        if delta_y.abs() > 0.01 {
-            // 浏览器向下滚为正，Win32 WHEEL_DELTA 向上滚为正，需取反
-            let amount = (-delta_y.clamp(-1200.0, 1200.0)).round() as i32;
-            if amount != 0 {
-                platform::send_mouse_wheel(false, amount);
+            count = self.move_mouse(x, y);
+            if pressed && count == 0 {
+                return 0;
             }
         }
-        if delta_x.abs() > 0.01 {
-            let amount = delta_x.clamp(-1200.0, 1200.0).round() as i32;
-            if amount != 0 {
-                platform::send_mouse_wheel(true, amount);
+        let accepted = self.send(InputEvent::MouseButton(button, pressed));
+        if accepted != 0 {
+            if pressed {
+                self.pressed_buttons.insert(button_id(button));
+            } else {
+                self.pressed_buttons.remove(&button_id(button));
             }
         }
+        count + accepted
     }
 
-    /// 注入物理键事件，观摩模式和未知键码直接跳过。
-    /// 长按退格键、方向键等产生的每次按下均转发，集合只为 `release_all` 去重。
-    pub fn key_event(&mut self, code: &str, pressed: bool) {
+    /// 将浏览器滚动增量裁剪为 Win32 滚轮量，垂直轴方向取反。
+    pub fn mouse_wheel(&mut self, delta_x: f64, delta_y: f64) -> u32 {
         if self.disabled {
-            return;
+            return 0;
+        }
+        let mut count = 0;
+        for (horizontal, delta) in [(false, -delta_y), (true, delta_x)] {
+            let amount = delta.clamp(-1200.0, 1200.0).round() as i32;
+            if amount != 0 {
+                count += self.send(InputEvent::Wheel { horizontal, amount });
+            }
+        }
+        count
+    }
+
+    /// 转发物理键事件及长按重复事件，按下集合用于清理。
+    pub fn key_event(&mut self, code: &str, pressed: bool) -> u32 {
+        if self.disabled {
+            return 0;
         }
         let Some(mapping) = map_web_code_to_win_key(code) else {
-            return;
+            return 0;
         };
-        if pressed {
-            self.pressed_keys.insert(code.to_string());
-        } else {
-            self.pressed_keys.remove(code);
+        let accepted = self.send(InputEvent::Key(mapping, pressed));
+        if accepted != 0 {
+            if pressed {
+                self.pressed_keys.insert(code.to_string());
+            } else {
+                self.pressed_keys.remove(code);
+            }
         }
-        platform::send_key(mapping, pressed);
+        accepted
     }
 
-    /// 在 Windows 上按下并释放状态不同的锁定键，观摩模式下跳过注入。
-    pub fn sync_lock_keys(&mut self, caps_lock: bool, num_lock: bool, scroll_lock: bool) {
+    /// 仅切换实际状态与目标不一致的锁定键。
+    pub fn sync_lock_keys(&mut self, caps_lock: bool, num_lock: bool, scroll_lock: bool) -> u32 {
         if self.disabled {
-            return;
+            return 0;
         }
-        #[cfg(not(windows))]
-        let _ = (caps_lock, num_lock, scroll_lock);
-        #[cfg(windows)]
-        {
-            let current = platform::query_lock_key_states();
-            for code in lock_key_toggles_needed(current, (caps_lock, num_lock, scroll_lock)) {
-                if let Some(mapping) = map_web_code_to_win_key(code) {
-                    platform::send_key(mapping, true);
-                    platform::send_key(mapping, false);
-                }
+        let Some(current) = self.backend.lock_key_states() else {
+            return 0;
+        };
+        lock_key_toggles_needed(current, (caps_lock, num_lock, scroll_lock))
+            .into_iter()
+            .map(|code| self.tap_key(code))
+            .sum()
+    }
+
+    /// 通过键盘事件输入至多 4096 个 UTF-16 单元。
+    pub fn type_unicode_text(&mut self, text: &str) -> u32 {
+        if self.disabled {
+            return 0;
+        }
+        unicode_text_actions(text)
+            .map(|action| match action {
+                TextAction::Unicode(unit) => self.send(InputEvent::Unicode(unit)),
+                TextAction::Key(code) => self.tap_key(code),
+            })
+            .sum()
+    }
+
+    /// 按下当前未持有的组合键。按下失败时停止，最后逆序释放本次按下的键。
+    pub fn shortcut(&mut self, codes: &[String]) -> u32 {
+        if self.disabled {
+            return 0;
+        }
+        let mut pressed_here = Vec::new();
+        let mut count = 0;
+        for code in codes {
+            if self.pressed_keys.contains(code) || map_web_code_to_win_key(code).is_none() {
+                continue;
             }
-        }
-    }
-
-    /// 通过键盘事件输入至多 4096 个 UTF-16 单元，观摩模式和空文本直接跳过。
-    pub fn type_unicode_text(&mut self, text: &str) {
-        if self.disabled || text.is_empty() {
-            return;
-        }
-        for action in unicode_text_actions(text) {
-            match action {
-                TextAction::Unicode(unit) => platform::send_unicode_unit(unit),
-                TextAction::Key(key) => {
-                    if let Some(mapping) = map_web_code_to_win_key(key) {
-                        platform::send_key(mapping, true);
-                        platform::send_key(mapping, false);
-                    }
-                }
+            let accepted = self.key_event(code, true);
+            if accepted == 0 {
+                break;
             }
+            count += accepted;
+            pressed_here.push(code);
         }
+        count
+            + pressed_here
+                .into_iter()
+                .rev()
+                .map(|code| self.key_event(code, false))
+                .sum::<u32>()
     }
 
-    /// 过滤未知键码后依次按下组合键，再逆序释放，组合键使用独立的按下和释放序列。
-    pub fn shortcut(&mut self, codes: &[String]) {
-        if self.disabled || codes.is_empty() {
-            return;
+    /// 按下并抬起单键，保留已持有的键状态。
+    pub(crate) fn tap_key(&mut self, code: &str) -> u32 {
+        if self.pressed_keys.contains(code) {
+            return 0;
         }
-        let mappings: Vec<WinKeyMapping> = codes
-            .iter()
-            .filter_map(|c| map_web_code_to_win_key(c))
-            .collect();
-        if mappings.is_empty() {
-            return;
+        let down = self.key_event(code, true);
+        if down == 0 {
+            return 0;
         }
-        for m in &mappings {
-            platform::send_key(*m, true);
-        }
-        for m in mappings.iter().rev() {
-            platform::send_key(*m, false);
-        }
+        down + self.key_event(code, false)
     }
 
-    /// 清空已按下的输入记录并补发抬起事件，防止控制端失焦或断连时卡键。观摩模式仅清空记录。
-    pub fn release_all(&mut self) {
+    /// 将活动显示器内的像素映射为归一化坐标，越界时不注入。
+    pub fn move_at_pixel(&mut self, px_x: i32, px_y: i32, monitor_w: u32, monitor_h: u32) -> u32 {
+        pixel_to_normalized(px_x, px_y, monitor_w, monitor_h)
+            .map_or(0, |(nx, ny)| self.move_mouse(nx, ny))
+    }
+
+    /// 定位成功后在该像素位置单击。
+    pub fn send_input_click_at_pixel(
+        &mut self,
+        px_x: i32,
+        px_y: i32,
+        monitor_w: u32,
+        monitor_h: u32,
+        button: MouseButtonKind,
+    ) -> u32 {
+        let moved = self.move_at_pixel(px_x, px_y, monitor_w, monitor_h);
+        if moved == 0 {
+            return 0;
+        }
+        moved + self.click_button(button)
+    }
+
+    /// 在同一像素位置连续单击两次，首个按键循环失败时停止。
+    pub fn double_click(
+        &mut self,
+        px_x: i32,
+        px_y: i32,
+        monitor_w: u32,
+        monitor_h: u32,
+        button: MouseButtonKind,
+    ) -> u32 {
+        let first = self.send_input_click_at_pixel(px_x, px_y, monitor_w, monitor_h, button);
+        if first != 3 {
+            return first;
+        }
+        first + self.click_button(button)
+    }
+
+    fn click_button(&mut self, button: MouseButtonKind) -> u32 {
+        let down = self.mouse_button(button, true, None, None);
+        if down == 0 {
+            return 0;
+        }
+        down + self.mouse_button(button, false, None, None)
+    }
+
+    /// 定位成功后在该像素位置注入滚轮事件。
+    pub fn scroll_at_pixel(
+        &mut self,
+        pixel: (i32, i32),
+        dimensions: (u32, u32),
+        delta_x: f64,
+        delta_y: f64,
+    ) -> u32 {
+        let moved = self.move_at_pixel(pixel.0, pixel.1, dimensions.0, dimensions.1);
+        if moved == 0 {
+            return 0;
+        }
+        moved + self.mouse_wheel(delta_x, delta_y)
+    }
+
+    /// 补发抬起事件并清零位移余量，失败的释放保留以便重试。
+    pub fn release_all(&mut self) -> u32 {
         self.rel_rem_x = 0.0;
         self.rel_rem_y = 0.0;
-        if self.disabled {
-            self.pressed_keys.clear();
-            self.pressed_buttons.clear();
-            return;
-        }
-        let keys: Vec<String> = self.pressed_keys.drain().collect();
-        for code in keys {
-            if let Some(mapping) = map_web_code_to_win_key(&code) {
-                platform::send_key(mapping, false);
-            }
-        }
-        let buttons: Vec<u8> = self.pressed_buttons.drain().collect();
-        for id in buttons {
-            if let Some(btn) = button_from_id(id) {
-                platform::send_mouse_button(btn, false);
-            }
-        }
+        let mut keys: Vec<_> = self.pressed_keys.iter().cloned().collect();
+        keys.sort_unstable();
+        let mut buttons: Vec<_> = self.pressed_buttons.iter().copied().collect();
+        buttons.sort_unstable();
+        let count: u32 = keys.iter().map(|code| self.key_event(code, false)).sum();
+        count
+            + buttons
+                .into_iter()
+                .filter_map(button_from_id)
+                .map(|button| self.mouse_button(button, false, None, None))
+                .sum::<u32>()
     }
+}
+
+/// 将观测图像的首尾像素映射到显示器首尾，单像素轴归一化为零。
+fn pixel_to_normalized(x: i32, y: i32, width: u32, height: u32) -> Option<(f64, f64)> {
+    let x = u32::try_from(x).ok()?;
+    let y = u32::try_from(y).ok()?;
+    if x >= width || y >= height {
+        return None;
+    }
+    Some((
+        f64::from(x) / f64::from((width - 1).max(1)),
+        f64::from(y) / f64::from((height - 1).max(1)),
+    ))
 }
 
 impl Drop for InputInjector {
@@ -475,16 +657,6 @@ fn button_from_id(id: u8) -> Option<MouseButtonKind> {
     }
 }
 
-/// 获取系统虚拟桌面边界，无法获取时按目标显示器矩形映射。
-fn current_virtual_desktop_bounds(fallback: &MonitorInfo) -> VirtualDesktopBounds {
-    platform::virtual_desktop_bounds().unwrap_or(VirtualDesktopBounds {
-        left: fallback.left,
-        top: fallback.top,
-        width: fallback.width as i32,
-        height: fallback.height as i32,
-    })
-}
-
 #[cfg(windows)]
 mod platform {
     use std::mem::size_of;
@@ -525,18 +697,18 @@ mod platform {
         }
     }
 
-    /// 将绝对坐标按完整虚拟桌面范围提交给 `SendInput`，忽略 API 返回值。
-    pub fn send_mouse_move(abs_x: i32, abs_y: i32) {
-        send_mouse_motion(abs_x, abs_y, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+    /// 将绝对坐标按完整虚拟桌面范围提交给 `SendInput`，返回接受的事件数。
+    pub fn send_mouse_move(abs_x: i32, abs_y: i32) -> u32 {
+        send_mouse_motion(abs_x, abs_y, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
     }
 
     /// 提交相对位移，由 Windows 按相对鼠标事件处理。
-    pub fn send_mouse_move_relative(dx: i32, dy: i32) {
-        send_mouse_motion(dx, dy, MOUSE_EVENT_FLAGS(0));
+    pub fn send_mouse_move_relative(dx: i32, dy: i32) -> u32 {
+        send_mouse_motion(dx, dy, MOUSE_EVENT_FLAGS(0))
     }
 
-    /// 根据坐标标记提交绝对位置或相对位移，忽略 API 返回值。
-    fn send_mouse_motion(x: i32, y: i32, coordinate_flags: MOUSE_EVENT_FLAGS) {
+    /// 根据坐标标记提交绝对位置或相对位移，返回接受的事件数。
+    fn send_mouse_motion(x: i32, y: i32, coordinate_flags: MOUSE_EVENT_FLAGS) -> u32 {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -550,13 +722,11 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
     }
 
-    /// 注入鼠标按键，侧键通过 `mouseData` 区分前进与后退，忽略 API 返回值。
-    pub fn send_mouse_button(button: MouseButtonKind, pressed: bool) {
+    /// 注入鼠标按键，侧键通过 `mouseData` 区分前进与后退，返回接受的事件数。
+    pub fn send_mouse_button(button: MouseButtonKind, pressed: bool) -> u32 {
         let (flags, mouse_data): (MOUSE_EVENT_FLAGS, u32) = match (button, pressed) {
             (MouseButtonKind::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButtonKind::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -582,13 +752,11 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
     }
 
-    /// 按指定轴提交有符号滚动量，保留 `mouseData` 中的符号位并忽略 API 返回值。
-    pub fn send_mouse_wheel(horizontal: bool, amount: i32) {
+    /// 按指定轴提交有符号滚动量，保留 `mouseData` 中的符号位并返回接受的事件数。
+    pub fn send_mouse_wheel(horizontal: bool, amount: i32) -> u32 {
         let flags = if horizontal {
             MOUSEEVENTF_HWHEEL
         } else {
@@ -607,13 +775,11 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
     }
 
-    /// 一次提交 UTF-16 单元的按下与抬起事件，忽略 API 返回值。
-    pub fn send_unicode_unit(unit: u16) {
+    /// 一次提交 UTF-16 单元的按下与抬起事件，返回接受的事件数。
+    pub fn send_unicode_unit(unit: u16) -> u32 {
         let inputs = [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -626,9 +792,7 @@ mod platform {
                 },
             },
         });
-        unsafe {
-            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) }
     }
 
     /// 读取 Caps Lock、Num Lock、Scroll Lock 的低位开关状态。
@@ -638,8 +802,8 @@ mod platform {
         (caps_lock, num_lock, scroll_lock)
     }
 
-    /// 按 Win32 键映射设置扩展键和抬起标记并注入，忽略 API 返回值。
-    pub fn send_key(mapping: WinKeyMapping, pressed: bool) {
+    /// 按 Win32 键映射设置扩展键和抬起标记并注入，返回接受的事件数。
+    pub fn send_key(mapping: WinKeyMapping, pressed: bool) -> u32 {
         let mut flags = KEYBD_EVENT_FLAGS(0);
         if mapping.extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -659,9 +823,7 @@ mod platform {
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }
     }
 }
 
@@ -676,22 +838,121 @@ mod platform {
         None
     }
     /// 在非 Windows 平台忽略指针移动。
-    pub fn send_mouse_move(_abs_x: i32, _abs_y: i32) {}
+    pub fn send_mouse_move(_abs_x: i32, _abs_y: i32) -> u32 {
+        0
+    }
     /// 在非 Windows 平台忽略相对位移。
-    pub fn send_mouse_move_relative(_dx: i32, _dy: i32) {}
+    pub fn send_mouse_move_relative(_dx: i32, _dy: i32) -> u32 {
+        0
+    }
     /// 在非 Windows 平台忽略 Unicode 输入。
-    pub fn send_unicode_unit(_unit: u16) {}
+    pub fn send_unicode_unit(_unit: u16) -> u32 {
+        0
+    }
     /// 在非 Windows 平台忽略鼠标按键。
-    pub fn send_mouse_button(_button: MouseButtonKind, _pressed: bool) {}
+    pub fn send_mouse_button(_button: MouseButtonKind, _pressed: bool) -> u32 {
+        0
+    }
     /// 在非 Windows 平台忽略滚轮事件。
-    pub fn send_mouse_wheel(_horizontal: bool, _amount: i32) {}
+    pub fn send_mouse_wheel(_horizontal: bool, _amount: i32) -> u32 {
+        0
+    }
     /// 在非 Windows 平台忽略键盘事件。
-    pub fn send_key(_mapping: WinKeyMapping, _pressed: bool) {}
+    pub fn send_key(_mapping: WinKeyMapping, _pressed: bool) -> u32 {
+        0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct RecordingInput(std::sync::Arc<std::sync::Mutex<Vec<InputEvent>>>);
+
+    impl InputBackend for RecordingInput {
+        fn send(&mut self, event: InputEvent) -> u32 {
+            self.0.lock().unwrap().push(event);
+            if matches!(event, InputEvent::Unicode(_)) {
+                2
+            } else {
+                1
+            }
+        }
+
+        fn virtual_desktop_bounds(&self) -> Option<VirtualDesktopBounds> {
+            Some(VirtualDesktopBounds {
+                left: -1920,
+                top: -1080,
+                width: 3840,
+                height: 2160,
+            })
+        }
+    }
+
+    fn secondary_monitor() -> MonitorInfo {
+        MonitorInfo {
+            index: 1,
+            name: "Upper Left".into(),
+            left: -1920,
+            top: -1080,
+            width: 1920,
+            height: 1080,
+            primary: false,
+        }
+    }
+
+    #[test]
+    fn shortcut_preserves_previously_held_modifier_and_key() {
+        let backend = RecordingInput::default();
+        let mut input =
+            InputInjector::with_backend(secondary_monitor(), false, Box::new(backend.clone()));
+        let key = |code, pressed| InputEvent::Key(map_web_code_to_win_key(code).unwrap(), pressed);
+        assert_eq!(input.key_event("ControlLeft", true), 1);
+        assert_eq!(input.key_event("KeyA", true), 1);
+        assert_eq!(
+            input.shortcut(&[
+                "ControlLeft".into(),
+                "KeyA".into(),
+                "KeyC".into(),
+                "KeyC".into()
+            ]),
+            2
+        );
+        assert_eq!(input.release_all(), 2);
+        assert_eq!(
+            *backend.0.lock().unwrap(),
+            vec![
+                key("ControlLeft", true),
+                key("KeyA", true),
+                key("KeyC", true),
+                key("KeyC", false),
+                key("ControlLeft", false),
+                key("KeyA", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn pixel_click_maps_scaled_observation_on_negative_origin_monitor() {
+        let backend = RecordingInput::default();
+        let mut input =
+            InputInjector::with_backend(secondary_monitor(), false, Box::new(backend.clone()));
+        let button = MouseButtonKind::Left;
+        assert_eq!(input.send_input_click_at_pixel(0, 0, 960, 540, button), 3);
+        assert_eq!(input.double_click(959, 539, 960, 540, button), 5);
+        assert_eq!(
+            input.send_input_click_at_pixel(960, 539, 960, 540, button),
+            0
+        );
+        assert_eq!(input.send_input_click_at_pixel(-1, 0, 960, 540, button), 0);
+        assert_eq!(input.send_input_click_at_pixel(0, 0, 0, 0, button), 0);
+        let events = backend.0.lock().unwrap();
+        assert_eq!(events.len(), 8);
+        assert_eq!(events[0], InputEvent::AbsoluteMove(0, 0));
+        assert_eq!(events[3], InputEvent::AbsoluteMove(32759, 32752));
+        assert_eq!(pixel_to_normalized(0, 0, 1, 1), Some((0.0, 0.0)));
+    }
 
     #[test]
     fn lock_key_toggles_include_only_mismatches() {

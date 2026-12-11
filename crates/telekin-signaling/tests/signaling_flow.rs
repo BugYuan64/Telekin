@@ -3,7 +3,9 @@
 use futures_util::{SinkExt, StreamExt};
 use telekin_protocol::{ErrorCode, HostCapabilities, MonitorInfo, SignalingMessage};
 use telekin_signaling::{SignalingConfig, SignalingState, build_router};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Duration, timeout};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -410,4 +412,152 @@ async fn single_controller_per_device_blocks_second_controller_until_release() {
             other => panic!("expected ctrl_b to connect after release, got {other:?}"),
         }
     }
+}
+
+/// 通过 HTTP 解绑已建立会话的设备，验证两个 WebSocket 均收到撤销通知。
+#[tokio::test]
+async fn unbind_device_delivers_session_close_to_active_host_and_client() {
+    let (ws_url, state) = spawn_test_server(5).await;
+    let (_, token) = state
+        .accounts()
+        .register("unbind@example.com", "UnbindPass123", None, "test")
+        .await
+        .expect("register");
+    let host_id = "unbind-pc";
+
+    timeout(Duration::from_secs(5), async {
+        let (mut host, _) = connect_async(&ws_url).await.expect("host connect");
+        send_msg(
+            &mut host,
+            &SignalingMessage::HostRegister {
+                token: token.clone(),
+                host_id: host_id.to_string(),
+                display_name: "Workstation".to_string(),
+                monitors: sample_monitors(),
+                capabilities: sample_caps(),
+            },
+        )
+        .await;
+        assert!(matches!(recv_msg(&mut host).await, SignalingMessage::HostRegistered { .. }));
+
+        let (mut client, _) = connect_async(&ws_url).await.expect("client connect");
+        send_msg(&mut client, &SignalingMessage::ClientAuth { token: token.clone() }).await;
+        assert!(matches!(recv_msg(&mut client).await, SignalingMessage::ClientAuthenticated { .. }));
+        send_msg(
+            &mut client,
+            &SignalingMessage::SessionRequest {
+                host_id: host_id.to_string(),
+                client_name: "Controller".to_string(),
+                force_switch: false,
+            },
+        )
+        .await;
+        let active_session_id = loop {
+            match recv_msg(&mut client).await {
+                SignalingMessage::HostList { .. } => continue,
+                SignalingMessage::SessionAccepted { session_id, .. } => break session_id,
+                other => panic!("expected SessionAccepted, got {other:?}"),
+            }
+        };
+        assert!(matches!(recv_msg(&mut host).await,
+            SignalingMessage::IncomingSession { session_id, .. } if session_id == active_session_id
+        ));
+
+        let addr = ws_url.trim_start_matches("ws://").trim_end_matches("/ws");
+        let mut http = TcpStream::connect(addr).await.expect("HTTP connect");
+        let request = format!(
+            "DELETE /api/devices/{host_id} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        http.write_all(request.as_bytes()).await.expect("send DELETE");
+        let mut response = String::new();
+        http.read_to_string(&mut response).await.expect("read DELETE response");
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+
+        for (peer, socket) in [("host", &mut host), ("client", &mut client)] {
+            match recv_msg(socket).await {
+                SignalingMessage::SessionClose { session_id, reason } => {
+                    assert_eq!(session_id, active_session_id, "{peer}");
+                    assert_eq!(reason.as_deref(), Some("device_unbound"), "{peer}");
+                }
+                other => panic!("expected SessionClose on {peer}, got {other:?}"),
+            }
+        }
+        assert!(matches!(recv_msg(&mut client).await,
+            SignalingMessage::HostList { hosts, active_host_id: None } if hosts.is_empty()
+        ));
+        assert_eq!(state.total_online_hosts().await, 0);
+    })
+    .await
+    .expect("device unbind notifies both peers promptly");
+}
+
+/// 验证重复认证入口均拒绝改变连接身份，且原控制端仍能查询设备。
+#[tokio::test]
+async fn authenticated_connections_reject_reauthentication() {
+    let (ws_url, state) = spawn_test_server(5).await;
+    let (_, token) = state
+        .accounts()
+        .register("role@example.com", "RolePass123", None, "test")
+        .await
+        .expect("register");
+    let host_register = SignalingMessage::HostRegister {
+        token: token.clone(),
+        host_id: "role-pc".to_string(),
+        display_name: "Workstation".to_string(),
+        monitors: sample_monitors(),
+        capabilities: sample_caps(),
+    };
+    let client_auth = SignalingMessage::ClientAuth { token };
+
+    timeout(Duration::from_secs(5), async {
+        let (mut host, _) = connect_async(&ws_url).await.expect("host connect");
+        send_msg(&mut host, &host_register).await;
+        assert!(matches!(
+            recv_msg(&mut host).await,
+            SignalingMessage::HostRegistered { .. }
+        ));
+        send_msg(&mut host, &client_auth).await;
+        assert!(matches!(
+            recv_msg(&mut host).await,
+            SignalingMessage::Error {
+                code: ErrorCode::InvalidPayload,
+                ..
+            }
+        ));
+
+        let (mut client, _) = connect_async(&ws_url).await.expect("client connect");
+        send_msg(&mut client, &client_auth).await;
+        assert!(matches!(
+            recv_msg(&mut client).await,
+            SignalingMessage::ClientAuthenticated { .. }
+        ));
+        for msg in [
+            client_auth,
+            host_register,
+            SignalingMessage::HostLoginRegister {
+                email: "role@example.com".to_string(),
+                password: "RolePass123".to_string(),
+                register_if_missing: false,
+                host_id: "role-other-pc".to_string(),
+                display_name: "Other workstation".to_string(),
+                monitors: sample_monitors(),
+                capabilities: sample_caps(),
+            },
+        ] {
+            send_msg(&mut client, &msg).await;
+            assert!(matches!(
+                recv_msg(&mut client).await,
+                SignalingMessage::Error {
+                    code: ErrorCode::InvalidPayload,
+                    ..
+                }
+            ));
+        }
+        send_msg(&mut client, &SignalingMessage::ClientListHosts).await;
+        assert!(matches!(recv_msg(&mut client).await,
+            SignalingMessage::HostList { hosts, .. } if hosts.len() == 1 && hosts[0].online
+        ));
+    })
+    .await
+    .expect("authenticated connections respond promptly");
 }

@@ -9,7 +9,7 @@
  * - 将被控端启动命令收纳入按需展开面板，保持主画面干净整洁。
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ChevronDown,
@@ -92,7 +92,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onStopLocalHost,
   onReprobeLocalHost,
 }) => {
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | null>(null);
+  const copyAttempt = useRef(0);
+  const copyFeedbackTimer = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    copyAttempt.current += 1;
+    if (copyFeedbackTimer.current !== null) window.clearTimeout(copyFeedbackTimer.current);
+  }, []);
   const [showBindGuide, setShowBindGuide] = useState(false);
 
   const onlineCount = hosts.filter((h) => h.online).length;
@@ -100,15 +107,25 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
 
   const bindCommand = `telekin-host.exe --signaling-url ${signalingWsUrl} --email ${user.email} --password ${COPY.devices.passwordPlaceholderArg}`;
 
-  /** 复制带密码占位符的绑定命令，成功后短暂更新按钮状态。 */
+  /** Reports the latest copy result, including when clipboard access is unavailable. */
   const handleCopyCommand = async () => {
+    const attempt = ++copyAttempt.current;
+    let status: 'copied' | 'failed' = 'failed';
     try {
-      await navigator.clipboard.writeText(bindCommand);
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 2000);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(bindCommand);
+        status = 'copied';
+      }
     } catch {
-      // 忽略剪贴板受限环境
+      // A rejected write leaves the command available for manual copying.
     }
+    if (attempt !== copyAttempt.current) return;
+    if (copyFeedbackTimer.current !== null) window.clearTimeout(copyFeedbackTimer.current);
+    setCopyStatus(status);
+    copyFeedbackTimer.current = window.setTimeout(() => {
+      setCopyStatus(null);
+      copyFeedbackTimer.current = null;
+    }, status === 'failed' ? 3000 : 2000);
   };
 
   const controlSummary = selfControllingHostId
@@ -219,7 +236,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="button" className="btn btn-sm btn-primary" onClick={handleCopyCommand}>
                 <Copy size={13} />
-                <span>{copiedCmd ? COPY.devices.copiedCommand : COPY.devices.copyCommand}</span>
+                <span>{copyStatus === 'copied' ? COPY.devices.copiedCommand : COPY.devices.copyCommand}</span>
               </button>
               <button
                 type="button"
@@ -234,6 +251,11 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           <p className="card-subtitle" style={{ marginBottom: 10 }}>
             {COPY.devices.bindGuideDesc}
           </p>
+          {copyStatus === 'failed' && (
+            <div className="alert-banner" data-tone="warn" role="status">
+              {COPY.devices.copyCommandFailed}
+            </div>
+          )}
           <pre className="code-block mono">{bindCommand}</pre>
         </section>
       )}

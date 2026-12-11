@@ -1,8 +1,8 @@
-//! 低延迟 H.264 视频编码管线与 Annex-B 访问单元切分模块。
+//! 低延迟 FFmpeg 视频编码及 Annex-B / IVF 访问单元切分。
 //!
 //! 职责：
 //! - 自动探测宿主机可用的硬件 H.264 编码器（AMF -> NVENC -> QSV -> MF -> libx264）；
-//! - 维护零缓冲 FFmpeg 编码子进程（BGRA 原始帧输入 -> Annex-B H.264 裸流输出）；
+//! - 维护零缓冲 FFmpeg 编码子进程（BGRA 原始帧输入，输出 H.264、HEVC 或 AV1）；
 //! - 解析 Annex-B 起始码，缓存 SPS/PPS 参数集，在 IDR 关键帧前写入已有参数集，供接收端初始化解码。
 //!
 //! 通过 FFmpeg 子进程编码，经 Tokio 有界通道将完整访问单元交给 WebRTC 会话。
@@ -10,13 +10,20 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
+use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use telekin_protocol::{ChromaSubsampling, ColorDepth, VideoCodec};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::{EncoderPreference, resolve_ffmpeg_binary};
+use crate::media_transport::HostCodecCapabilities;
 
 /// 探测后确定的具体 FFmpeg H.264 编码器实现。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +101,10 @@ pub fn probe_encoder(
             info!(encoder = candidate.label(), "已选定 H.264 视频编码器");
             return Ok(candidate);
         }
-        debug!(encoder = candidate.ffmpeg_name(), "编码器探测不可用，尝试下一个候选");
+        debug!(
+            encoder = candidate.ffmpeg_name(),
+            "编码器探测不可用，尝试下一个候选"
+        );
     }
 
     Err(format!(
@@ -114,7 +124,7 @@ fn test_encoder_available(ffmpeg_path: &str, enc: ResolvedEncoder) -> bool {
         "-i",
         "color=c=black:s=256x144:r=15:d=0.15",
     ]);
-    append_encoder_args(&mut cmd, enc, 15, 800);
+    cmd.args(h264_encoder_args(enc, 15, 800));
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
     cmd.args(["-f", "h264", null_sink])
         .stdin(Stdio::null())
@@ -125,136 +135,129 @@ fn test_encoder_available(ffmpeg_path: &str, enc: ResolvedEncoder) -> bool {
 }
 
 /// 为探测与实际编码设置相同的后端参数，根据帧率和码率配置 GOP 与低延迟选项。
-fn append_encoder_args(cmd: &mut Command, enc: ResolvedEncoder, fps: u32, bitrate_kbps: u32) {
-    let gop = (fps * 2).max(15).to_string();
+fn h264_encoder_args(enc: ResolvedEncoder, fps: u32, bitrate_kbps: u32) -> Vec<String> {
+    let gop = fps.saturating_mul(2).max(15).to_string();
     let bitrate = format!("{bitrate_kbps}k");
     let maxrate = format!("{}k", (bitrate_kbps as f32 * 1.25) as u32);
     let bufsize = format!("{}k", (bitrate_kbps / 2).max(300));
 
     match enc {
-        ResolvedEncoder::Amf => {
-            cmd.args([
-                "-pix_fmt",
-                "nv12",
-                "-c:v",
-                "h264_amf",
-                "-usage",
-                "ultralowlatency",
-                "-profile:v",
-                "constrained_baseline",
-                "-rc",
-                "cbr",
-                "-b:v",
-                &bitrate,
-                "-maxrate",
-                &maxrate,
-                "-bufsize",
-                &bufsize,
-                "-g",
-                &gop,
-                "-bf",
-                "0",
-                "-header_insertion_mode",
-                "idr",
-            ]);
-        }
-        ResolvedEncoder::Nvenc => {
-            cmd.args([
-                "-pix_fmt",
-                "nv12",
-                "-c:v",
-                "h264_nvenc",
-                "-preset",
-                "p1",
-                "-tune",
-                "ull",
-                "-profile:v",
-                "baseline",
-                "-rc",
-                "cbr",
-                "-b:v",
-                &bitrate,
-                "-maxrate",
-                &maxrate,
-                "-bufsize",
-                &bufsize,
-                "-g",
-                &gop,
-                "-bf",
-                "0",
-                "-zerolatency",
-                "1",
-            ]);
-        }
-        ResolvedEncoder::Qsv => {
-            cmd.args([
-                "-pix_fmt",
-                "nv12",
-                "-c:v",
-                "h264_qsv",
-                "-preset",
-                "veryfast",
-                "-profile:v",
-                "baseline",
-                "-b:v",
-                &bitrate,
-                "-maxrate",
-                &maxrate,
-                "-bufsize",
-                &bufsize,
-                "-g",
-                &gop,
-                "-bf",
-                "0",
-            ]);
-        }
-        ResolvedEncoder::Mf => {
-            cmd.args([
-                "-pix_fmt",
-                "nv12",
-                "-c:v",
-                "h264_mf",
-                "-rate_control",
-                "cbr",
-                "-b:v",
-                &bitrate,
-                "-g",
-                &gop,
-                "-bf",
-                "0",
-            ]);
-        }
-        ResolvedEncoder::X264 => {
-            cmd.args([
-                "-pix_fmt",
-                "yuv420p",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-tune",
-                "zerolatency",
-                "-profile:v",
-                "baseline",
-                "-b:v",
-                &bitrate,
-                "-maxrate",
-                &maxrate,
-                "-bufsize",
-                &bufsize,
-                "-g",
-                &gop,
-                "-keyint_min",
-                &gop,
-                "-sc_threshold",
-                "0",
-                "-bf",
-                "0",
-                "-x264-params",
-                "repeat-headers=1",
-            ]);
-        }
+        ResolvedEncoder::Amf => Vec::from([
+            "-pix_fmt",
+            "nv12",
+            "-c:v",
+            "h264_amf",
+            "-usage",
+            "ultralowlatency",
+            "-profile:v",
+            "constrained_baseline",
+            "-rc",
+            "cbr",
+            "-b:v",
+            &bitrate,
+            "-maxrate",
+            &maxrate,
+            "-bufsize",
+            &bufsize,
+            "-g",
+            &gop,
+            "-bf",
+            "0",
+            "-header_insertion_mode",
+            "idr",
+        ]),
+        ResolvedEncoder::Nvenc => Vec::from([
+            "-pix_fmt",
+            "nv12",
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p1",
+            "-tune",
+            "ull",
+            "-profile:v",
+            "baseline",
+            "-rc",
+            "cbr",
+            "-b:v",
+            &bitrate,
+            "-maxrate",
+            &maxrate,
+            "-bufsize",
+            &bufsize,
+            "-g",
+            &gop,
+            "-bf",
+            "0",
+            "-zerolatency",
+            "1",
+        ]),
+        ResolvedEncoder::Qsv => Vec::from([
+            "-pix_fmt",
+            "nv12",
+            "-c:v",
+            "h264_qsv",
+            "-preset",
+            "veryfast",
+            "-profile:v",
+            "baseline",
+            "-b:v",
+            &bitrate,
+            "-maxrate",
+            &maxrate,
+            "-bufsize",
+            &bufsize,
+            "-g",
+            &gop,
+            "-bf",
+            "0",
+        ]),
+        ResolvedEncoder::Mf => Vec::from([
+            "-pix_fmt",
+            "nv12",
+            "-c:v",
+            "h264_mf",
+            "-rate_control",
+            "cbr",
+            "-b:v",
+            &bitrate,
+            "-g",
+            &gop,
+            "-bf",
+            "0",
+        ]),
+        ResolvedEncoder::X264 => Vec::from([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "baseline",
+            "-b:v",
+            &bitrate,
+            "-maxrate",
+            &maxrate,
+            "-bufsize",
+            &bufsize,
+            "-g",
+            &gop,
+            "-keyint_min",
+            &gop,
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-x264-params",
+            "repeat-headers=1",
+        ]),
     }
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// 单个 FFmpeg 进程使用的尺寸、帧率和目标码率快照，修改参数时由会话层重建进程。
@@ -273,6 +276,7 @@ pub struct H264EncoderPipe {
     child: Child,
     stdin: Option<ChildStdin>,
     reader_handle: Option<thread::JoinHandle<()>>,
+    reader_stop: Arc<AtomicBool>,
     params: EncoderParams,
     encoder: ResolvedEncoder,
 }
@@ -285,6 +289,28 @@ impl H264EncoderPipe {
         encoder: ResolvedEncoder,
         params: EncoderParams,
     ) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
+        let mut splitter = AnnexBSplitter::default();
+        let args = h264_encoder_args(encoder, params.fps, params.bitrate_kbps);
+        Self::spawn_pipe(
+            ffmpeg_path,
+            encoder,
+            params,
+            (encoder.label().into(), args, "h264"),
+            move |chunk| match chunk {
+                Some(chunk) => splitter.push_bytes(chunk),
+                None => splitter.flush(),
+            },
+        )
+    }
+
+    /// 共用输入、缩放与子进程生命周期，由调用者选择输出切分方式。
+    fn spawn_pipe<T: Send + 'static>(
+        ffmpeg_path: &str,
+        encoder: ResolvedEncoder,
+        params: EncoderParams,
+        (label, args, muxer): (String, Vec<String>, &'static str),
+        mut split: impl FnMut(Option<&[u8]>) -> Vec<T> + Send + 'static,
+    ) -> Result<(Self, mpsc::Receiver<T>), String> {
         let mut cmd = Command::new(resolve_ffmpeg_binary(ffmpeg_path));
         let input_size = format!("{}x{}", params.src_width, params.src_height);
         let fps_str = params.fps.to_string();
@@ -293,8 +319,6 @@ impl H264EncoderPipe {
             "-hide_banner",
             "-loglevel",
             "error",
-            "-fflags",
-            "nobuffer",
             "-flags",
             "low_delay",
             "-f",
@@ -317,47 +341,52 @@ impl H264EncoderPipe {
             ]);
         }
 
-        append_encoder_args(&mut cmd, encoder, params.fps, params.bitrate_kbps);
-        cmd.args(["-flush_packets", "1", "-f", "h264", "pipe:1"])
+        cmd.args(args)
+            .args(["-flush_packets", "1", "-f", muxer, "pipe:1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("启动 FFmpeg 编码进程失败 ({}): {e}", encoder.ffmpeg_name()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "无法获取 FFmpeg stdin 管道".to_string())?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法获取 FFmpeg stdout 管道".to_string())?;
-
-        // 有界通道保持低缓冲，避免慢消费端引入画面堆积延迟
-        let (tx, rx) = mpsc::channel::<Bytes>(8);
+            .map_err(|e| format!("启动 FFmpeg 编码进程失败 ({label}): {e}"))?;
+        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法获取 FFmpeg 输入或输出管道".into());
+        };
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&reader_stop);
+        let (tx, rx) = mpsc::channel(8);
         let reader_handle = thread::spawn(move || {
-            let mut splitter = H264AccessUnitSplitter::default();
-            let mut read_buf = [0u8; 64 * 1024];
-            loop {
-                match stdout.read(&mut read_buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        for au in splitter.push_bytes(&read_buf[..n]) {
-                            if tx.blocking_send(au).is_err() {
-                                return;
+            let mut read_buf = [0; 64 * 1024];
+            while !stop.load(Ordering::Relaxed) {
+                let chunk = match stdout.read(&mut read_buf) {
+                    Ok(0) => None,
+                    Ok(n) => Some(&read_buf[..n]),
+                    Err(err) => {
+                        debug!(error = %err, "FFmpeg 输出管道读取结束");
+                        None
+                    }
+                };
+                for mut unit in split(chunk) {
+                    // 接收端仍持有满队列时，析构也必须能终止读线程。
+                    loop {
+                        match tx.try_send(unit) {
+                            Ok(()) => break,
+                            Err(mpsc::error::TrySendError::Full(pending))
+                                if !stop.load(Ordering::Relaxed) =>
+                            {
+                                unit = pending;
+                                thread::sleep(Duration::from_millis(1));
                             }
+                            Err(_) => return,
                         }
                     }
-                    Err(err) => {
-                        debug!(error = %err, "H.264 编码 stdout 读取结束");
-                        break;
-                    }
                 }
-            }
-            for tail in splitter.flush() {
-                let _ = tx.blocking_send(tail);
+                if chunk.is_none() {
+                    break;
+                }
             }
         });
 
@@ -366,6 +395,7 @@ impl H264EncoderPipe {
                 child,
                 stdin: Some(stdin),
                 reader_handle: Some(reader_handle),
+                reader_stop,
                 params,
                 encoder,
             },
@@ -408,6 +438,7 @@ impl Drop for H264EncoderPipe {
     /// 关闭输入、终止并回收 FFmpeg，然后等待输出线程退出。
     fn drop(&mut self) {
         // 先关闭 stdin，再强制终止并回收子进程，杜绝残留僵尸 ffmpeg 进程
+        self.reader_stop.store(true, Ordering::Relaxed);
         self.stdin.take();
         if let Err(err) = self.child.kill() {
             debug!(error = %err, "终止 FFmpeg 编码子进程（可能已退出）");
@@ -565,6 +596,517 @@ fn find_start_code(data: &[u8], from: usize) -> Option<StartCode> {
     None
 }
 
+/// 单条视频流的编码格式，默认匹配现有的 H.264 RTP 视频轨。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoEncodeProfile {
+    pub codec: VideoCodec,
+    pub chroma: ChromaSubsampling,
+    pub color_depth: ColorDepth,
+}
+
+impl Default for VideoEncodeProfile {
+    fn default() -> Self {
+        Self {
+            codec: VideoCodec::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            color_depth: ColorDepth::Bit8,
+        }
+    }
+}
+
+/// 选择编码器、像素格式和输出封装。软件编码器使用各自支持的平面格式。
+pub fn build_profile_ffmpeg_args(
+    profile: VideoEncodeProfile,
+    fallback_h264: ResolvedEncoder,
+    caps: &HostCodecCapabilities,
+    fps: u32,
+    bitrate_kbps: u32,
+) -> (String, Vec<String>, &'static str) {
+    use ResolvedEncoder::{Amf, Mf, Nvenc, Qsv};
+    let yuv444 = profile.chroma == ChromaSubsampling::Yuv444;
+    let hdr10 = profile.color_depth == ColorDepth::Bit10Hdr10;
+    if profile == VideoEncodeProfile::default() {
+        return (
+            fallback_h264.label().into(),
+            h264_encoder_args(fallback_h264, fps, bitrate_kbps),
+            "h264",
+        );
+    }
+    let hardware = caps.supported_codecs.contains(&profile.codec)
+        && (!yuv444 || caps.supports_yuv444)
+        && (!hdr10 || caps.supports_hdr10);
+    let (name, muxer, pixel_format, tuning): (_, _, _, &[&str]) = match profile.codec {
+        VideoCodec::H264 if yuv444 && !hdr10 && fallback_h264 == Nvenc => (
+            "h264_nvenc",
+            "h264",
+            "yuv444p",
+            &[
+                "-profile:v",
+                "high444p",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+            ],
+        ),
+        VideoCodec::H264 => (
+            "libx264",
+            "h264",
+            match (yuv444, hdr10) {
+                (true, true) => "yuv444p10le",
+                (true, false) => "yuv444p",
+                (false, true) => "yuv420p10le",
+                (false, false) => "yuv420p",
+            },
+            &[
+                "-profile:v",
+                if yuv444 { "high444" } else { "high10" },
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x264-params",
+                "repeat-headers=1",
+            ],
+        ),
+        VideoCodec::H265 => {
+            let name = match (hardware, yuv444, fallback_h264) {
+                (true, _, Nvenc) => "hevc_nvenc",
+                (true, false, Amf) => "hevc_amf",
+                (true, false, Qsv) => "hevc_qsv",
+                (true, false, Mf) if !hdr10 => "hevc_mf",
+                _ => "libx265",
+            };
+            match name {
+                "libx265" => (
+                    name,
+                    "hevc",
+                    match (yuv444, hdr10) {
+                        (true, true) => "yuv444p10le",
+                        (true, false) => "yuv444p",
+                        (false, true) => "yuv420p10le",
+                        (false, false) => "yuv420p",
+                    },
+                    &[
+                        "-preset",
+                        "ultrafast",
+                        "-tune",
+                        "zerolatency",
+                        "-x265-params",
+                        "repeat-headers=1",
+                    ],
+                ),
+                "hevc_nvenc" => (
+                    name,
+                    "hevc",
+                    match (yuv444, hdr10) {
+                        (true, true) => "yuv444p16le",
+                        (true, false) => "yuv444p",
+                        (false, true) => "p010le",
+                        (false, false) => "nv12",
+                    },
+                    &[
+                        "-profile:v",
+                        if yuv444 {
+                            "rext"
+                        } else if hdr10 {
+                            "main10"
+                        } else {
+                            "main"
+                        },
+                        "-preset",
+                        "p1",
+                        "-tune",
+                        "ull",
+                        "-zerolatency",
+                        "1",
+                    ],
+                ),
+                "hevc_amf" => (
+                    name,
+                    "hevc",
+                    if hdr10 { "p010le" } else { "nv12" },
+                    &[
+                        "-usage",
+                        "ultralowlatency",
+                        "-profile:v",
+                        if hdr10 { "main10" } else { "main" },
+                    ],
+                ),
+                "hevc_qsv" => (
+                    name,
+                    "hevc",
+                    if hdr10 { "p010le" } else { "nv12" },
+                    &[
+                        "-async_depth",
+                        "1",
+                        "-profile:v",
+                        if hdr10 { "main10" } else { "main" },
+                    ],
+                ),
+                _ => (name, "hevc", "nv12", &[]),
+            }
+        }
+        VideoCodec::Av1 => {
+            let software = if hdr10 { "yuv420p10le" } else { "yuv420p" };
+            let hardware_format = if hdr10 { "p010le" } else { "nv12" };
+            match (hardware, yuv444, fallback_h264) {
+                (_, true, _) => (
+                    "libaom-av1",
+                    "ivf",
+                    if hdr10 { "yuv444p10le" } else { "yuv444p" },
+                    &[
+                        "-usage",
+                        "realtime",
+                        "-cpu-used",
+                        "8",
+                        "-lag-in-frames",
+                        "0",
+                    ],
+                ),
+                (true, false, Amf) => (
+                    "av1_amf",
+                    "ivf",
+                    hardware_format,
+                    &["-usage", "ultralowlatency"],
+                ),
+                (true, false, Nvenc) => (
+                    "av1_nvenc",
+                    "ivf",
+                    hardware_format,
+                    &["-preset", "p1", "-tune", "ull", "-zerolatency", "1"],
+                ),
+                (true, false, Qsv) => ("av1_qsv", "ivf", hardware_format, &["-async_depth", "1"]),
+                _ => (
+                    "libsvtav1",
+                    "ivf",
+                    software,
+                    &[
+                        "-preset",
+                        "11",
+                        "-svtav1-params",
+                        "pred-struct=1:lookahead=0",
+                    ],
+                ),
+            }
+        }
+    };
+    let bitrate = format!("{bitrate_kbps}k");
+    let gop = fps.saturating_mul(2).max(15).to_string();
+    let mut args = [
+        "-c:v",
+        name,
+        "-pix_fmt",
+        pixel_format,
+        "-b:v",
+        &bitrate,
+        "-g",
+        &gop,
+    ]
+    .into_iter()
+    .chain(tuning.iter().copied())
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    if profile.codec != VideoCodec::Av1 {
+        args.extend(["-bf", "0"].map(str::to_owned));
+    }
+    if name == "libsvtav1" {
+        // SVT-AV1 的低延迟模式要求 CBR，FFmpeg 以相等的目标与峰值码率启用它。
+        let buffer = format!("{}k", (bitrate_kbps / 2).max(1));
+        args.extend(["-maxrate", &bitrate, "-bufsize", &buffer].map(str::to_owned));
+    }
+    if hdr10 {
+        args.extend(
+            [
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    (name.into(), args, muxer)
+}
+
+/// 切分器输出的编码帧及其随机访问标记。
+#[derive(Debug, Clone)]
+pub struct EncodedAccessUnit {
+    pub data: Bytes,
+    pub is_keyframe: bool,
+}
+
+/// 基础 H.264 Annex-B 切分器的简称。
+pub type AnnexBSplitter = H264AccessUnitSplitter;
+
+/// 统一的多编码格式管线，现有 H.264 接口仍可直接使用。
+pub struct VideoEncoder(H264EncoderPipe);
+
+impl VideoEncoder {
+    /// 使用基础 H.264 配置启动编码。
+    pub fn spawn(
+        ffmpeg_path: &str,
+        encoder: ResolvedEncoder,
+        params: EncoderParams,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAccessUnit>), String> {
+        Self::spawn_with_profile(
+            ffmpeg_path,
+            encoder,
+            params,
+            VideoEncodeProfile::default(),
+            &HostCodecCapabilities::default(),
+        )
+    }
+
+    /// 启动指定格式的 FFmpeg 管线。子进程开始处理首帧后发生的错误通过管道关闭通知调用者。
+    pub fn spawn_with_profile(
+        ffmpeg_path: &str,
+        encoder: ResolvedEncoder,
+        params: EncoderParams,
+        profile: VideoEncodeProfile,
+        caps: &HostCodecCapabilities,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAccessUnit>), String> {
+        if profile != VideoEncodeProfile::default()
+            && (!caps.supported_codecs.contains(&profile.codec)
+                || (profile.chroma == ChromaSubsampling::Yuv444 && !caps.supports_yuv444)
+                || (profile.color_depth == ColorDepth::Bit10Hdr10 && !caps.supports_hdr10))
+        {
+            return Err(format!("FFmpeg 未报告所需的编码能力：{profile:?}"));
+        }
+        let args =
+            build_profile_ffmpeg_args(profile, encoder, caps, params.fps, params.bitrate_kbps);
+        let (pipe, units) = match profile.codec {
+            VideoCodec::H264 => {
+                let mut splitter = AnnexBSplitter::default();
+                H264EncoderPipe::spawn_pipe(ffmpeg_path, encoder, params, args, move |chunk| {
+                    let units = match chunk {
+                        Some(chunk) => splitter.push_bytes(chunk),
+                        None => splitter.flush(),
+                    };
+                    units
+                        .into_iter()
+                        .map(|data| EncodedAccessUnit {
+                            is_keyframe: data
+                                .windows(5)
+                                .any(|nal| nal[..4] == [0, 0, 0, 1] && nal[4] & 0x1f == 5),
+                            data,
+                        })
+                        .collect()
+                })?
+            }
+            VideoCodec::H265 => {
+                let mut splitter = HevcAnnexBSplitter::default();
+                H264EncoderPipe::spawn_pipe(ffmpeg_path, encoder, params, args, move |chunk| {
+                    match chunk {
+                        Some(chunk) => splitter.push_bytes(chunk),
+                        None => splitter.flush(),
+                    }
+                })?
+            }
+            VideoCodec::Av1 => {
+                let mut splitter = IvfFrameSplitter::default();
+                H264EncoderPipe::spawn_pipe(ffmpeg_path, encoder, params, args, move |chunk| {
+                    chunk.map_or_else(Vec::new, |chunk| splitter.push_bytes(chunk))
+                })?
+            }
+        };
+        Ok((Self(pipe), units))
+    }
+
+    /// 写入一帧紧密排列的 BGRA 数据。
+    pub fn write_frame(&mut self, bgra: &[u8]) -> Result<(), String> {
+        self.0.write_frame(bgra)
+    }
+}
+
+/// 缓存 HEVC 参数集，将多切片图像合并为一个 Annex-B 访问单元。
+#[derive(Default)]
+pub struct HevcAnnexBSplitter {
+    buf: Vec<u8>,
+    parameter_sets: [Vec<u8>; 3],
+    pending: BytesMut,
+    keyframe: Option<bool>,
+}
+
+impl HevcAnnexBSplitter {
+    /// 接收任意边界的字节块，保留最后一个未收完的 NAL。
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<EncodedAccessUnit> {
+        self.buf.extend_from_slice(chunk);
+        let mut units = Vec::new();
+        let Some(mut start) = find_start_code(&self.buf, 0) else {
+            self.buf.drain(..self.buf.len().saturating_sub(3));
+            return units;
+        };
+        while let Some(next) = find_start_code(&self.buf, start.offset + start.len) {
+            let nal = self.buf[start.offset + start.len..next.offset].to_vec();
+            units.extend(self.consume(&nal));
+            start = next;
+        }
+        self.buf.drain(..start.offset);
+        units
+    }
+
+    /// 流结束时处理最后一个 NAL 并输出末帧。
+    pub fn flush(&mut self) -> Vec<EncodedAccessUnit> {
+        let tail = std::mem::take(&mut self.buf);
+        let mut units = Vec::new();
+        if let Some(start) = find_start_code(&tail, 0) {
+            units.extend(self.consume(&tail[start.offset + start.len..]));
+        }
+        units.extend(self.take_unit());
+        units
+    }
+
+    /// 通过 AUD、前缀 NAL 或首切片标志辨认访问单元边界。
+    fn consume(&mut self, nal: &[u8]) -> Option<EncodedAccessUnit> {
+        if nal.len() < 3 {
+            return None;
+        }
+        let kind = (nal[0] >> 1) & 0x3f;
+        match kind {
+            32..=34 => {
+                let finished = self.take_unit();
+                self.parameter_sets[(kind - 32) as usize] = nal.to_vec();
+                finished
+            }
+            35 => self.take_unit(),
+            0..=31 => {
+                if nal[2] & 0x80 == 0 {
+                    if self.keyframe.is_some() {
+                        push_annexb_nalu(&mut self.pending, nal);
+                    }
+                    return None;
+                }
+                let finished = self.take_unit();
+                self.keyframe = Some((16..=21).contains(&kind));
+                push_annexb_nalu(&mut self.pending, nal);
+                finished
+            }
+            39 | 40 => {
+                let finished = if kind == 39 { self.take_unit() } else { None };
+                push_annexb_nalu(&mut self.pending, nal);
+                finished
+            }
+            _ => None,
+        }
+    }
+
+    /// 在关键帧的前缀 SEI 和图像切片之前写入缓存的 VPS、SPS、PPS。
+    fn take_unit(&mut self) -> Option<EncodedAccessUnit> {
+        let is_keyframe = self.keyframe.take()?;
+        let data = if is_keyframe {
+            let mut data = BytesMut::new();
+            for parameter_set in self.parameter_sets.iter().filter(|set| !set.is_empty()) {
+                push_annexb_nalu(&mut data, parameter_set);
+            }
+            data.extend_from_slice(&self.pending.split());
+            data.freeze()
+        } else {
+            self.pending.split().freeze()
+        };
+        Some(EncodedAccessUnit { data, is_keyframe })
+    }
+}
+
+/// 去掉 IVF 容器头与逐帧头，输出原始 AV1 OBU 时序单元。
+#[derive(Default)]
+pub struct IvfFrameSplitter {
+    buf: BytesMut,
+    header_read: bool,
+    invalid: bool,
+    reduced_header: bool,
+}
+
+impl IvfFrameSplitter {
+    /// 跨块解析 IVF。无效头或不合理的帧长度会终止切分。
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<EncodedAccessUnit> {
+        const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+        let mut units = Vec::new();
+        if self.invalid {
+            return units;
+        }
+        self.buf.extend_from_slice(chunk);
+        if !self.header_read {
+            if self.buf.len() < 32 {
+                return units;
+            }
+            if &self.buf[..8] != b"DKIF\0\0\x20\0" || &self.buf[8..12] != b"AV01" {
+                self.invalid = true;
+                self.buf.clear();
+                return units;
+            }
+            self.buf.advance(32);
+            self.header_read = true;
+        }
+        while self.buf.len() >= 12 {
+            let size = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
+            if size == 0 || size > MAX_FRAME_SIZE {
+                self.invalid = true;
+                self.buf.clear();
+                break;
+            }
+            if self.buf.len() < 12 + size {
+                break;
+            }
+            self.buf.advance(12);
+            let data = self.buf.split_to(size).freeze();
+            let is_keyframe = self.is_keyframe(&data);
+            units.push(EncodedAccessUnit { data, is_keyframe });
+        }
+        units
+    }
+
+    /// 从带长度字段的 OBU 识别带解码配置且可独立显示的 AV1 关键帧。
+    fn is_keyframe(&mut self, mut data: &[u8]) -> bool {
+        let mut has_sequence_header = false;
+        while let Some((&header, rest)) = data.split_first() {
+            if header & 0x82 != 0x02 {
+                return false;
+            }
+            let Some(rest) = rest.get(usize::from(header & 4 != 0)..) else {
+                return false;
+            };
+            let Some((size, rest)) = read_obu_size(rest) else {
+                return false;
+            };
+            let Some((body, next)) = rest.split_at_checked(size) else {
+                return false;
+            };
+            if let Some(&first) = body.first() {
+                match (header >> 3) & 0x0f {
+                    1 => {
+                        self.reduced_header = first & 0x08 != 0;
+                        has_sequence_header = true;
+                    }
+                    3 | 6 => {
+                        return has_sequence_header
+                            && (self.reduced_header || first & 0xf0 == 0x10);
+                    }
+                    _ => {}
+                }
+            }
+            data = next;
+        }
+        false
+    }
+}
+
+/// 读取 AV1 OBU 的 LEB128 长度字段。
+fn read_obu_size(data: &[u8]) -> Option<(usize, &[u8])> {
+    let mut size = 0u64;
+    for (index, &byte) in data.iter().take(8).enumerate() {
+        size |= u64::from(byte & 0x7f) << (index * 7);
+        if byte & 0x80 == 0 {
+            return Some((usize::try_from(size).ok()?, &data[index + 1..]));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,5 +1149,173 @@ mod tests {
         assert!(units[2].contains(&0x67));
         assert!(units[2].contains(&0x68));
         assert!(units[2].contains(&0x65));
+    }
+
+    fn full_caps() -> HostCodecCapabilities {
+        HostCodecCapabilities {
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
+            supports_yuv444: true,
+            supports_hdr10: true,
+        }
+    }
+
+    fn option<'a>(args: &'a [String], name: &str) -> &'a str {
+        args.windows(2).find(|pair| pair[0] == name).unwrap()[1].as_str()
+    }
+
+    #[test]
+    fn profile_reuses_standard_h264_encoder_args() {
+        let (label, args, muxer) = build_profile_ffmpeg_args(
+            VideoEncodeProfile::default(),
+            ResolvedEncoder::Qsv,
+            &full_caps(),
+            30,
+            4000,
+        );
+        assert_eq!(label, ResolvedEncoder::Qsv.label());
+        assert_eq!(muxer, "h264");
+        assert_eq!(args, h264_encoder_args(ResolvedEncoder::Qsv, 30, 4000));
+    }
+
+    #[test]
+    fn profile_selects_h264_444_hardware_and_software() {
+        let profile = VideoEncodeProfile {
+            chroma: ChromaSubsampling::Yuv444,
+            ..Default::default()
+        };
+        for (fallback, name, h264_profile) in [
+            (ResolvedEncoder::Nvenc, "h264_nvenc", "high444p"),
+            (ResolvedEncoder::Amf, "libx264", "high444"),
+        ] {
+            let (_, args, muxer) =
+                build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
+            assert_eq!(muxer, "h264");
+            assert_eq!(option(&args, "-c:v"), name);
+            assert_eq!(option(&args, "-pix_fmt"), "yuv444p");
+            assert_eq!(option(&args, "-profile:v"), h264_profile);
+        }
+    }
+
+    #[test]
+    fn profile_configures_hevc_hdr10_pixel_format_and_color_tags() {
+        let profile = VideoEncodeProfile {
+            codec: VideoCodec::H265,
+            color_depth: ColorDepth::Bit10Hdr10,
+            ..Default::default()
+        };
+        for (fallback, name, pix_fmt) in [
+            (ResolvedEncoder::Nvenc, "hevc_nvenc", "p010le"),
+            (ResolvedEncoder::X264, "libx265", "yuv420p10le"),
+        ] {
+            let (_, args, muxer) =
+                build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
+            assert_eq!(muxer, "hevc");
+            assert_eq!(option(&args, "-c:v"), name);
+            assert_eq!(option(&args, "-pix_fmt"), pix_fmt);
+            assert_eq!(option(&args, "-color_primaries"), "bt2020");
+            assert_eq!(option(&args, "-color_trc"), "smpte2084");
+            assert_eq!(option(&args, "-colorspace"), "bt2020nc");
+        }
+    }
+
+    #[test]
+    fn profile_configures_av1_ivf_with_hdr10() {
+        let profile = VideoEncodeProfile {
+            codec: VideoCodec::Av1,
+            color_depth: ColorDepth::Bit10Hdr10,
+            ..Default::default()
+        };
+        for (fallback, name, pix_fmt) in [
+            (ResolvedEncoder::Qsv, "av1_qsv", "p010le"),
+            (ResolvedEncoder::X264, "libsvtav1", "yuv420p10le"),
+        ] {
+            let (_, args, muxer) =
+                build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
+            assert_eq!(muxer, "ivf");
+            assert_eq!(option(&args, "-c:v"), name);
+            assert_eq!(option(&args, "-pix_fmt"), pix_fmt);
+            assert_eq!(option(&args, "-color_trc"), "smpte2084");
+        }
+    }
+
+    #[test]
+    fn hevc_groups_slices_and_prepends_parameter_sets_to_each_irap() {
+        let nals = [
+            (32, 0x80),
+            (33, 0x80),
+            (34, 0x80),
+            (39, 0x80),
+            (16, 0x80),
+            (16, 0x40),
+            (40, 0x80),
+            (1, 0x80),
+            (35, 0x80),
+            (21, 0x80),
+        ];
+        let mut stream = Vec::new();
+        for (i, (kind, first_slice)) in nals.into_iter().enumerate() {
+            stream.extend_from_slice(if i.is_multiple_of(2) {
+                &[0, 0, 1][..]
+            } else {
+                &[0, 0, 0, 1][..]
+            });
+            stream.extend_from_slice(&[kind << 1, 1, first_slice]);
+        }
+        let mut splitter = HevcAnnexBSplitter::default();
+        let mut frames: Vec<_> = stream
+            .chunks(2)
+            .flat_map(|chunk| splitter.push_bytes(chunk))
+            .collect();
+        frames.extend(splitter.flush());
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.is_keyframe)
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        let kinds = |frame: &EncodedAccessUnit| {
+            frame
+                .data
+                .as_chunks::<7>()
+                .0
+                .iter()
+                .map(|nalu| nalu[4] >> 1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&frames[0]), [32, 33, 34, 39, 16, 16, 40]);
+        assert_eq!(kinds(&frames[1]), [1]);
+        assert_eq!(kinds(&frames[2]), [32, 33, 34, 21]);
+        assert!(splitter.flush().is_empty());
+    }
+
+    #[test]
+    fn ivf_strips_headers_at_arbitrary_boundaries_and_marks_av1_keyframes() {
+        let key = [0x12, 0, 0x0a, 1, 0, 0x32, 1, 0x10];
+        let delta = [0x32, 1, 0x30];
+        let mut stream = b"DKIF\0\0\x20\0AV01".to_vec();
+        stream.resize(32, 0);
+        for payload in [&key[..], &delta, &key] {
+            stream.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            stream.extend_from_slice(&123u64.to_le_bytes());
+            stream.extend_from_slice(payload);
+        }
+        let mut splitter = IvfFrameSplitter::default();
+        let frames: Vec<_> = stream
+            .chunks(3)
+            .flat_map(|chunk| splitter.push_bytes(chunk))
+            .collect();
+        assert_eq!(frames.len(), 3);
+        for (frame, (payload, is_keyframe)) in
+            frames
+                .iter()
+                .zip([(&key[..], true), (&delta[..], false), (&key[..], true)])
+        {
+            assert_eq!(frame.data.as_ref(), payload);
+            assert_eq!(frame.is_keyframe, is_keyframe);
+        }
+        let mut splitter = IvfFrameSplitter::default();
+        assert!(splitter.push_bytes(&[0; 32]).is_empty());
+        assert!(splitter.push_bytes(&stream).is_empty());
     }
 }

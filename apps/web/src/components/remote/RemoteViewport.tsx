@@ -1,18 +1,25 @@
-/** Owns the remote media stage, session input, touch gestures, and control drawers. */
+/** Orchestrates the remote media stage, session input, and viewport controls. */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Hand, MousePointer2, Send, X } from 'lucide-react';
+import { MousePointer2, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
+import { probeClientMediaCapabilities, isProfileSupportedByClient, type ClientMediaCapabilities } from '../../media/MediaCodecProbe';
+import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
   clampNormalized, loadRemoteInputPreferences, saveRemoteInputPreferences,
-  type CursorShapeKind, type HostSummary, type MouseButtonKind, type RemoteInputPreferences, type StreamConfig,
+  type ChromaSubsampling, type ColorDepth, type ControlOwnershipState, type CursorShapeKind, type FeatureActionResult,
+  type HostFeatureState, type HostSummary, type MediaTransportMode, type MouseButtonKind,
+  type PrivacyScreenMode, type RemoteInputPreferences, type StreamConfig, type VideoCodec, type VirtualDisplayCommand,
 } from '../../protocol/messages';
 import type { ConnectionStats, RemoteSessionController } from '../../rtc/remoteSession';
 import { RemoteDraggableBall } from './RemoteDraggableBall';
-import { RemoteFloatingHud, type RemoteDrawer } from './RemoteFloatingHud';
+import { RemoteDrawers, RemoteFeatureNotice, type DisplayModePreset, type RemoteDrawer } from './RemoteDrawers';
+import { RemoteFloatingHud } from './RemoteFloatingHud';
+import { RemoteTouchBar, type TouchMode } from './RemoteTouchBar';
 import {
   clampPanOffset,
+  computeMatchedDisplayMode,
   computeScaledVideoRect,
   computeTransformedPointToNormalized,
   createAdaptiveQualityState,
@@ -27,7 +34,7 @@ import {
 } from './RemoteInputMath';
 
 export { clientPointToNormalized, computeContainedVideoRect } from './RemoteInputMath';
-export type TouchMode = 'direct' | 'trackpad';
+export type { TouchMode } from './RemoteTouchBar';
 
 type Point = { x: number; y: number };
 type LockKeyStates = [capsLock: boolean, numLock: boolean, scrollLock: boolean];
@@ -43,49 +50,18 @@ type TouchTrack = {
 
 const OBJECT_FIT = { fit: 'contain', fill: 'cover', native: 'none' } as const;
 const INITIAL_TRANSFORM: ViewTransform = { zoom: 1, pan: { x: 0, y: 0 } };
-const INPUT_PREF_SLIDERS = [
-  { key: 'pointerSensitivity', label: COPY.remote.pointerSensitivityLabel, testId: 'pref-pointer-sensitivity' },
-  { key: 'wheelSpeed', label: COPY.remote.wheelSpeedLabel, testId: 'pref-wheel-speed' },
-] as const;
-const INPUT_PREF_TOGGLES = [
-  { key: 'naturalScroll', label: COPY.remote.naturalScrollToggle, testId: 'pref-natural-scroll' },
-  { key: 'hideLocalCursor', label: COPY.remote.hideLocalCursorToggle, testId: 'pref-hide-local-cursor' },
-  { key: 'adaptiveQuality', label: COPY.remote.adaptiveQualityToggle, testId: 'pref-adaptive-quality' },
-  { key: 'fullscreenEdgeReveal', label: COPY.remote.fullscreenEdgeRevealToggle, testId: 'pref-fullscreen-edge-reveal' },
-] as const;
+const EMPTY_VIDEO_SIZE = { width: 0, height: 0 };
+const WEBRTC_PROFILE = { codec: 'h264', chroma: 'yuv420', color_depth: 'bit8', transport_mode: 'webrtc_rtp' } as const;
 const LOCK_KEYS = ['CapsLock', 'NumLock', 'ScrollLock'] as const;
 const FULLSCREEN_KEYS = ['Escape', 'AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight'];
 const MOUSE_BUTTONS: readonly MouseButtonKind[] = ['left', 'middle', 'right', 'back', 'forward'];
-const STICKY_MODIFIERS = [
-  { label: 'Ctrl', code: 'ControlLeft' },
-  { label: 'Alt', code: 'AltLeft' },
-  { label: 'Shift', code: 'ShiftLeft' },
-  { label: 'Win', code: 'MetaLeft' },
-];
-const QUICK_KEYS = [
-  { label: 'Esc', code: 'Escape' },
-  { label: 'Tab', code: 'Tab' },
-  { label: 'Del', code: 'Delete' },
-  { label: '↑', code: 'ArrowUp' },
-  { label: '↓', code: 'ArrowDown' },
-  { label: '←', code: 'ArrowLeft' },
-  { label: '→', code: 'ArrowRight' },
-];
-const QUICK_SHORTCUTS = [
-  { label: 'Win', codes: ['MetaLeft'] },
-  { label: 'Alt+Tab', codes: ['AltLeft', 'Tab'] },
-  { label: 'Win+D', codes: ['MetaLeft', 'KeyD'] },
-  { label: 'Ctrl+C', codes: ['ControlLeft', 'KeyC'] },
-  { label: 'Ctrl+V', codes: ['ControlLeft', 'KeyV'] },
-  { label: COPY.remote.shortcutTaskManager, codes: ['ControlLeft', 'ShiftLeft', 'Escape'] },
-  { label: COPY.remote.shortcutLockScreen, codes: ['MetaLeft', 'KeyL'] },
-  { label: COPY.remote.shortcutTaskView, codes: ['MetaLeft', 'Tab'] },
-  { label: COPY.remote.shortcutCloseWindow, codes: ['AltLeft', 'F4'] },
-  { label: COPY.remote.shortcutUndo, codes: ['ControlLeft', 'KeyZ'] },
-  { label: COPY.remote.shortcutSelectAll, codes: ['ControlLeft', 'KeyA'] },
-  { label: COPY.remote.shortcutRefresh, codes: ['F5'] },
-  { label: QUICK_KEYS[0].label, codes: [QUICK_KEYS[0].code] },
-];
+
+/** Reads browser dimensions independently of toolbar height or drawer visibility. */
+function readViewportSize() {
+  return typeof window === 'undefined'
+    ? { width: 0, height: 0 }
+    : { width: window.innerWidth, height: window.innerHeight };
+}
 
 /** Returns either the first point or the midpoint and distance of the first two touches. */
 function measureTouches(touches: React.TouchList) {
@@ -137,12 +113,20 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const workspaceRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const imeInputRef = useRef<HTMLInputElement>(null);
+  const imeCompositionRef = useRef({ composing: false, committedText: '' });
+  const fullscreenRequestRef = useRef(false);
+  const webCodecsRendererRef = useRef<WebCodecsRenderer | null>(null);
+  const webCodecsFailedRef = useRef(false);
+  const clientMediaProbeRef = useRef<Promise<ClientMediaCapabilities> | null>(null);
   const touchTrackRef = useRef<TouchTrack | null>(null);
   const transformRef = useRef(INITIAL_TRANSFORM);
   const virtualCursorRef = useRef<Point>({ x: 0.5, y: 0.5 });
   const lastDirectPointRef = useRef<Point>({ x: 0.5, y: 0.5 });
   const suppressedKeysRef = useRef(new Set<string>());
   const pressedKeysRef = useRef(new Set<string>());
+  const pressedMouseButtonsRef = useRef(new Set<MouseButtonKind>());
   const stickyModifiersRef = useRef<ReadonlySet<string>>(new Set());
   const dragLockedRef = useRef(false);
   const lastMoveSentAtRef = useRef(-Infinity);
@@ -153,7 +137,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [audioMuted, setAudioMuted] = useState(false);
   const [audioVolume, setAudioVolume] = useState(0.85);
   const [audioBlocked, setAudioBlocked] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [cssImmersive, setCssImmersive] = useState(false);
+  const isFullscreen = nativeFullscreen || cssImmersive;
+  const [viewportSize, setViewportSize] = useState(readViewportSize);
+  const [imeActive, setImeActive] = useState(false);
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [pointerLockUnsupported, setPointerLockUnsupported] = useState(false);
   const [showPointerLockHint, setShowPointerLockHint] = useState(false);
@@ -161,7 +149,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [inputPrefs, setInputPrefs] = useState(loadRemoteInputPreferences);
   const [remoteCursorShape, setRemoteCursorShape] = useState<CursorShapeKind>('default');
   const [adaptiveDegraded, setAdaptiveDegraded] = useState(false);
-  const [sessionNotice, setSessionNotice] = useState<{ message: string } | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<{ message: string; tone?: 'warn' } | null>(null);
   const [drawerTab, setDrawerTab] = useState<RemoteDrawer | 'none'>('none');
   const [touchMode, setTouchMode] = useState<TouchMode>('direct');
   const [rightClickMode, setRightClickMode] = useState(false);
@@ -171,7 +159,16 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [{ zoom, pan }, setTransform] = useState(INITIAL_TRANSFORM);
   const [virtualCursor, setVirtualCursor] = useState(virtualCursorRef.current);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
-  const [videoSize, setVideoSize] = useState({ width: 0, height: 0 });
+  const [videoSize, setVideoSize] = useState(EMPTY_VIDEO_SIZE);
+  const [rtcVideoSize, setRtcVideoSize] = useState(EMPTY_VIDEO_SIZE);
+  const [hasRawVideoFrame, setHasRawVideoFrame] = useState(false);
+  const [webCodecsFailed, setWebCodecsFailed] = useState(false);
+  const [webCodecsFps, setWebCodecsFps] = useState(0);
+  const [clientMediaCaps, setClientMediaCaps] = useState<ClientMediaCapabilities | null>(null);
+  const [hostFeatureState, setHostFeatureState] = useState<HostFeatureState | null>(null);
+  const [featureNotice, setFeatureNotice] = useState<Pick<FeatureActionResult, 'ok' | 'message'> | null>(null);
+  const [ownershipState, setOwnershipState] = useState<ControlOwnershipState | null>(null);
+  const [displayMode, setDisplayMode] = useState<DisplayModePreset>('1920x1080@60');
 
   const [clipboardDraft, setClipboardDraft] = useState('');
   const [clipboardStatus, setClipboardStatus] = useState<string | null>(null);
@@ -181,23 +178,49 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [bitrateKbps, setBitrateKbps] = useState(defaultStreamConfig.bitrate_kbps);
   const [maxWidth, setMaxWidth] = useState(defaultStreamConfig.max_width ?? 1920);
   const [monitorDraft, setMonitorDraft] = useState<number>();
+  const [codec, setCodec] = useState<VideoCodec>(defaultStreamConfig.codec ?? WEBRTC_PROFILE.codec);
+  const [chroma, setChroma] = useState<ChromaSubsampling>(defaultStreamConfig.chroma ?? WEBRTC_PROFILE.chroma);
+  const [colorDepth, setColorDepth] = useState<ColorDepth>(defaultStreamConfig.color_depth ?? WEBRTC_PROFILE.color_depth);
   const reportedMonitor = stats?.hostTelemetry?.monitor_index
     ?? defaultStreamConfig.monitor_index ?? host?.monitors[0]?.index ?? 0;
   const monitorIndex = monitorDraft ?? reportedMonitor;
   const streamConfigRef = useRef<StreamConfig>({ fps, bitrate_kbps: bitrateKbps, max_width: maxWidth });
 
+  const fallbackConfigRef = useRef<StreamConfig>(streamConfigRef.current);
   const userTargetRef = useRef<AdaptiveQualityTarget>({ fps, bitrateKbps, maxWidth });
   const adaptiveStateRef = useRef(createAdaptiveQualityState());
   const adaptiveSampleRef = useRef<ConnectionStats | null>(null);
 
   const hasStage = Boolean(host) || sessionState !== 'idle';
-  const isCompactViewport = stageSize.width > 0 ? stageSize.width <= 960
-    : typeof window !== 'undefined' && window.innerWidth <= 960;
+  const sessionEnded = sessionState === 'idle' || sessionState === 'closed' || sessionState === 'failed';
+  const privacyMode: PrivacyScreenMode = hostFeatureState?.privacy_screen ?? 'off';
+  const privacyActive = privacyMode !== 'off';
+  const activeTransport = webCodecsFailed ? 'webrtc_rtp' : hostFeatureState?.active_transport;
+  const useWebCodecsCanvas = activeTransport === 'webcodecs_dc' || hasRawVideoFrame;
+  const transportMode = useWebCodecsCanvas ? 'webcodecs_dc' : 'webrtc_rtp';
+  const isCompactViewport = viewportSize.width <= 960 || viewportSize.height <= 520;
+  const isShortLandscape = viewportSize.height > 0 && viewportSize.height <= 520
+    && viewportSize.width > viewportSize.height;
   const hideLocalCursor = isPointerLocked || inputPrefs.hideLocalCursor;
 
   useEffect(() => {
     saveRemoteInputPreferences(inputPrefs);
   }, [inputPrefs]);
+
+  const onInputPrefChange = <K extends keyof RemoteInputPreferences>(key: K, value: RemoteInputPreferences[K]) => {
+    setInputPrefs((current) => ({ ...current, [key]: value }));
+  };
+
+  useEffect(() => {
+    const onResize = () => setViewportSize(readViewportSize());
+    window.addEventListener('resize', onResize);
+    onResize();
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (imeActive) imeInputRef.current?.focus({ preventScroll: true });
+  }, [imeActive]);
 
   useEffect(() => {
     setRemoteCursorShape('default');
@@ -213,10 +236,108 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     return () => window.clearTimeout(timer);
   }, [sessionNotice]);
 
+  useEffect(() => {
+    let cancelled = false;
+    clientMediaProbeRef.current ??= probeClientMediaCapabilities();
+    void clientMediaProbeRef.current.then((caps) => {
+      if (!cancelled) setClientMediaCaps(caps);
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!featureNotice) return;
+    const timer = window.setTimeout(() => setFeatureNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [featureNotice]);
+
   const resetAdaptiveQuality = useCallback(() => {
     adaptiveStateRef.current = createAdaptiveQualityState();
     setAdaptiveDegraded(false);
   }, []);
+
+  /** Resets the profile drafts and reports a switch to the baseline RTP profile. */
+  const showWebCodecsFallback = useCallback(() => {
+    setCodec(WEBRTC_PROFILE.codec);
+    setChroma(WEBRTC_PROFILE.chroma);
+    setColorDepth(WEBRTC_PROFILE.color_depth);
+    setFeatureNotice({ ok: false, message: COPY.remote.webCodecsFallbackNotice });
+  }, []);
+
+  useEffect(() => {
+    fallbackConfigRef.current = {
+      fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, monitor_index: monitorIndex,
+      audio_enabled: !audioMuted,
+      ...WEBRTC_PROFILE,
+    };
+  }, [fps, bitrateKbps, maxWidth, monitorIndex, audioMuted]);
+
+  // Bind decoding and feature listeners to the session lifetime, including negotiation.
+  useEffect(() => {
+    const clearRawVideo = () => {
+      // Changing the width clears the previous image before the next decoded frame.
+      if (canvasRef.current) canvasRef.current.width = 0;
+      setHasRawVideoFrame(false);
+      setVideoSize(EMPTY_VIDEO_SIZE);
+      setWebCodecsFps(0);
+    };
+    setHostFeatureState(null);
+    setOwnershipState(null);
+    setFeatureNotice(null);
+    setDisplayMode('1920x1080@60');
+    clearRawVideo();
+    setWebCodecsFailed(false);
+    webCodecsFailedRef.current = false;
+    if (!sessionController || sessionEnded) return;
+
+    let hostTransport: MediaTransportMode | undefined;
+    const renderer = new WebCodecsRenderer({
+      onDimensions: (width, height) => setVideoSize({ width, height }),
+      onDecodedFrame: () => setHasRawVideoFrame(true),
+      onNeedKeyframe: () => sessionController.requestKeyframe(),
+      onError: () => {
+        if (webCodecsFailedRef.current) return;
+        webCodecsFailedRef.current = true;
+        renderer.reset();
+        setWebCodecsFailed(true);
+        clearRawVideo();
+        showWebCodecsFallback();
+        const config = fallbackConfigRef.current;
+        if (sessionController.updateStreamConfig(config)) streamConfigRef.current = config;
+      },
+    });
+    webCodecsRendererRef.current = renderer;
+    renderer.attachCanvas(canvasRef.current);
+    sessionController.setFeatureStateListener((state) => {
+      if (state.active_transport === 'webrtc_rtp' && hostTransport !== 'webrtc_rtp') {
+        renderer.reset();
+        clearRawVideo();
+      }
+      hostTransport = state.active_transport;
+      setHostFeatureState(state);
+    });
+    sessionController.setFeatureResultListener(({ ok, message }) => setFeatureNotice({ ok, message }));
+    sessionController.setOwnershipListener(setOwnershipState);
+    sessionController.setRawMediaFrameListener((frame) => {
+      // The media channel may deliver frames before the transport update on the control channel.
+      if (!webCodecsFailedRef.current && (hostTransport !== 'webrtc_rtp'
+        || streamConfigRef.current.transport_mode === 'webcodecs_dc')) {
+        webCodecsRendererRef.current?.pushFrame(frame);
+      }
+    });
+    return () => {
+      sessionController.setFeatureStateListener(null);
+      sessionController.setFeatureResultListener(null);
+      sessionController.setOwnershipListener(null);
+      sessionController.setRawMediaFrameListener(null);
+      renderer.dispose();
+      webCodecsRendererRef.current = null;
+    };
+  }, [sessionController, sessionEnded, showWebCodecsFallback]);
+
+  useEffect(() => {
+    webCodecsRendererRef.current?.attachCanvas(canvasRef.current);
+  }, [hasStage, useWebCodecsCanvas]);
 
   useEffect(() => {
     const config = {
@@ -224,6 +345,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       bitrate_kbps: defaultStreamConfig.bitrate_kbps,
       max_width: defaultStreamConfig.max_width ?? 1920,
       monitor_index: defaultStreamConfig.monitor_index,
+      codec: defaultStreamConfig.codec,
+      chroma: defaultStreamConfig.chroma,
+      color_depth: defaultStreamConfig.color_depth,
+      transport_mode: defaultStreamConfig.transport_mode,
     };
     streamConfigRef.current = config;
     userTargetRef.current = { fps: config.fps, bitrateKbps: config.bitrate_kbps, maxWidth: config.max_width };
@@ -234,10 +359,16 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     setBitrateKbps(config.bitrate_kbps);
     setMaxWidth(config.max_width);
     setMonitorDraft(config.monitor_index);
-  }, [sessionController, defaultStreamConfig.fps, defaultStreamConfig.bitrate_kbps,
-    defaultStreamConfig.max_width, defaultStreamConfig.monitor_index, resetAdaptiveQuality]);
-  const videoWidth = videoSize.width || stats?.videoWidth || 1920;
-  const videoHeight = videoSize.height || stats?.videoHeight || 1080;
+    setCodec(config.codec ?? WEBRTC_PROFILE.codec);
+    setChroma(config.chroma ?? WEBRTC_PROFILE.chroma);
+    setColorDepth(config.color_depth ?? WEBRTC_PROFILE.color_depth);
+  }, [sessionController, sessionEnded, defaultStreamConfig.fps, defaultStreamConfig.bitrate_kbps,
+    defaultStreamConfig.max_width, defaultStreamConfig.monitor_index, defaultStreamConfig.codec,
+    defaultStreamConfig.chroma, defaultStreamConfig.color_depth, defaultStreamConfig.transport_mode,
+    resetAdaptiveQuality]);
+  const surfaceSize = useWebCodecsCanvas ? videoSize : rtcVideoSize;
+  const videoWidth = surfaceSize.width || stats?.videoWidth || 1920;
+  const videoHeight = surfaceSize.height || stats?.videoHeight || 1080;
   const activePreset = QUALITY_PRESETS.find((preset) => (
     preset.fps === fps && preset.bitrateKbps === bitrateKbps && preset.maxWidth === maxWidth
   ))?.id;
@@ -249,9 +380,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    setVideoSize({ width: 0, height: 0 });
+    setRtcVideoSize(EMPTY_VIDEO_SIZE);
     video.srcObject = mediaStream;
     if (!mediaStream) return;
+    if (video.videoWidth > 0) setRtcVideoSize({ width: video.videoWidth, height: video.videoHeight });
     let cancelled = false;
     video.play()
       .then(() => { if (!cancelled) setAudioBlocked(false); })
@@ -282,6 +414,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     setTransform(transformRef.current);
   }, []);
 
+  /** Reads the last applied transform so batched clicks accumulate before React renders. */
+  const stepZoom = (delta: number) => updateTransform(transformRef.current.zoom + delta, transformRef.current.pan);
+
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -304,8 +439,18 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     lockKeysSyncedForFocusRef.current = false;
   };
 
+  /** Releases physical mouse buttons even when their mouseup lands outside the stage. */
+  const releaseMouseButtons = useCallback(() => {
+    for (const button of pressedMouseButtonsRef.current) sessionController?.sendMouseButton(button, false);
+    pressedMouseButtonsRef.current.clear();
+  }, [sessionController]);
+
   /** Clears local sticky/drag state and releases all remotely held inputs. */
   const releaseInputs = useCallback(() => {
+    if (dragLockedRef.current && !pressedMouseButtonsRef.current.has('left')) {
+      sessionController?.sendMouseButton('left', false);
+    }
+    releaseMouseButtons();
     sessionController?.releaseAllKeys();
     stickyModifiersRef.current = new Set();
     setStickyModifiers(stickyModifiersRef.current);
@@ -316,7 +461,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     window.clearTimeout(touchTrackRef.current?.longPressTimer);
     touchTrackRef.current = null;
     lockKeysSyncedForFocusRef.current = false;
-  }, [sessionController]);
+  }, [releaseMouseButtons, sessionController]);
 
   /** Exits pointer lock only when the current workspace owns it. */
   const exitPointerLock = useCallback(() => {
@@ -332,11 +477,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     const { keyboard } = navigator as Navigator & {
       keyboard?: { lock?: (keys: string[]) => Promise<void>; unlock?: () => void };
     };
-    let ownsFullscreen = false;
+    let ownsFullscreen = document.fullscreenElement === workspace;
     let ownsPointerLock = document.pointerLockElement === stage;
     const onFullscreenChange = () => {
       const fullscreen = document.fullscreenElement === workspace;
-      setIsFullscreen(fullscreen);
+      setNativeFullscreen(fullscreen);
       if (fullscreen) {
         keyboard?.lock?.(FULLSCREEN_KEYS).catch(() => undefined);
       } else if (ownsFullscreen) {
@@ -353,11 +498,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       ownsPointerLock = locked;
     };
     const onPointerLockError = () => {
-      if (document.activeElement === stage) setPointerLockUnsupported(true);
+      if (document.activeElement === stage || document.activeElement === imeInputRef.current) {
+        setPointerLockUnsupported(true);
+      }
     };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     document.addEventListener('pointerlockchange', onPointerLockChange);
     document.addEventListener('pointerlockerror', onPointerLockError);
+    window.addEventListener('mouseup', releaseMouseButtons);
     window.addEventListener('blur', releaseInputs);
     onFullscreenChange();
     setIsPointerLocked(ownsPointerLock);
@@ -366,19 +514,22 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       document.removeEventListener('pointerlockerror', onPointerLockError);
+      window.removeEventListener('mouseup', releaseMouseButtons);
       window.removeEventListener('blur', releaseInputs);
       if (document.pointerLockElement === stage) document.exitPointerLock?.();
       if (ownsFullscreen) keyboard?.unlock?.();
       releaseInputs();
     };
-  }, [exitPointerLock, hasStage, releaseInputs]);
+  }, [exitPointerLock, hasStage, releaseInputs, releaseMouseButtons]);
 
   useEffect(() => {
-    if (sessionState === 'closed' || sessionState === 'failed') {
+    if (sessionEnded) {
       releaseInputs();
       exitPointerLock();
+      setCssImmersive(false);
+      setImeActive(false);
     }
-  }, [exitPointerLock, releaseInputs, sessionState]);
+  }, [exitPointerLock, releaseInputs, sessionEnded]);
 
   // A non-passive listener lets Ctrl+Wheel reach Windows without zooming the local page.
   useEffect(() => {
@@ -408,12 +559,20 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     const current = transformRef.current;
     const video = videoRef.current;
     return computeTransformedPointToNormalized(
-      clientX, clientY, measureStage(stage), video?.videoWidth || videoWidth, video?.videoHeight || videoHeight,
+      clientX, clientY, measureStage(stage),
+      useWebCodecsCanvas ? videoWidth : video?.videoWidth || videoWidth,
+      useWebCodecsCanvas ? videoHeight : video?.videoHeight || videoHeight,
       viewScaleMode, current.zoom, current.pan.x, current.pan.y,
     );
   };
 
-  /** Focuses the stage before requesting relative mouse input and surfaces browser rejection. */
+  /** Keeps keyboard focus with the IME input while mouse and touch still target the stage. */
+  const focusRemoteInput = () => {
+    const input = imeActive ? imeInputRef.current : stageRef.current;
+    input?.focus({ preventScroll: true });
+  };
+
+  /** Requests relative mouse input and surfaces browser rejection. */
   const togglePointerLock = async () => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -426,7 +585,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       return;
     }
     setPointerLockUnsupported(false);
-    stage.focus({ preventScroll: true });
+    focusRemoteInput();
     try {
       await stage.requestPointerLock();
     } catch {
@@ -455,7 +614,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     const button = MOUSE_BUTTONS[e.button];
     if (!sessionController || !button) return;
     e.preventDefault();
-    if (pressed) stageRef.current?.focus({ preventScroll: true });
+    if (pressed) {
+      focusRemoteInput();
+      pressedMouseButtonsRef.current.add(button);
+    } else if (!pressedMouseButtonsRef.current.delete(button)) {
+      return;
+    }
     if (isPointerLocked) {
       sessionController.sendMouseButton(button, pressed);
       return;
@@ -485,9 +649,50 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     updateTransform(INITIAL_TRANSFORM.zoom, INITIAL_TRANSFORM.pan);
   };
 
+  const resetImeComposition = () => {
+    imeCompositionRef.current = { composing: false, committedText: '' };
+    if (imeInputRef.current) imeInputRef.current.value = '';
+  };
+
+  /** Clears the hidden input after forwarding text and restores stage focus when disabled. */
+  const toggleIme = () => {
+    resetImeComposition();
+    if (imeActive) stageRef.current?.focus({ preventScroll: true });
+    setImeActive(!imeActive);
+  };
+
+  const sendImeText = (input: HTMLInputElement, text: string) => {
+    if (imeActive && text) sessionController?.sendTextInput(text);
+    input.value = '';
+  };
+
+  /** Commits the composition once and remembers it for a browser's trailing input event. */
+  const handleImeCompositionEnd = (e: React.CompositionEvent<HTMLInputElement>) => {
+    imeCompositionRef.current.composing = false;
+    const text = e.data;
+    imeCompositionRef.current.committedText = text;
+    sendImeText(e.currentTarget, text);
+  };
+
+  /** Forwards regular input and ignores the final input event when it repeats an IME commit. */
+  const handleImeInput = (e: React.FormEvent<HTMLInputElement>) => {
+    const event = e.nativeEvent as InputEvent;
+    const composition = imeCompositionRef.current;
+    if (composition.composing || event.isComposing) return;
+    const input = e.currentTarget;
+    const text = input.value;
+    const isTrailingCommit = composition.committedText !== ''
+      && (event.inputType === 'insertCompositionText' || event.inputType === 'insertFromComposition'
+        || (event.inputType !== 'insertFromPaste' && text === composition.committedText));
+    composition.committedText = '';
+    if (isTrailingCommit) input.value = '';
+    else sendImeText(input, text);
+  };
+
   /** Keeps the pointer-lock chord local and forwards ordinary key repeats. */
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!sessionController || e.target !== e.currentTarget) return;
+    if (!sessionController || e.target !== e.currentTarget || e.nativeEvent.isComposing
+      || imeCompositionRef.current.composing) return;
     e.preventDefault();
     const lockKeyPressed = LOCK_KEYS.some((key) => key === e.code);
     const latest: LockKeyStates = [
@@ -663,18 +868,38 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     sendClick(track.fingerCount >= 2 || rightClickMode ? 'right' : 'left', point);
   };
 
-  /** Requests fullscreen for the workspace, including its HUD, drawers, and touch controls. */
-  const toggleFullscreen = () => {
+  /** Keeps the workspace controls available when the browser lacks native fullscreen. */
+  const toggleFullscreen = async () => {
     const workspace = workspaceRef.current;
-    if (!workspace) return;
+    if (!workspace || fullscreenRequestRef.current) return;
+    if (cssImmersive) {
+      setCssImmersive(false);
+      setSessionNotice((notice) => notice?.message === COPY.remote.fullscreenFallbackNotice ? null : notice);
+      exitPointerLock();
+      return;
+    }
     if (document.fullscreenElement === workspace) {
-      document.exitFullscreen?.().catch(() => undefined);
-    } else {
-      workspace.requestFullscreen?.().catch(() => undefined);
+      await document.exitFullscreen?.().catch(() => undefined);
+      return;
+    }
+    fullscreenRequestRef.current = true;
+    try {
+      if (workspace.requestFullscreen) {
+        await workspace.requestFullscreen();
+        return;
+      }
+    } catch {
+      // WebViews can expose requestFullscreen but reject entering it.
+    } finally {
+      fullscreenRequestRef.current = false;
+    }
+    if (workspaceRef.current === workspace) {
+      setCssImmersive(true);
+      setSessionNotice({ message: COPY.remote.fullscreenFallbackNotice, tone: 'warn' });
     }
   };
 
-  /** 在用户操作后解除静音并重试播放，忽略浏览器拒绝。 */
+  /** Retries audio playback after user interaction. */
   const unlockAudio = () => {
     const video = videoRef.current;
     setAudioMuted(false);
@@ -686,7 +911,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
   };
 
-  /** 发送非空剪贴板草稿，控制通道接受后显示同步提示。 */
+  /** Confirms when the control channel accepts a nonempty clipboard draft. */
   const handlePushClipboard = () => {
     if (!sessionController || !clipboardDraft) return;
     if (sessionController.sendClipboard(clipboardDraft)) {
@@ -694,7 +919,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
   };
 
-  /** 将草稿写入本机剪贴板，权限失败时展示提示。 */
+  /** Copies the draft to the local clipboard and reports a permission failure. */
   const handleCopyLocal = async () => {
     if (!clipboardDraft) return;
     try {
@@ -705,7 +930,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
   };
 
-  /** 读取本机剪贴板并推送远端，读取失败时展示提示。 */
+  /** Reads the local clipboard before pushing it to the host. */
   const handleReadLocalAndPush = async () => {
     if (!sessionController) return;
     try {
@@ -739,10 +964,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     return true;
   }, [audioMuted, sessionController]);
 
-  /** Processes each stats sample once, retaining the current level if a send fails. */
+  /** Samples delivered canvas FPS and evaluates each stats tick against the actual transport. */
   useEffect(() => {
     if (sessionState !== 'connected' || !sessionController) return;
+    const renderedFps = transportMode === 'webcodecs_dc'
+      ? webCodecsRendererRef.current?.getRenderedFps() ?? 0 : 0;
+    setWebCodecsFps(renderedFps);
     const applyTarget = (target: AdaptiveQualityTarget) => applyStreamConfig({
+      ...streamConfigRef.current,
       fps: target.fps, bitrate_kbps: target.bitrateKbps, max_width: target.maxWidth, monitor_index: monitorIndex,
     });
     const current = adaptiveStateRef.current;
@@ -753,7 +982,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
     if (!stats || adaptiveSampleRef.current === stats) return;
     adaptiveSampleRef.current = stats;
-    const decision = evaluateAdaptiveQuality(current, stats, userTargetRef.current);
+    const sample = transportMode === 'webcodecs_dc' ? { ...stats, videoFps: renderedFps } : stats;
+    const decision = evaluateAdaptiveQuality(current, sample, userTargetRef.current);
     if (decision.changed && !applyTarget(decision.target)) return;
     adaptiveStateRef.current = decision.nextState;
     if (decision.changed) {
@@ -764,15 +994,19 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         setSessionNotice((current) => current?.message === COPY.remote.adaptiveQualityRecovered ? null : current);
       }
     }
-  }, [applyStreamConfig, inputPrefs.adaptiveQuality, monitorIndex, resetAdaptiveQuality, sessionController, sessionState, stats]);
+  }, [applyStreamConfig, inputPrefs.adaptiveQuality, monitorIndex, resetAdaptiveQuality,
+    sessionController, sessionState, stats, transportMode]);
 
   /** Keeps manual quality selections as the baseline for later adaptive changes. */
-  const applyManualQuality = (target: AdaptiveQualityTarget, monitor: number) => {
+  const applyManualQuality = (target: AdaptiveQualityTarget, monitor: number, profile?:
+    Pick<StreamConfig, 'codec' | 'chroma' | 'color_depth' | 'transport_mode'>) => {
     userTargetRef.current = target;
     adaptiveSampleRef.current = stats;
     resetAdaptiveQuality();
     setSessionNotice((current) => current?.message === COPY.remote.adaptiveQualityRecovered ? null : current);
-    applyStreamConfig({
+    return applyStreamConfig({
+      ...streamConfigRef.current,
+      ...profile,
       fps: target.fps, bitrate_kbps: target.bitrateKbps, max_width: target.maxWidth, monitor_index: monitor,
     });
   };
@@ -780,7 +1014,22 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   /** Applies the drawer form, including edits made since the last quick selection. */
   const handleApplyQuality = (e: React.FormEvent) => {
     e.preventDefault();
-    applyManualQuality({ fps, bitrateKbps, maxWidth }, monitorIndex);
+    const desiredTransport: MediaTransportMode = codec !== 'h264' || chroma === 'yuv444' || colorDepth === 'bit10_hdr10'
+      ? 'webcodecs_dc' : 'webrtc_rtp';
+    const target = { fps, bitrateKbps, maxWidth };
+    if (desiredTransport === 'webcodecs_dc' && clientMediaCaps
+      && !isProfileSupportedByClient(clientMediaCaps, codec, chroma, colorDepth)) {
+      showWebCodecsFallback();
+      applyManualQuality(target, monitorIndex, WEBRTC_PROFILE);
+      return;
+    }
+    if (applyManualQuality(target, monitorIndex, {
+      codec, chroma, color_depth: colorDepth, transport_mode: desiredTransport,
+    }) && desiredTransport === 'webcodecs_dc') {
+      webCodecsFailedRef.current = false;
+      setWebCodecsFailed(false);
+      setFeatureNotice((notice) => notice?.message === COPY.remote.webCodecsFallbackNotice ? null : notice);
+    }
   };
 
   /** Syncs the quality fields and applies the preset immediately. */
@@ -797,6 +1046,43 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const selectMonitor = (index: number) => {
     setMonitorDraft(index);
     applyStreamConfig({ ...streamConfigRef.current, monitor_index: index });
+  };
+
+  /** Sends SAS through the control channel so the host can report its actual privileges. */
+  const handleSendSas = () => {
+    if (sessionState !== 'connected' || !sessionController?.sendSas()) {
+      setFeatureNotice({ ok: false, message: COPY.remote.sendSasNeedService });
+    }
+  };
+
+  const togglePrivacy = () => sessionController?.setPrivacyScreen(!privacyActive);
+
+  const sendDisplayCommand = (command: VirtualDisplayCommand) => {
+    sessionController?.sendVirtualDisplayCommand(command);
+  };
+
+  /** Matches the selected monitor to the active local viewing area and selected frame rate. */
+  const matchClientResolution = () => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const width = isFullscreen ? window.screen.availWidth : stage.clientWidth;
+    const height = isFullscreen ? window.screen.availHeight : stage.clientHeight;
+    const mode = computeMatchedDisplayMode(width, height, window.devicePixelRatio, fps);
+    sendDisplayCommand({
+      op: 'apply_mode', monitor_index: monitorIndex, width: mode.width, height: mode.height, refresh_hz: mode.refreshHz,
+    });
+  };
+
+  /** Sends takeover before cleanup so the host can process the releases as human input. */
+  const handleHumanTakeover = () => {
+    if (!sessionController?.requestHumanTakeover()) return;
+    releaseInputs();
+    resetImeComposition();
+    setImeActive(false);
+    setRightClickMode(false);
+    exitPointerLock();
+    stageRef.current?.focus({ preventScroll: true });
+    setSessionNotice({ message: COPY.remote.humanTakeoverDone });
   };
 
   /** Holds the left button across touch events and releases it at the last remote position. */
@@ -848,7 +1134,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     );
   }
 
-  const hasVideoFrame = (stats?.videoWidth ?? 0) > 0 || videoSize.width > 0;
+  // Host telemetry can report dimensions before the active surface has received a frame.
+  const hasVideoFrame = !useWebCodecsCanvas && rtcVideoSize.width > 0;
   const videoBox = computeScaledVideoRect(stageSize.width, stageSize.height, videoWidth, videoHeight, viewScaleMode);
   const clickPoint = () => touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
 
@@ -857,8 +1144,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       ref={workspaceRef}
       className="remote-workspace"
       data-fullscreen={isFullscreen}
+      data-immersive={cssImmersive ? 'true' : 'false'}
       style={isFullscreen ? {
-        backgroundColor: 'var(--bg-canvas)', boxSizing: 'border-box', overflow: 'auto', padding: '44px 8px 8px',
+        boxSizing: 'border-box',
+        ...(cssImmersive
+          ? { paddingBlockStart: 'calc(max(4px, env(safe-area-inset-top)) + 40px)' }
+          : { backgroundColor: 'var(--bg-canvas)', overflow: 'auto', padding: '44px 8px 8px' }),
       } : undefined}
       onBlur={(e) => {
         if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) releaseInputs();
@@ -873,16 +1164,25 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         viewScaleMode={viewScaleMode}
         zoom={zoom}
         isFullscreen={isFullscreen}
+        compactCollapsible={isCompactViewport}
+        defaultCollapsed={isShortLandscape}
         isPointerLocked={isPointerLocked}
         adaptiveDegraded={adaptiveDegraded}
         fullscreenEdgeReveal={inputPrefs.fullscreenEdgeReveal}
         onCollapsedChange={setHudCollapsed}
         audioMuted={audioMuted}
+        privacyScreenActive={privacyActive}
+        transportMode={transportMode}
+        webCodecsFps={webCodecsFps}
+        imeActive={imeActive}
+        onImeToggle={sessionState === 'connected' ? toggleIme : undefined}
+        onPrivacyToggle={sessionState === 'connected' ? togglePrivacy : undefined}
         drawerTab={drawerTab}
         onMonitorSelect={selectMonitor}
         onPresetSelect={selectPreset}
         onScaleModeChange={setViewScaleMode}
-        onZoomChange={(nextZoom) => updateTransform(nextZoom, nextZoom === 1 ? INITIAL_TRANSFORM.pan : pan)}
+        onZoomChange={(nextZoom) => updateTransform(nextZoom, transformRef.current.pan)}
+        onZoomStep={stepZoom}
         onPointerLockToggle={togglePointerLock}
         onAudioToggle={() => (audioMuted ? unlockAudio() : setAudioMuted(true))}
         onDrawerToggle={(drawer) => setDrawerTab((current) => current === drawer ? 'none' : drawer)}
@@ -890,6 +1190,43 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         onFullscreenToggle={toggleFullscreen}
         onDisconnect={disconnect}
       />
+
+      <input
+        ref={imeInputRef}
+        className="ime-capture-input"
+        data-testid="ime-capture-input"
+        hidden={!imeActive}
+        tabIndex={-1}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={COPY.remote.imeCaptureToggle}
+        onBlur={resetImeComposition}
+        onKeyDown={(e) => {
+          if (!e.nativeEvent.isComposing && !imeCompositionRef.current.composing) {
+            imeCompositionRef.current.committedText = '';
+          }
+        }}
+        onCompositionStart={() => {
+          imeCompositionRef.current = { composing: true, committedText: '' };
+        }}
+        onCompositionEnd={handleImeCompositionEnd}
+        onInput={handleImeInput}
+      />
+
+      {imeActive && (
+        <div className="field-hint" role="status">{COPY.remote.imeCaptureActiveHint}</div>
+      )}
+
+      {ownershipState?.mode === 'agent' && (
+        <div className="alert-banner agent-takeover-banner" data-tone="warn" data-testid="agent-takeover-banner"
+          style={isFullscreen ? { order: 1 } : undefined}>
+          <span role="status">{COPY.remote.agentControllingBanner}</span>
+          <button type="button" className="btn btn-sm btn-primary" data-testid="human-takeover-btn"
+            onClick={handleHumanTakeover}>
+            {COPY.remote.humanTakeoverAction}
+          </button>
+        </div>
+      )}
 
       {isPointerLocked && showPointerLockHint && (
         <button
@@ -910,10 +1247,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       )}
 
       {sessionNotice && (
-        <div className="alert-banner" data-tone="ok" role="status">
+        <div className="alert-banner" data-tone={sessionNotice.tone ?? 'ok'} role="status">
           <span>{sessionNotice.message}</span>
         </div>
       )}
+
+      {drawerTab !== 'shortcuts' && <RemoteFeatureNotice notice={featureNotice} />}
 
       {errorMessage && (
         <div className="alert-banner" data-tone="danger">
@@ -964,13 +1303,22 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                 className="viewport-video"
                 autoPlay
                 playsInline
+                hidden={useWebCodecsCanvas}
                 style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
                 onResize={(e) => {
                   const { videoWidth: width, videoHeight: height } = e.currentTarget;
-                  setVideoSize({ width, height });
+                  setRtcVideoSize({ width, height });
                 }}
                 data-scale-mode={viewScaleMode}
                 data-testid="remote-video"
+              />
+              <canvas
+                ref={canvasRef}
+                className="viewport-canvas"
+                hidden={!useWebCodecsCanvas}
+                style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
+                data-scale-mode={viewScaleMode}
+                data-testid="remote-canvas"
               />
             </div>
 
@@ -984,7 +1332,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               />
             )}
 
-            {(!mediaStream || !hasVideoFrame) && (
+            {!((mediaStream && hasVideoFrame) || hasRawVideoFrame) && (
               <div className="viewport-overlay-center">
                 <div className="waiting-radar" aria-hidden="true" />
                 <strong style={{ fontSize: 15 }}>{COPY.sessionState[sessionState]}</strong>
@@ -999,6 +1347,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               touchMode={touchMode}
               rightClickMode={rightClickMode}
               dragLocked={dragLocked}
+              privacyScreenActive={privacyActive}
+              onPrivacyToggle={sessionState === 'connected' ? togglePrivacy : undefined}
+              onSendSas={handleSendSas}
               onTouchModeToggle={() => setTouchMode((current) => current === 'direct' ? 'trackpad' : 'direct')}
               onRightClickModeToggle={() => setRightClickMode((current) => !current)}
               onDragLockToggle={toggleDragLock}
@@ -1011,317 +1362,41 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
           )}
         </div>
 
-        {drawerTab !== 'none' && (
-          <aside className="remote-side-drawer">
-            {drawerTab === 'clipboard' && (
-              <>
-                <h2 className="card-title">{COPY.remote.clipboardTitle}</h2>
-                {remoteClipboardNotice && (
-                  <div className="alert-banner" data-tone="ok">
-                    <span>{remoteClipboardNotice}</span>
-                  </div>
-                )}
-                {clipboardStatus && (
-                  <div className="field-hint" style={{ marginTop: 0 }}>
-                    {clipboardStatus}
-                  </div>
-                )}
-                <textarea
-                  className="textarea"
-                  value={clipboardDraft}
-                  onChange={(e) => setClipboardDraft(e.target.value)}
-                  placeholder={COPY.remote.clipboardPlaceholder}
-                  data-testid="clipboard-textarea"
-                />
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={handlePushClipboard}
-                    data-testid="clipboard-push-btn"
-                  >
-                    <Send size={14} />
-                    <span>{COPY.remote.clipboardSend}</span>
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={handleCopyLocal}>
-                    <Copy size={14} />
-                    <span>{COPY.remote.clipboardCopyLocal}</span>
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={handleReadLocalAndPush}>
-                    <span>{COPY.remote.clipboardReadLocal}</span>
-                  </button>
-                </div>
-              </>
-            )}
-
-            {drawerTab === 'quality' && (
-              <form className="form-stack" onSubmit={handleApplyQuality}>
-                <h2 className="card-title">{COPY.remote.qualityTitle}</h2>
-                <div>
-                  <label className="field-label" htmlFor="q-fps">
-                    {COPY.remote.fpsLabel}: {fps} FPS
-                  </label>
-                  <select
-                    id="q-fps"
-                    className="select"
-                    value={fps}
-                    onChange={(e) => setFps(Number(e.target.value))}
-                  >
-                    <option value={15}>{COPY.remote.fpsOption15}</option>
-                    <option value={30}>{COPY.remote.fpsOption30}</option>
-                    <option value={45}>{COPY.remote.fpsOption45}</option>
-                    <option value={60}>{COPY.remote.fpsOption60}</option>
-                    <option value={90}>{COPY.remote.fpsOption90}</option>
-                    <option value={120}>{COPY.remote.fpsOption120}</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="field-label" htmlFor="q-bitrate">
-                    {COPY.remote.bitrateLabel}: {bitrateKbps} kbps
-                  </label>
-                  <input
-                    id="q-bitrate"
-                    type="range"
-                    min={800}
-                    max={50000}
-                    step={100}
-                    value={bitrateKbps}
-                    onChange={(e) => setBitrateKbps(Number(e.target.value))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-
-                <div>
-                  <label className="field-label" htmlFor="q-width">
-                    {COPY.remote.maxWidthLabel}
-                  </label>
-                  <select
-                    id="q-width"
-                    className="select"
-                    value={maxWidth}
-                    onChange={(e) => setMaxWidth(Number(e.target.value))}
-                  >
-                    <option value={1280}>{COPY.remote.resolution720p}</option>
-                    <option value={1920}>{COPY.remote.resolution1080p}</option>
-                    <option value={2560}>{COPY.remote.resolution2k}</option>
-                    <option value={3840}>{COPY.remote.resolution4k}</option>
-                    <option value={0}>{COPY.remote.resolutionNative}</option>
-                  </select>
-                </div>
-
-                {host && host.monitors.length > 0 && (
-                  <div>
-                    <label className="field-label" htmlFor="q-monitor">
-                      {COPY.remote.monitorLabel}
-                    </label>
-                    <select
-                      id="q-monitor"
-                      className="select"
-                      value={monitorIndex}
-                      onChange={(e) => setMonitorDraft(Number(e.target.value))}
-                    >
-                      {host.monitors.map((m) => (
-                        <option key={m.index} value={m.index}>
-                          #{m.index + 1} {m.name} ({m.width}×{m.height})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div>
-                  <label className="field-label" htmlFor="q-volume">
-                    {COPY.remote.volumeLabel}：{Math.round(audioVolume * 100)}%
-                  </label>
-                  <input
-                    id="q-volume"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={audioVolume}
-                    onChange={(e) => setAudioVolume(Number(e.target.value))}
-                    style={{ width: '100%' }}
-                  />
-                </div>
-
-                <button type="submit" className="btn btn-primary btn-sm">
-                  {COPY.remote.applyQuality}
-                </button>
-
-                <div className="input-prefs-card" data-testid="input-prefs-card">
-                  <h3 className="card-title">{COPY.remote.inputSettingsTitle}</h3>
-                  {INPUT_PREF_SLIDERS.map(({ key, label, testId }) => (
-                    <label key={key} className="input-prefs-slider">
-                      <span>{label} <span className="mono">{inputPrefs[key].toFixed(1)}×</span></span>
-                      <input
-                        type="range"
-                        min={0.4}
-                        max={3.0}
-                        step={0.1}
-                        value={inputPrefs[key]}
-                        data-testid={testId}
-                        onChange={(e) => {
-                          const value = e.currentTarget.valueAsNumber;
-                          setInputPrefs((current) => ({ ...current, [key]: value }));
-                        }}
-                      />
-                    </label>
-                  ))}
-                  {INPUT_PREF_TOGGLES.map(({ key, label, testId }) => (
-                    <label key={key} className="input-prefs-toggle">
-                      <input
-                        type="checkbox"
-                        checked={inputPrefs[key]}
-                        data-testid={testId}
-                        onChange={(e) => {
-                          const checked = e.currentTarget.checked;
-                          setInputPrefs((current) => ({ ...current, [key]: checked }));
-                        }}
-                      />
-                      <span>{label}</span>
-                    </label>
-                  ))}
-                </div>
-              </form>
-            )}
-
-            {drawerTab === 'shortcuts' && (
-              <>
-                <h2 className="card-title">{COPY.remote.shortcutsTitle}</h2>
-                <div className="shortcut-grid">
-                  {QUICK_SHORTCUTS.map((sc) => (
-                    <button
-                      key={sc.label}
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => sendShortcut(sc.codes)}
-                    >
-                      {sc.label}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={releaseInputs}
-                  >
-                    {COPY.remote.releaseKeys}
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={handleSyncLockKeys} data-testid="sync-lock-keys-btn">
-                    {COPY.remote.syncLockKeys}
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={handleResetInput} data-testid="reset-input-btn">
-                    {COPY.remote.resetInput}
-                  </button>
-                </div>
-
-                <form className="form-stack" style={{ marginTop: 8 }} onSubmit={handleDirectText}>
-                  <input
-                    className="input"
-                    value={mobileTextDraft}
-                    onChange={(e) => setMobileTextDraft(e.target.value)}
-                    placeholder={COPY.remote.sendTextPlaceholder}
-                    aria-label={COPY.remote.sendTextPlaceholder}
-                  />
-                  <div className="remote-toolbar-group">
-                    <button type="submit" className="btn btn-sm btn-primary" data-testid="direct-text-send-btn">
-                      {COPY.remote.sendDirectText}
-                    </button>
-                    <button type="button" className="btn btn-sm" onClick={handleMobilePasteText}>
-                      {COPY.remote.sendAndPaste}
-                    </button>
-                  </div>
-                </form>
-              </>
-            )}
-          </aside>
-        )}
+        <RemoteDrawers
+          activeDrawer={drawerTab}
+          clipboard={{
+            remoteClipboardNotice, clipboardStatus, clipboardDraft, setClipboardDraft,
+            handlePushClipboard, handleCopyLocal, handleReadLocalAndPush,
+          }}
+          quality={{
+            host, fps, setFps, bitrateKbps, setBitrateKbps, maxWidth, setMaxWidth, monitorIndex, setMonitorDraft,
+            audioVolume, setAudioVolume, useWebCodecsCanvas, codec, setCodec, chroma, setChroma, colorDepth, setColorDepth,
+            virtualDisplayDriver: hostFeatureState?.virtual_display_driver,
+            displayMode, setDisplayMode, sendDisplayCommand, onMatchClientResolution: matchClientResolution,
+            inputPrefs, onInputPrefChange, handleApplyQuality,
+          }}
+          shortcuts={{
+            sendShortcut, releaseInputs, handleSyncLockKeys, handleResetInput,
+            privilegeLevel: hostFeatureState?.privilege_level,
+            handleSendSas, privacyActive, togglePrivacy, featureNotice, mobileTextDraft, setMobileTextDraft,
+            handleDirectText, handleMobilePasteText,
+          }}
+        />
       </div>
 
-      {/* 移动端友好的触控模式与快捷鼠标条 */}
-      <div className="touch-controls-bar">
-        <div className="remote-toolbar-group">
-          <div className="segmented" role="group" aria-label={COPY.remote.touchModeGroupAria}>
-            <button
-              type="button"
-              className="segmented-btn"
-              data-selected={touchMode === 'direct' ? 'true' : 'false'}
-              onClick={() => setTouchMode('direct')}
-            >
-              <Hand size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
-              {COPY.remote.touchModeDirect}
-            </button>
-            <button
-              type="button"
-              className="segmented-btn"
-              data-selected={touchMode === 'trackpad' ? 'true' : 'false'}
-              onClick={() => setTouchMode('trackpad')}
-            >
-              <MousePointer2 size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
-              {COPY.remote.touchModeTrackpad}
-            </button>
-          </div>
-          <span className="field-hint" style={{ marginTop: 0 }}>
-            {touchMode === 'trackpad' ? COPY.remote.touchPadHint : COPY.remote.directTouchHint}
-          </span>
-        </div>
-
-        <div className="remote-toolbar-group">
-          <button type="button" className="btn btn-sm" onClick={() => sendClick('left', clickPoint())}>
-            {COPY.remote.leftClick}
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => sendClick('right', clickPoint())}>
-            {COPY.remote.rightClick}
-          </button>
-          <button type="button" className="btn btn-sm" onClick={() => sendClick('middle', clickPoint())}>
-            {COPY.remote.middleClick}
-          </button>
-          <button
-            type="button"
-            className={rightClickMode ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
-            aria-pressed={rightClickMode}
-            data-testid="right-click-mode-btn"
-            onClick={() => setRightClickMode(!rightClickMode)}
-          >
-            {rightClickMode ? COPY.remote.rightClickModeActive : COPY.remote.rightClickMode}
-          </button>
-          <button
-            type="button"
-            className={dragLocked ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
-            aria-pressed={dragLocked}
-            onClick={toggleDragLock}
-          >
-            {COPY.remote.dragLock}
-          </button>
-        </div>
-
-        <div className="remote-toolbar-group" role="group" aria-label={COPY.remote.stickyModifiersAria}>
-          {STICKY_MODIFIERS.map(({ label, code }) => {
-            const pressed = stickyModifiers.has(code);
-            return (
-              <button
-                key={code}
-                type="button"
-                className={pressed ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
-                aria-pressed={pressed}
-                title={pressed ? `${label} ${COPY.remote.stickyActiveSuffix}` : label}
-                onClick={() => toggleStickyModifier(code)}
-              >
-                {label}
-              </button>
-            );
-          })}
-          {QUICK_KEYS.map(({ label, code }) => (
-            <button key={code} type="button" className="btn btn-sm" onClick={() => sendShortcut([code])}>
-              {label}
-            </button>
-          ))}
-          <button type="button" className="btn btn-sm" onClick={releaseInputs}>
-            {COPY.remote.releaseKeys}
-          </button>
-        </div>
-      </div>
+      <RemoteTouchBar
+        touchMode={touchMode}
+        setTouchMode={setTouchMode}
+        rightClickMode={rightClickMode}
+        onRightClickModeToggle={() => setRightClickMode((current) => !current)}
+        dragLocked={dragLocked}
+        toggleDragLock={toggleDragLock}
+        stickyModifiers={stickyModifiers}
+        toggleStickyModifier={toggleStickyModifier}
+        onClickMouseButton={(button) => sendClick(button, clickPoint())}
+        sendShortcut={sendShortcut}
+        releaseInputs={releaseInputs}
+      />
     </div>
   );
 };

@@ -86,6 +86,7 @@ async fn handle_socket(socket: WebSocket, state: SignalingState) {
 }
 
 /// 将已解析的信令帧分发到认证、设备或会话操作，并将结果投递到连接的发送队列。
+/// 认证成功后固定连接身份，重复认证返回 `InvalidPayload`，避免遗留在线登记或会话。
 /// 设备操作按连接角色授权，SDP 和 ICE 等会话操作由注册表校验连接归属。
 /// 会话请求失败使用 `SessionRejected`，其他业务错误使用 `Error`。
 async fn dispatch_message(
@@ -95,6 +96,21 @@ async fn dispatch_message(
     tx: &mpsc::Sender<SignalingMessage>,
     msg: SignalingMessage,
 ) {
+    if *role != ConnectionRole::Unauthenticated
+        && matches!(
+            msg,
+            SignalingMessage::ClientAuth { .. }
+                | SignalingMessage::HostLoginRegister { .. }
+                | SignalingMessage::HostRegister { .. }
+        )
+    {
+        let _ = tx.try_send(SignalingMessage::Error {
+            code: ErrorCode::InvalidPayload,
+            message: "当前连接已完成认证，请通过新连接切换身份".to_string(),
+        });
+        return;
+    }
+
     match msg {
         SignalingMessage::ClientAuth { token } => {
             match state.authenticate_client(conn_id, &token, tx.clone()).await {

@@ -48,7 +48,8 @@ body,
 #root {
   margin: 0;
   padding: 0;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   width: 100%;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
@@ -226,7 +227,8 @@ textarea:focus-visible {
 
 .app-shell {
   display: flex;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   width: 100%;
   overflow: hidden;
   background-color: var(--bg-canvas);
@@ -539,12 +541,15 @@ textarea:focus-visible {
   display: none;
 }
 
-.main-stage[data-sidebar-hidden='true'] .page-scroll:not(.remote-full-bleed) {
-  padding-top: 66px;
-}
+/* Reserve room for the restore button where it is visible. */
+@media (min-width: 900px) {
+  .main-stage[data-sidebar-hidden='true'] .page-scroll:not(.remote-full-bleed) {
+    padding-top: 66px;
+  }
 
-.main-stage[data-sidebar-hidden='true'] .page-scroll.remote-full-bleed {
-  padding-top: 60px;
+  .main-stage[data-sidebar-hidden='true'] .page-scroll.remote-full-bleed {
+    padding-top: 60px;
+  }
 }
 
 .page-scroll {
@@ -875,6 +880,14 @@ textarea:focus-visible {
   background-color: color-mix(in srgb, var(--status-warn) 14%, transparent);
   border-color: color-mix(in srgb, var(--status-warn) 38%, transparent);
   color: var(--status-warn);
+}
+
+/* Emphasize active privacy protection in the telemetry pills. */
+.pill.privacy-active-pill {
+  border-color: color-mix(in srgb, var(--status-warn) 55%, transparent);
+  background-color: color-mix(in srgb, var(--status-warn) 16%, var(--bg-surface));
+  color: var(--status-warn);
+  font-weight: 600;
 }
 
 .pill[data-tone='danger'] {
@@ -1251,11 +1264,40 @@ textarea:focus-visible {
 /* ==================== 远程控屏工作台 ==================== */
 
 .remote-workspace {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   gap: 10px;
+  overflow: auto;
+  overscroll-behavior: none;
+}
+
+/* Keep the IME input focusable without adding a pointer target or taking layout space. */
+.ime-capture-input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  width: 1px;
+  height: 1px;
+  left: 0;
+  bottom: 0;
+  border: 0;
+  padding: 0;
+}
+
+.agent-takeover-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 48%, transparent);
+  background-color: color-mix(in srgb, var(--accent-primary) 12%, var(--bg-surface));
+  color: var(--text-primary);
 }
 
 .remote-toolbar {
@@ -1310,13 +1352,20 @@ textarea:focus-visible {
   cursor: none !important;
 }
 
-.viewport-video {
+.viewport-video,
+.viewport-canvas {
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
   background-color: var(--media-stage-bg);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 5%, transparent);
+}
+
+/* Keep the inactive media surface out of the shared viewport layout. */
+.viewport-video[hidden],
+.viewport-canvas[hidden] {
+  display: none;
 }
 
 .viewport-overlay-center {
@@ -1363,12 +1412,36 @@ textarea:focus-visible {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 16px;
+  overflow-x: hidden;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
   box-shadow: var(--shadow-card);
   animation: telekin-slide-in-right 210ms var(--ease-out-expo) both;
+}
+
+.remote-side-drawer select,
+.remote-side-drawer input {
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* Group codec and display controls and let their status badges wrap. */
+.stage3-section {
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stage3-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 /* Separate input preferences from stream quality controls in the drawer. */
@@ -1444,6 +1517,22 @@ textarea:focus-visible {
   overflow: hidden;
   isolation: isolate;
   background-color: var(--media-stage-bg);
+}
+
+/* Keep the CSS fallback above the shell chrome and inside the viewport safe area. */
+.page-scroll.remote-full-bleed:has(.remote-workspace[data-immersive='true']) {
+  z-index: 60;
+}
+
+.remote-workspace[data-immersive='true'] {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  height: 100vh;
+  height: 100dvh;
+  background-color: var(--bg-canvas);
+  padding: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-right))
+    max(4px, env(safe-area-inset-bottom)) max(4px, env(safe-area-inset-left));
 }
 
 .remote-workspace[data-fullscreen='true'] .remote-body {
@@ -1633,15 +1722,18 @@ textarea:focus-visible {
   will-change: transform;
 }
 
-.viewport-video[data-scale-mode='fit'] {
+.viewport-video[data-scale-mode='fit'],
+.viewport-canvas[data-scale-mode='fit'] {
   object-fit: contain;
 }
 
-.viewport-video[data-scale-mode='fill'] {
+.viewport-video[data-scale-mode='fill'],
+.viewport-canvas[data-scale-mode='fill'] {
   object-fit: cover;
 }
 
-.viewport-video[data-scale-mode='native'] {
+.viewport-video[data-scale-mode='native'],
+.viewport-canvas[data-scale-mode='native'] {
   flex: none;
   width: auto;
   height: auto;
@@ -1773,6 +1865,33 @@ textarea:focus-visible {
     justify-content: flex-start;
     gap: 6px;
     padding: 6px 8px;
+  }
+}
+
+/* Leave room for video when touch controls wrap on short screens. */
+@media (max-height: 520px) and (max-width: 960px) {
+  .app-main,
+  .page-scroll,
+  .page-scroll.remote-full-bleed {
+    padding: 8px 10px;
+  }
+
+  .remote-workspace {
+    gap: 6px;
+  }
+
+  .viewport-stage {
+    min-height: 160px;
+  }
+
+  .touch-controls-bar {
+    padding: 4px 8px;
+    max-height: 74px;
+    overflow-y: auto;
+  }
+
+  .remote-workspace[data-fullscreen='true'] .touch-controls-bar {
+    max-height: min(74px, 35%);
   }
 }
 

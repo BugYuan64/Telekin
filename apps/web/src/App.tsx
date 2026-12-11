@@ -58,6 +58,7 @@ import {
   type PersistedThemeState,
   type ThemeMode,
   type ThemeTokenKey,
+  type ThemeTokens,
 } from './theme/themeStore';
 
 type SessionLifecycle =
@@ -95,7 +96,8 @@ export const App: React.FC = () => {
   const [accountActiveHostId, setAccountActiveHostId] = useState<string | null>(null);
   const [pendingSwitchHostId, setPendingSwitchHostId] = useState<string | null>(null);
   const [activeHost, setActiveHost] = useState<HostSummary | null>(null);
-  const [sessionState, setSessionState] = useState<SessionLifecycle>('idle');
+  const [sessionState, setRenderedSessionState] = useState<SessionLifecycle>('idle');
+  const sessionStateRef = useRef<SessionLifecycle>('idle');
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [stats, setStats] = useState<ConnectionStats | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -112,11 +114,17 @@ export const App: React.FC = () => {
   const sessionRef = useRef<RemoteSessionController | null>(null);
   const settingsRef = useRef<ClientSettings>(settings);
   settingsRef.current = settings;
-  const themeStateRef = useRef<PersistedThemeState>(themeState);
-  themeStateRef.current = themeState;
+  const latestRequestedThemeRef = useRef(themeState);
 
   useEffect(() => {
-    applyThemeToDocument(themeState.mode, themeState.themes[themeState.mode]);
+    const { mode, themes } = latestRequestedThemeRef.current;
+    applyThemeToDocument(mode, themes[mode]);
+  }, []);
+
+  /** Keeps signaling callbacks synchronized with lifecycle changes before React renders. */
+  const setSessionState = useCallback((state: SessionLifecycle) => {
+    sessionStateRef.current = state;
+    setRenderedSessionState(state);
   }, []);
 
   useEffect(() => {
@@ -244,6 +252,14 @@ export const App: React.FC = () => {
         setAuthNotice(null);
         setHosts(nextHosts);
         setAccountActiveHostId(nextActiveHostId);
+        if (!nextActiveHostId && (sessionStateRef.current === 'authenticating'
+          || sessionStateRef.current === 'negotiating')) {
+          disposeActiveSession(false);
+          setActiveHost(null);
+          setPendingSwitchHostId(null);
+          setErrorMessage(null);
+          setSessionState('idle');
+        }
         setAuthSession((prev) => {
           if (!prev) return prev;
           const updated: AuthSession = { accessToken: prev.accessToken, user };
@@ -313,6 +329,8 @@ export const App: React.FC = () => {
             });
           },
           onConnectionClosed: (reason) => {
+            if (sessionRef.current !== controller) return;
+            disposeActiveSession(false);
             setErrorMessage(reason);
             setSessionState('closed');
           },
@@ -320,13 +338,15 @@ export const App: React.FC = () => {
 
         sessionRef.current = controller;
         controller.startOffer().catch((err: unknown) => {
+          if (sessionRef.current !== controller) return;
+          disposeActiveSession(false);
           setErrorMessage(err instanceof Error ? err.message : COPY.remote.offerCreateFailed);
           setSessionState('failed');
         });
       },
       /** 区分同账号切换确认与设备占用，其余拒绝原因按协议错误码展示。 */
       onSessionRejected: (hostId, code, reason, currentActiveHostId) => {
-        setSessionState((prev) => (prev === 'authenticating' ? 'idle' : prev));
+        if (sessionStateRef.current === 'authenticating') setSessionState('idle');
         if (code === 'already_controlling') {
           setAccountActiveHostId(currentActiveHostId);
           setPendingSwitchHostId(hostId);
@@ -343,8 +363,11 @@ export const App: React.FC = () => {
       },
       /** 仅将 Answer 应用于对应会话，协商失败时更新错误状态。 */
       onRtcAnswer: (sessionId, sdp) => {
-        if (sessionRef.current?.sessionId === sessionId) {
-          sessionRef.current.handleRemoteAnswer(sdp).catch((err: unknown) => {
+        const controller = sessionRef.current;
+        if (controller?.sessionId === sessionId) {
+          controller.handleRemoteAnswer(sdp).catch((err: unknown) => {
+            if (sessionRef.current !== controller) return;
+            disposeActiveSession(false);
             setErrorMessage(err instanceof Error ? err.message : COPY.remote.answerApplyFailed);
             setSessionState('failed');
           });
@@ -382,7 +405,7 @@ export const App: React.FC = () => {
       client.disconnect();
       signalingRef.current = null;
     };
-  }, [signalingWsUrl, accessToken, disposeActiveSession, nativeNeedsServer]);
+  }, [signalingWsUrl, accessToken, disposeActiveSession, nativeNeedsServer, setSessionState]);
 
   /** 保存有效登录会话并打开设备页，供信令连接使用新令牌。 */
   const handleAuthenticated = (session: AuthSession) => {
@@ -572,13 +595,29 @@ export const App: React.FC = () => {
 
   /** 持久化目标主题，并在过渡提交时同步应用状态。 */
   const handleSwitchActiveTheme = (nextMode: ThemeMode) => {
-    const prev = themeStateRef.current;
-    const next: PersistedThemeState = { ...prev, mode: nextMode };
-    themeStateRef.current = next;
+    const next = { ...latestRequestedThemeRef.current, mode: nextMode };
+    latestRequestedThemeRef.current = next;
     saveThemeState(next);
-    transitionThemeMode(nextMode, next.themes[nextMode], () => {
-      setThemeState(next);
+    transitionThemeMode(nextMode, () => latestRequestedThemeRef.current.themes[nextMode], () => {
+      setThemeState(latestRequestedThemeRef.current);
     });
+  };
+
+  /** Toggles from the latest request even while a view transition is pending. */
+  const handleToggleThemeMode = () => {
+    handleSwitchActiveTheme(latestRequestedThemeRef.current.mode === 'dark' ? 'light' : 'dark');
+  };
+
+  /** Saves token edits and refreshes the theme currently visible during a transition. */
+  const updateThemeTokens = (targetMode: ThemeMode, tokens: ThemeTokens) => {
+    const previous = latestRequestedThemeRef.current;
+    const next = { ...previous, themes: { ...previous.themes, [targetMode]: tokens } };
+    latestRequestedThemeRef.current = next;
+    saveThemeState(next);
+    setThemeState((current) => ({ ...current, themes: next.themes }));
+    if (document.documentElement.dataset.theme === targetMode) {
+      applyThemeToDocument(targetMode, tokens);
+    }
   };
 
   /** 更新指定主题的有效色值，编辑当前主题时同步写入页面变量。 */
@@ -587,42 +626,15 @@ export const App: React.FC = () => {
     key: ThemeTokenKey,
     value: string,
   ) => {
-    const normalized = value.toLowerCase();
-    const prev = themeStateRef.current;
-    const next: PersistedThemeState = {
-      ...prev,
-      themes: {
-        ...prev.themes,
-        [targetMode]: {
-          ...prev.themes[targetMode],
-          [key]: normalized,
-        },
-      },
-    };
-    themeStateRef.current = next;
-    saveThemeState(next);
-    setThemeState(next);
-    if (targetMode === prev.mode) {
-      applyThemeToDocument(prev.mode, next.themes[prev.mode]);
-    }
+    updateThemeTokens(targetMode, {
+      ...latestRequestedThemeRef.current.themes[targetMode],
+      [key]: value.toLowerCase(),
+    });
   };
 
   /** 恢复所选主题的默认令牌，并在该主题启用时更新页面。 */
   const handleResetTheme = (targetMode: ThemeMode) => {
-    const prev = themeStateRef.current;
-    const next: PersistedThemeState = {
-      ...prev,
-      themes: {
-        ...prev.themes,
-        [targetMode]: { ...DEFAULT_THEMES[targetMode] },
-      },
-    };
-    themeStateRef.current = next;
-    saveThemeState(next);
-    setThemeState(next);
-    if (targetMode === prev.mode) {
-      applyThemeToDocument(prev.mode, next.themes[prev.mode]);
-    }
+    updateThemeTokens(targetMode, { ...DEFAULT_THEMES[targetMode] });
   };
 
   if (!authSession || nativeNeedsServer) {
@@ -636,9 +648,7 @@ export const App: React.FC = () => {
         onUpdateSignalingUrl={(nextUrl) =>
           handleSaveSettings({ ...settings, signalingUrl: nextUrl })
         }
-        onToggleThemeMode={() =>
-          handleSwitchActiveTheme(themeState.mode === 'dark' ? 'light' : 'dark')
-        }
+        onToggleThemeMode={handleToggleThemeMode}
         onAuthenticated={handleAuthenticated}
       />
     );
@@ -653,9 +663,7 @@ export const App: React.FC = () => {
       onlineHostCount={hosts.filter((h) => h.online).length}
       hasActiveSession={sessionState === 'connected' || sessionState === 'negotiating'}
       themeMode={themeState.mode}
-      onToggleThemeMode={() =>
-        handleSwitchActiveTheme(themeState.mode === 'dark' ? 'light' : 'dark')
-      }
+      onToggleThemeMode={handleToggleThemeMode}
       onLogout={handleLogout}
     >
       {activeTab === 'devices' && (

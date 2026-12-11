@@ -1,11 +1,15 @@
 //! Telekin 的 Tauri 应用入口。负责运行时初始化、IPC 注册和桌面窗口关闭行为。
-//! Windows 在同一进程内运行被控服务，移动端通过共享命令读取平台及能力信息。
+//! Windows 支持进程内被控端和 SCM 服务入口，移动端通过共享命令读取平台及能力信息。
 
 mod host_service;
+mod system_bridge;
 mod tray;
 
 use std::sync::Arc;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use system_bridge::{ServiceActionResult, Stage3CapabilitiesSnapshot};
 use tauri::{AppHandle, State};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri::{Manager, WindowEvent};
@@ -66,6 +70,102 @@ fn set_minimize_to_tray(manager: State<'_, Arc<HostServiceManager>>, enabled: bo
     manager.set_minimize_to_tray(enabled)
 }
 
+/// Read Stage 3 capabilities without blocking the IPC runtime on Windows.
+#[tauri::command]
+async fn probe_stage3_capabilities(
+    ffmpeg_path: Option<String>,
+) -> Result<Stage3CapabilitiesSnapshot, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(move || {
+            system_bridge::probe_stage3_capabilities_sync(ffmpeg_path)
+        })
+        .await
+        .map_err(|error| format!("Stage 3 probe failed: {error}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(system_bridge::probe_stage3_capabilities_sync(ffmpeg_path))
+    }
+}
+
+/// Manage the Windows service and return its resulting capability snapshot.
+#[tauri::command]
+async fn manage_windows_service(action: String) -> Result<ServiceActionResult, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(move || system_bridge::manage_windows_service_sync(&action))
+            .await
+            .map_err(|error| format!("Windows service task failed: {error}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(system_bridge::manage_windows_service_sync(&action))
+    }
+}
+
+/// 桌面退出请求共享的状态，保证服务只收尾一次。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Default)]
+struct DesktopShutdown(AtomicBool);
+
+/// 等待本机被控任务收尾，再请求 Tauri 退出。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn request_desktop_exit<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if app
+        .state::<DesktopShutdown>()
+        .0
+        .swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+
+    let manager = Arc::clone(app.state::<Arc<HostServiceManager>>().inner());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        manager.stop(&app).await;
+        app.exit(0);
+    });
+}
+
+/// 从 SCM 运行无界面被控端，将服务停止信号交给共享信令循环。
+#[cfg(target_os = "windows")]
+pub fn run_embedded_service(config_path: Option<std::path::PathBuf>) -> Result<(), String> {
+    use telekin_host::{
+        capture::{enable_dpi_awareness, enumerate_monitors},
+        encoder::probe_encoder,
+        service::{load_windows_service_config, run_windows_service_dispatcher},
+        signaling::run_host_agent_with_control,
+    };
+
+    let _ = tracing_subscriber::fmt().try_init();
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+    run_windows_service_dispatcher(move |shutdown| {
+        let result = (|| {
+            enable_dpi_awareness();
+            let config = load_windows_service_config(config_path.as_deref())?;
+            let monitors = enumerate_monitors(config.test_pattern);
+            let encoder = probe_encoder(&config.ffmpeg_path, config.encoder)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("创建 Windows 被控服务运行时失败（{error}）"))?;
+            runtime.block_on(run_host_agent_with_control(
+                config,
+                monitors,
+                encoder,
+                shutdown,
+                |_| {},
+            ));
+            Ok(())
+        })();
+        let _ = result_tx.send(result);
+    })?;
+    result_rx
+        .recv()
+        .map_err(|_| "Windows 服务未返回被控端运行结果".to_string())?
+}
+
 /// 初始化日志、平台功能和命令处理器，再运行 Tauri 应用。
 /// Windows 在创建主窗口前设置 DPI 感知，使采集和输入坐标使用物理像素。
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -78,6 +178,7 @@ pub fn run() {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder
+        .manage(DesktopShutdown::default())
         .setup(|app| {
             let manager = Arc::clone(app.state::<Arc<HostServiceManager>>().inner());
             tray::setup_tray(app.handle(), manager)?;
@@ -86,9 +187,11 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let manager = window.state::<Arc<HostServiceManager>>();
+                api.prevent_close();
                 if manager.minimize_to_tray() {
-                    api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    request_desktop_exit(window.app_handle());
                 }
             }
         });
@@ -101,6 +204,8 @@ pub fn run() {
             start_local_host,
             stop_local_host,
             set_minimize_to_tray,
+            probe_stage3_capabilities,
+            manage_windows_service,
         ])
         .run(tauri::generate_context!())
         .expect("无法运行 Telekin 应用");

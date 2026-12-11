@@ -148,6 +148,7 @@ jobs:
           npx tauri android init --ci --skip-targets-install
           npx tauri icon src-tauri/icons/icon.png
           python3 - <<'PY'
+          import re
           from pathlib import Path
           manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
@@ -161,7 +162,12 @@ jobs:
               tag = f'<uses-permission android:name="{perm}" />'
               if perm not in text:
                   text = text.replace("<application", f"    {tag}\n    <application", 1)
-          if 'android:usesCleartextTraffic=' not in text:
+          text, replacements = re.subn(
+              r'android:usesCleartextTraffic="[^"]*"',
+              'android:usesCleartextTraffic="true"',
+              text,
+          )
+          if replacements == 0:
               text = text.replace(
                   "<application",
                   '<application\n        android:usesCleartextTraffic="true"',
