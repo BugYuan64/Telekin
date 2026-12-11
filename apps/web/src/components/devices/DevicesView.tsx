@@ -1,43 +1,27 @@
-/**
- * 账号绑定设备目录视图（Studio 精修版 + 严格单设备互斥控制）。
- *
- * 职责：
- * - 顶部简洁 KPI 概览在线数、绑定总数与当前控制状态；
- * - 明确区分 4 种设备状态：本端控制中 / 已被其他控制端占用（锁死禁连）/ 在线可连 / 离线；
- * - 同账号一次仅控一台：本端已控设备 A 时点击空闲设备 B 弹出切换确认；目标正被其他控制端占用时严禁抢占；
- * - 在 Windows 一体端展示本机被控面板，并阻止本机回连；
- * - 将被控端启动命令收纳入按需展开面板，保持主画面干净整洁。
- */
-
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Activity,
-  ChevronDown,
-  ChevronUp,
-  Clipboard,
-  Copy,
-  Laptop,
-  Lock,
-  Monitor,
-  PhoneOff,
-  PlugZap,
-  Plus,
-  RefreshCw,
-  Server,
-  Terminal,
-  Trash2,
-  Volume2,
-} from 'lucide-react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Copy, Info, Lock, Plus, RefreshCw, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 import type { LocalHostEnvInfo, LocalHostStatusSnapshot } from '../../desktop/tauriBridge';
-import { createDefaultLocalHostSettings, type HostSummary, type LocalHostSettings, type UserProfile } from '../../protocol/messages';
+import {
+  createDefaultLocalHostSettings,
+  type ClientDeviceSummary,
+  type DeviceKind,
+  type DeviceOs,
+  type HostSummary,
+  type LocalHostSettings,
+  type UserProfile,
+} from '../../protocol/messages';
+import { DeviceOsIcon } from './DeviceIcons';
 import { LocalHostPanel } from './LocalHostPanel';
 
-interface DevicesViewProps {
+export interface DevicesViewProps {
   user: UserProfile;
   signalingWsUrl: string;
   hosts: HostSummary[];
+  clientDevices: ClientDeviceSummary[];
+  currentDeviceId: string;
+  localHostId: string | null;
   selfControllingHostId: string | null;
   accountActiveHostId: string | null;
   pendingSwitchHostId: string | null;
@@ -49,7 +33,7 @@ interface DevicesViewProps {
   onCancelSwitch: () => void;
   onEnterSession: () => void;
   onDisconnectActive: () => void;
-  onUnbind: (hostId: string) => void;
+  onUnbind: (id: string) => void;
   canHostDesktop?: boolean;
   localHostEnv?: LocalHostEnvInfo | null;
   localHostStatus?: LocalHostStatusSnapshot | null;
@@ -63,51 +47,140 @@ interface DevicesViewProps {
   onReprobeLocalHost?: () => void;
 }
 
-/** 展示账号设备和独占控制状态，经父级回调连接、切换或解绑设备。 */
+const copy = COPY.devices;
+const osNames: Record<DeviceOs, string> = {
+  windows: 'Windows', macos: 'macOS', linux: 'Linux', android: 'Android', ios: 'iOS', web: 'Web',
+};
+
+type DeviceSelection = { type: 'local' } | { type: 'host' | 'client'; id: string };
+type StatusTone = 'ok' | 'warn' | 'accent' | 'danger';
+type RowStatus = { label: string; tone?: StatusTone };
+
+function hostRowStatus(online: boolean, controlled: boolean, occupied: boolean): RowStatus {
+  if (controlled) return { label: copy.controllingShort, tone: 'accent' };
+  if (occupied) return { label: copy.occupiedShort, tone: 'warn' };
+  return online ? { label: copy.onlineShort, tone: 'ok' } : { label: copy.offlineShort };
+}
+
+function DeviceGroup({ title, count, empty, children }: {
+  title: string; count: number; empty: string; children: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(true);
+  const listId = useId();
+  const Chevron = expanded ? ChevronDown : ChevronRight;
+  return (
+    <section className="device-group">
+      <h2>
+        <button type="button" className="device-group-toggle" aria-expanded={expanded} aria-controls={listId}
+          onClick={() => setExpanded((open) => !open)}>
+          <Chevron size={17} aria-hidden="true" />
+          <span>{title} <span className="device-group-count">{count}</span></span>
+        </button>
+      </h2>
+      <div id={listId} className="device-group-list" hidden={!expanded}>
+        {count === 0 ? <p className="device-group-empty">{empty}</p> : children}
+      </div>
+    </section>
+  );
+}
+
+function DeviceRow({ id, type, name, os, kind, current, online, status, onInfo, onConnect, actions }: {
+  id: string;
+  type: 'host' | 'client';
+  name: string;
+  os: DeviceOs;
+  kind: DeviceKind;
+  current: boolean;
+  online: boolean;
+  status?: RowStatus;
+  onInfo: () => void;
+  onConnect?: () => void;
+  actions?: React.ReactNode;
+}) {
+  const Main = onConnect ? 'button' : 'div';
+  const infoLabel = copy.deviceInfoAria(name);
+  const statusLabel = status?.label ?? (online ? copy.onlineShort : copy.offlineShort);
+  return (
+    <article className="device-row" data-testid={`${type === 'host' ? 'host' : 'client-device'}-card-${id}`}>
+      <Main className="device-row-main" type={onConnect ? 'button' : undefined} onClick={onConnect}
+        aria-label={onConnect ? `${copy.connectAction} ${name}` : undefined}>
+        <DeviceOsIcon os={os} kind={kind} offline={!online} />
+        <span className="device-row-identity">
+          <span className="device-row-name" title={name}>{name}</span>
+          {current && <span className="local-machine-tag">{copy.thisMachineBadge}</span>}
+          <span className="device-row-status" title={statusLabel}
+            aria-label={status ? undefined : statusLabel} role={status ? undefined : 'img'}
+            data-testid={type === 'host' ? `host-status-${id}` : undefined}>
+            <span className="status-dot" data-tone={status ? status.tone : online ? 'ok' : undefined} aria-hidden="true" />
+            {status?.label}
+          </span>
+        </span>
+      </Main>
+      {actions && <div className="device-row-actions">{actions}</div>}
+      <button type="button" className="device-info-btn" aria-label={infoLabel} title={infoLabel}
+        onClick={onInfo} data-testid={`device-info-${id}`}>
+        <Info size={19} aria-hidden="true" />
+      </button>
+    </article>
+  );
+}
+
+function DeviceDrawer({ name, onClose, children }: {
+  name: string; onClose: () => void; children: React.ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    dialog.showModal();
+    closeRef.current?.focus();
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog className="device-drawer-backdrop" ref={dialogRef} aria-labelledby={titleId}
+      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}>
+      <section className="device-drawer-panel">
+        <header className="device-drawer-header">
+          <div>
+            <p>{copy.deviceDetailsTitle}</p>
+            <h2 id={titleId}>{name}</h2>
+          </div>
+          <button type="button" className="device-info-btn" ref={closeRef} onClick={onClose}
+            title={copy.closeDrawer} aria-label={copy.closeDrawer}>
+            <X size={20} aria-hidden="true" />
+          </button>
+        </header>
+        <div className="device-drawer-content">{children}</div>
+      </section>
+    </dialog>
+  );
+}
+
 export const DevicesView: React.FC<DevicesViewProps> = ({
-  user,
-  signalingWsUrl,
-  hosts,
-  selfControllingHostId,
-  accountActiveHostId,
-  pendingSwitchHostId,
-  signalingConnected,
-  isConnecting,
-  errorMessage,
-  onRefresh,
-  onConnect,
-  onCancelSwitch,
-  onEnterSession,
-  onDisconnectActive,
-  onUnbind,
-  canHostDesktop,
-  localHostEnv,
-  localHostStatus,
-  localHostBusy,
-  localHostError,
-  localHostSettings,
-  onChangeLocalHostSettings,
-  onToggleMinimizeToTray,
-  onStartLocalHost,
-  onStopLocalHost,
-  onReprobeLocalHost,
+  user, signalingWsUrl, hosts, clientDevices, currentDeviceId, localHostId, selfControllingHostId,
+  accountActiveHostId, pendingSwitchHostId, signalingConnected, isConnecting, errorMessage,
+  onRefresh, onConnect, onCancelSwitch, onEnterSession, onDisconnectActive, onUnbind,
+  canHostDesktop, localHostEnv, localHostStatus, localHostBusy, localHostError, localHostSettings,
+  onChangeLocalHostSettings, onToggleMinimizeToTray, onStartLocalHost, onStopLocalHost, onReprobeLocalHost,
 }) => {
+  const [showBindGuide, setShowBindGuide] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | null>(null);
   const copyAttempt = useRef(0);
   const copyFeedbackTimer = useRef<number | null>(null);
+  const [selection, setSelection] = useState<DeviceSelection | null>(null);
+  const bindGuideId = useId();
 
   useEffect(() => () => {
     copyAttempt.current += 1;
     if (copyFeedbackTimer.current !== null) window.clearTimeout(copyFeedbackTimer.current);
   }, []);
-  const [showBindGuide, setShowBindGuide] = useState(false);
 
-  const onlineCount = hosts.filter((h) => h.online).length;
-  const activeHostRecord = hosts.find((h) => h.host_id === accountActiveHostId) ?? null;
-
-  const bindCommand = `telekin-host.exe --signaling-url ${signalingWsUrl} --email ${user.email} --password ${COPY.devices.passwordPlaceholderArg}`;
-
-  /** Reports the latest copy result, including when clipboard access is unavailable. */
+  const bindCommand = `telekin-host.exe --signaling-url ${signalingWsUrl} --email ${user.email} --password ${copy.passwordPlaceholderArg}`;
   const handleCopyCommand = async () => {
     const attempt = ++copyAttempt.current;
     let status: 'copied' | 'failed' = 'failed';
@@ -117,7 +190,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         status = 'copied';
       }
     } catch {
-      // A rejected write leaves the command available for manual copying.
+      // Keep the command selectable when clipboard access is unavailable.
     }
     if (attempt !== copyAttempt.current) return;
     if (copyFeedbackTimer.current !== null) window.clearTimeout(copyFeedbackTimer.current);
@@ -128,376 +201,226 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     }, status === 'failed' ? 3000 : 2000);
   };
 
-  const controlSummary = selfControllingHostId
-    ? selfControllingHostId
-    : accountActiveHostId
-      ? `${accountActiveHostId}（${activeHostRecord?.active_client_name ?? COPY.devices.otherClientShort}）`
-      : COPY.devices.statIdle;
+  const hostById = new Map(hosts.map((host) => [host.host_id, host]));
+  const clientById = new Map(clientDevices.map((device) => [device.device_id, device]));
+  const currentClient = clientById.get(currentDeviceId);
+  const effectiveLocalId = canHostDesktop
+    ? (localHostId || localHostStatus?.host_id || localHostSettings?.hostId || localHostEnv?.default_host_id
+      || currentClient?.linked_host_id || currentDeviceId)
+    : null;
+  const localHost = effectiveLocalId ? hostById.get(effectiveLocalId) : undefined;
+  const localName = localHostStatus?.display_name || localHostSettings?.displayName || localHostEnv?.default_display_name
+    || localHost?.display_name || currentClient?.display_name || 'Windows 电脑';
+  const localLifecycle = localHostStatus?.lifecycle;
+  const localOnline = localLifecycle ? localLifecycle === 'online' || localLifecycle === 'controlling' : Boolean(localHost?.online);
+  const localError = localHostError || localHostStatus?.last_error;
+  const missingFfmpeg = localHostEnv?.ffmpeg_available === false;
+  const localConnecting = localLifecycle === 'connecting' || localHostBusy === 'starting';
+  let localRowStatus: RowStatus = { label: copy.pausedShort };
+  if (localLifecycle === 'controlling' || (!localLifecycle && localHost?.active_session)) {
+    localRowStatus = { label: copy.controllingShort, tone: 'accent' };
+  } else if (localOnline) {
+    localRowStatus = { label: copy.onlineShort, tone: 'ok' };
+  } else if (localConnecting) {
+    localRowStatus = { label: copy.connectingShort, tone: 'warn' };
+  } else if (localError || missingFfmpeg || localLifecycle === 'error') {
+    localRowStatus = { label: copy.offlineShort, tone: 'danger' };
+  }
+  const localActionLabel = localRowStatus.tone === 'ok' ? '在线待控'
+    : localRowStatus.tone === 'warn' ? COPY.localHost.statusConnecting : localRowStatus.label;
+
+  const clients = [...clientById.values()];
+  const desktopClients = clients.filter((device) => device.device_kind === 'desktop'
+    && (!device.linked_host_id || (!hostById.has(device.linked_host_id) && device.linked_host_id !== effectiveLocalId))
+    && !(effectiveLocalId && (device.device_id === currentDeviceId || device.device_id === effectiveLocalId)));
+  const mobileClients = clients.filter((device) => device.device_kind === 'mobile' || device.device_kind === 'tablet')
+    .sort((a, b) => Number(b.device_id === currentDeviceId) - Number(a.device_id === currentDeviceId)
+      || Number(b.online) - Number(a.online) || b.last_seen_ms - a.last_seen_ms);
+
+  const renderClient = (device: ClientDeviceSummary) => (
+    <DeviceRow key={device.device_id} id={device.device_id} type="client" name={device.display_name}
+      os={device.os} kind={device.device_kind} online={device.online} current={device.device_id === currentDeviceId}
+      onInfo={() => setSelection({ type: 'client', id: device.device_id })} />
+  );
+
+  const computers = [...hostById.values()].filter((host) => host.host_id !== effectiveLocalId).map((host) => {
+    const id = host.host_id;
+    const controlled = selfControllingHostId === id;
+    const occupied = host.active_session && !controlled;
+    const canConnect = host.online && !controlled && !occupied;
+    const connect = () => onConnect(id, false);
+    const connectDisabled = !signalingConnected || isConnecting;
+    let actions: React.ReactNode;
+    if (controlled) {
+      actions = (
+        <>
+          <button type="button" className="btn btn-sm btn-primary" onClick={onEnterSession} data-testid={`enter-host-${id}`}>
+            {copy.enterViewportAction}
+          </button>
+          <button type="button" className="btn btn-sm btn-danger" onClick={onDisconnectActive} data-testid={`disconnect-host-${id}`}>
+            {copy.disconnectAction}
+          </button>
+        </>
+      );
+    } else if (occupied) {
+      actions = <span className="pill" title={copy.occupiedButton} data-testid={`occupied-host-${id}`}><Lock size={13} aria-hidden="true" />{copy.occupiedShort}</span>;
+    } else if (canConnect) {
+      actions = (
+        <button type="button" className="btn btn-sm btn-primary" onClick={connect} disabled={connectDisabled} data-testid={`connect-host-${id}`}>
+          {isConnecting ? copy.connectingAction : copy.connectAction}
+        </button>
+      );
+    }
+    return {
+      key: `host-${id}`, online: host.online, current: false,
+      row: <DeviceRow id={id} type="host" name={host.display_name} os="windows" kind="desktop"
+        online={host.online} current={false} status={hostRowStatus(host.online, controlled, occupied)}
+        onInfo={() => setSelection({ type: 'host', id })} onConnect={canConnect && !connectDisabled ? connect : undefined} actions={actions} />,
+    };
+  });
+
+  if (effectiveLocalId) {
+    const openLocal = () => setSelection({ type: 'local' });
+    computers.unshift({
+      key: 'local', online: localOnline, current: true,
+      row: <DeviceRow id={effectiveLocalId} type="host" name={localName} os="windows" kind="desktop"
+        online={localOnline || localConnecting} current status={localRowStatus} onInfo={openLocal}
+        actions={<button type="button" className="pill device-local-action" data-tone={localRowStatus.tone}
+          onClick={openLocal} data-testid={`self-host-${effectiveLocalId}`}>{localActionLabel}</button>} />,
+    });
+  }
+  for (const device of desktopClients) {
+    computers.push({ key: `client-${device.device_id}`, online: device.online,
+      current: device.device_id === currentDeviceId, row: renderClient(device) });
+  }
+  computers.sort((a, b) => Number(b.online) - Number(a.online) || Number(b.current) - Number(a.current));
+
+  const selectedHost = selection?.type === 'host' ? hostById.get(selection.id) : undefined;
+  const selectedClient = selection?.type === 'client' ? clientById.get(selection.id) : undefined;
+  const selectedLocal = selection?.type === 'local' && Boolean(effectiveLocalId);
+  const selectedName = selectedLocal ? localName : selectedHost?.display_name ?? selectedClient?.display_name;
+  const selectedHostOccupied = Boolean(selectedHost?.active_session && selectedHost.host_id !== selfControllingHostId);
+  const selectedClientCurrent = selectedClient?.device_id === currentDeviceId;
+  const closeDrawer = () => setSelection(null);
+  const remove = (id: string) => {
+    closeDrawer();
+    onUnbind(id);
+  };
+  const bindLabel = showBindGuide ? copy.bindGuideClose : canHostDesktop ? copy.bindGuideOtherToggle : copy.bindGuideToggle;
 
   return (
-    <div className="page-container view-enter">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">{COPY.devices.pageTitle}</h1>
-          <p className="page-desc">{COPY.devices.pageDesc}</p>
-        </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setShowBindGuide((v) => !v)}
-            data-testid="toggle-bind-guide-btn"
-          >
-            {showBindGuide ? <ChevronUp size={15} /> : <Plus size={15} />}
-            <span>
-              {showBindGuide
-                ? COPY.devices.bindGuideClose
-                : canHostDesktop ? COPY.devices.bindGuideOtherToggle : COPY.devices.bindGuideToggle}
-            </span>
+    <div className="page-container devices-directory">
+      <header className="devices-header">
+        <h1>{copy.allDevicesTitle}</h1>
+        <div className="devices-header-actions">
+          <button type="button" className="device-info-btn" onClick={onRefresh} disabled={!signalingConnected}
+            aria-label={copy.refresh} title={copy.refresh}>
+            <RefreshCw size={18} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={onRefresh}
-            disabled={!signalingConnected}
-          >
-            <RefreshCw size={15} />
-            <span>{COPY.devices.refresh}</span>
+          <button type="button" className="device-info-btn" aria-label={bindLabel} title={bindLabel}
+            aria-expanded={showBindGuide} aria-controls={showBindGuide ? bindGuideId : undefined}
+            onClick={() => setShowBindGuide((open) => !open)} data-testid="toggle-bind-guide-btn">
+            {showBindGuide ? <X size={19} aria-hidden="true" /> : <Plus size={20} aria-hidden="true" />}
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* 顶部三项极简核心指标卡 */}
-      <div className="kpi-strip">
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">{COPY.devices.statOnline}</div>
-            <div className="kpi-value mono">{onlineCount}</div>
-          </div>
-          <div className="kpi-icon">
-            <Activity size={18} />
+      {errorMessage && <div className="alert-banner devices-alert" data-tone="danger" role="alert" data-testid="devices-error-banner">{errorMessage}</div>}
+      {canHostDesktop && (localError || missingFfmpeg) && (
+        <div className="alert-banner devices-alert" data-tone={localError ? 'danger' : 'warn'} role="alert"
+          data-testid="local-host-alert-banner">
+          {localError || <span><strong>{COPY.localHost.ffmpegMissingTitle}。</strong>{COPY.localHost.ffmpegMissingHint}</span>}
+        </div>
+      )}
+      {pendingSwitchHostId && (
+        <div className="alert-banner devices-alert" data-tone="warn" data-testid="single-control-switch-banner">
+          <span>
+            <strong>{copy.singleControlTitle} </strong>{copy.singleControlSwitchPrefix}{' '}
+            <code className="mono">{selfControllingHostId ?? accountActiveHostId ?? copy.currentDeviceFallback}</code>
+            {copy.singleControlSwitchMid}{' '}
+            <code className="mono">{pendingSwitchHostId}</code>{copy.singleControlSwitchSuffix}
+          </span>
+          <div className="device-row-actions">
+            <button type="button" className="btn btn-sm btn-primary" disabled={!signalingConnected || isConnecting}
+              onClick={() => onConnect(pendingSwitchHostId, true)} data-testid="confirm-switch-host-btn">
+              {copy.singleControlConfirm}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={onCancelSwitch}>{copy.cancelAction}</button>
           </div>
         </div>
-
-        <div className="kpi-card">
-          <div>
-            <div className="kpi-label">{COPY.devices.statBound}</div>
-            <div className="kpi-value mono">{hosts.length}</div>
-          </div>
-          <div className="kpi-icon">
-            <Server size={18} />
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div style={{ minWidth: 0 }}>
-            <div className="kpi-label">{COPY.devices.statControl}</div>
-            <div
-              className="kpi-value mono"
-              style={{
-                fontSize: 15,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={controlSummary}
-            >
-              {controlSummary}
-            </div>
-          </div>
-          <div className="kpi-icon">
-            {accountActiveHostId && !selfControllingHostId ? (
-              <Lock size={18} />
-            ) : (
-              <Laptop size={18} />
-            )}
-          </div>
-        </div>
-      </div>
-
+      )}
       {showBindGuide && (
-        <section className="surface-card bind-guide-panel">
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-              flexWrap: 'wrap',
-              marginBottom: 8,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Terminal size={16} style={{ color: 'var(--accent-primary)' }} />
-              <h2 className="card-title" style={{ margin: 0 }}>
-                {COPY.devices.bindGuideTitle}
-              </h2>
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" className="btn btn-sm btn-primary" onClick={handleCopyCommand}>
-                <Copy size={13} />
-                <span>{copyStatus === 'copied' ? COPY.devices.copiedCommand : COPY.devices.copyCommand}</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={() => setShowBindGuide(false)}
-                aria-label={COPY.devices.bindGuideClose}
-              >
-                <ChevronDown size={14} />
-              </button>
-            </div>
+        <section className="surface-card bind-guide-panel" id={bindGuideId}>
+          <div className="bind-guide-header">
+            <h2 className="card-title">{copy.bindGuideTitle}</h2>
+            <button type="button" className="btn btn-sm" onClick={handleCopyCommand}>
+              <Copy size={14} aria-hidden="true" />{copyStatus === 'copied' ? copy.copiedCommand : copy.copyCommand}
+            </button>
           </div>
-          <p className="card-subtitle" style={{ marginBottom: 10 }}>
-            {COPY.devices.bindGuideDesc}
-          </p>
-          {copyStatus === 'failed' && (
-            <div className="alert-banner" data-tone="warn" role="status">
-              {COPY.devices.copyCommandFailed}
-            </div>
-          )}
+          <p className="card-subtitle">{copy.bindGuideDesc}</p>
+          {copyStatus === 'failed' && <div className="alert-banner" data-tone="warn" role="status">{copy.copyCommandFailed}</div>}
           <pre className="code-block mono">{bindCommand}</pre>
         </section>
       )}
 
-      {errorMessage && (
-        <div
-          className="alert-banner"
-          data-tone="danger"
-          style={{ marginBottom: 16 }}
-          data-testid="devices-error-banner"
-        >
-          <span>{errorMessage}</span>
-        </div>
-      )}
+      <DeviceGroup title={copy.groupComputers} count={computers.length} empty={copy.emptyComputers}>
+        {computers.map(({ key, row }) => <React.Fragment key={key}>{row}</React.Fragment>)}
+      </DeviceGroup>
+      <DeviceGroup title={copy.groupMobileTablet} count={mobileClients.length} empty={copy.emptyMobiles}>
+        {mobileClients.map(renderClient)}
+      </DeviceGroup>
 
-      {pendingSwitchHostId && (
-        <div
-          className="alert-banner"
-          data-tone="warn"
-          style={{ marginBottom: 18, flexWrap: 'wrap' }}
-          data-testid="single-control-switch-banner"
-        >
-          <span>
-            <strong>{COPY.devices.singleControlTitle}：</strong>
-            {COPY.devices.singleControlSwitchPrefix}{' '}
-            <code className="mono">{selfControllingHostId ?? COPY.devices.currentDeviceFallback}</code>
-            {COPY.devices.singleControlSwitchMid}{' '}
-            <code className="mono">{pendingSwitchHostId}</code>{COPY.devices.singleControlSwitchSuffix}
-          </span>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => onConnect(pendingSwitchHostId, true)}
-              data-testid="confirm-switch-host-btn"
-            >
-              {COPY.devices.singleControlConfirm}
-            </button>
-            <button type="button" className="btn btn-sm" onClick={onCancelSwitch}>
-              {COPY.devices.cancelAction}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {canHostDesktop && (
-        <LocalHostPanel
-          env={localHostEnv}
-          status={localHostStatus}
-          busy={localHostBusy}
-          errorMessage={localHostError}
-          settings={localHostSettings ?? createDefaultLocalHostSettings()}
-          onChangeSettings={onChangeLocalHostSettings}
-          onToggleMinimizeToTray={onToggleMinimizeToTray}
-          onStart={onStartLocalHost}
-          onStop={onStopLocalHost}
-          onReprobe={onReprobeLocalHost}
-        />
-      )}
-
-      {hosts.length === 0 ? (
-        <div className="surface-card" style={{ padding: '48px 28px', textAlign: 'center' }}>
-          <Monitor size={38} style={{ color: 'var(--text-secondary)', marginBottom: 12 }} />
-          <h2 className="card-title" style={{ fontSize: 17 }}>
-            {COPY.devices.emptyTitle}
-          </h2>
-          <p className="card-subtitle" style={{ maxWidth: 460, margin: '8px auto 0' }}>
-            {COPY.devices.emptyDesc}
-          </p>
-        </div>
-      ) : (
-        <div className="host-grid">
-          {hosts.map((host) => {
-            const isThisMachine = Boolean(canHostDesktop && localHostStatus &&
-              localHostStatus.lifecycle !== 'stopped' && localHostStatus.host_id === host.host_id);
-            const ownedBySelf = selfControllingHostId === host.host_id;
-            const occupiedByOther = host.active_session && !ownedBySelf;
-            const cardState = ownedBySelf
-              ? 'self'
-              : occupiedByOther
-                ? 'occupied'
-                : host.online
-                  ? 'online'
-                  : 'offline';
-            const primaryMon = host.monitors.find((m) => m.primary) ?? host.monitors[0];
-            const occupierName = host.active_client_name || COPY.devices.otherControllerFallback;
-
-            return (
-              <article
-                key={host.host_id}
-                className="host-card"
-                data-state={cardState}
-                data-testid={`host-card-${host.host_id}`}
-              >
-                <div className="host-card-top">
-                  <div className="host-card-title-wrap">
-                    <div className="host-device-badge" aria-hidden="true">
-                      {occupiedByOther ? <Lock size={18} /> : <Monitor size={18} />}
-                    </div>
-                    <div style={{ minWidth: 0 }}>
-                      <div className="host-card-name" title={host.display_name}>
-                        {host.display_name}
-                      </div>
-                      <div className="host-card-id mono">{host.host_id}</div>
-                      {isThisMachine && <span className="pill host-card-local-badge" data-tone="accent">{COPY.devices.thisMachineBadge}</span>}
-                    </div>
-                  </div>
-
-                  <span
-                    className="pill"
-                    data-tone={
-                      ownedBySelf
-                        ? 'accent'
-                        : occupiedByOther
-                          ? 'warn'
-                          : host.online
-                            ? 'ok'
-                            : undefined
-                    }
-                    data-testid={`host-status-${host.host_id}`}
-                  >
-                    {(ownedBySelf || host.online) && !occupiedByOther && (
-                      <span
-                        className="status-dot"
-                        data-tone={ownedBySelf ? 'accent' : 'ok'}
-                        data-pulse="true"
-                      />
-                    )}
-                    {ownedBySelf
-                      ? COPY.devices.controllingBadge
-                      : occupiedByOther
-                        ? COPY.devices.occupiedBadge
-                        : host.online
-                          ? COPY.devices.onlineBadge
-                          : COPY.devices.offlineBadge}
-                  </span>
-                </div>
-
-                {occupiedByOther && (
-                  <div
-                    className="host-occupied-note"
-                    data-testid={`host-occupied-note-${host.host_id}`}
-                  >
-                    <Lock size={13} />
-                    <span>
-                      {COPY.devices.occupiedByPrefix}{' '}
-                      <strong>{occupierName}</strong> {COPY.devices.occupiedBySuffix}
-                    </span>
-                  </div>
-                )}
-
-                <div className="host-card-caps">
-                  {primaryMon && (
-                    <span className="pill mono">
-                      {primaryMon.width}×{primaryMon.height} · {host.monitors.length}
-                      {COPY.devices.monitorsUnit}
-                    </span>
-                  )}
-                  {host.capabilities.audio && (
-                    <span className="pill">
-                      <Volume2 size={12} />
-                      {COPY.devices.audioCap}
-                    </span>
-                  )}
-                  {host.capabilities.clipboard && (
-                    <span className="pill">
-                      <Clipboard size={12} />
-                      {COPY.devices.clipboardCap}
-                    </span>
-                  )}
-                </div>
-
-                <div className="host-card-footer">
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    {ownedBySelf ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          onClick={onEnterSession}
-                          data-testid={`enter-host-${host.host_id}`}
-                        >
-                          <Monitor size={14} />
-                          <span>{COPY.devices.enterViewportAction}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={onDisconnectActive}
-                          data-testid={`disconnect-host-${host.host_id}`}
-                        >
-                          <PhoneOff size={14} />
-                          <span>{COPY.devices.disconnectAction}</span>
-                        </button>
-                      </>
-                    ) : occupiedByOther ? (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled
-                        data-testid={`occupied-host-${host.host_id}`}
-                      >
-                        <Lock size={14} />
-                        <span>{COPY.devices.occupiedButton}</span>
-                      </button>
-                    ) : isThisMachine ? (
-                      <button type="button" className="btn btn-sm" disabled data-testid={`self-host-${host.host_id}`}>
-                        <Lock size={14} />
-                        <span>{COPY.devices.thisMachineButton}</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={!signalingConnected || !host.online || isConnecting}
-                        onClick={() => onConnect(host.host_id, false)}
-                        data-testid={`connect-host-${host.host_id}`}
-                      >
-                        <PlugZap size={14} />
-                        <span>
-                          {isConnecting ? COPY.devices.connectingAction : COPY.devices.connectAction}
-                        </span>
-                      </button>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => onUnbind(host.host_id)}
-                    title={COPY.devices.unbindAction}
-                    aria-label={`${COPY.devices.unbindAction} ${host.display_name}`}
-                    disabled={occupiedByOther}
-                    data-testid={`unbind-host-${host.host_id}`}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              </article>
-            );
-          })}
-        </div>
+      {selectedName !== undefined && (
+        <DeviceDrawer name={selectedName} onClose={closeDrawer}>
+          {selectedLocal && (
+            <LocalHostPanel embedded env={localHostEnv} status={localHostStatus} busy={localHostBusy}
+              errorMessage={localHostError} settings={localHostSettings ?? createDefaultLocalHostSettings()}
+              onChangeSettings={onChangeLocalHostSettings} onToggleMinimizeToTray={onToggleMinimizeToTray}
+              onStart={onStartLocalHost} onStop={onStopLocalHost} onReprobe={onReprobeLocalHost} />
+          )}
+          {selectedHost && (
+            <>
+              <dl className="device-detail-list">
+                <dt>{copy.deviceIdLabel}</dt><dd className="mono">{selectedHost.host_id}</dd>
+                <dt>{copy.deviceStatusLabel}</dt><dd>{selectedHost.online ? copy.onlineShort : copy.offlineShort}</dd>
+                <dt>{copy.deviceMonitorsLabel}</dt>
+                <dd>{selectedHost.monitors.length ? (
+                  <ul>{selectedHost.monitors.map((monitor) => (
+                    <li key={monitor.index}>{monitor.name} · {monitor.width}×{monitor.height}</li>
+                  ))}</ul>
+                ) : '—'}</dd>
+                <dt>{copy.deviceCapsLabel}</dt>
+                <dd>{[selectedHost.capabilities.audio ? copy.audioCap : null,
+                  selectedHost.capabilities.clipboard ? copy.clipboardCap : null].filter(Boolean).join(' · ') || '—'}</dd>
+              </dl>
+              {selectedHostOccupied && (
+                <p className="device-detail-note" data-testid={`host-occupied-note-${selectedHost.host_id}`}>
+                  {copy.occupiedByPrefix} {selectedHost.active_client_name || copy.otherControllerFallback} {copy.occupiedBySuffix}
+                </p>
+              )}
+              <button type="button" className="btn btn-danger" disabled={selectedHostOccupied}
+                onClick={() => remove(selectedHost.host_id)} data-testid={`unbind-host-${selectedHost.host_id}`}>解绑设备</button>
+            </>
+          )}
+          {selectedClient && (
+            <>
+              <dl className="device-detail-list">
+                <dt>{copy.deviceOsLabel}</dt><dd>{osNames[selectedClient.os]}</dd>
+                <dt>{copy.deviceIdLabel}</dt><dd className="mono">{selectedClient.device_id}</dd>
+                <dt>{copy.deviceStatusLabel}</dt><dd>{selectedClient.online ? copy.onlineShort : copy.offlineShort}</dd>
+              </dl>
+              {selectedClientCurrent && (
+                <p className="device-detail-note">
+                  {selectedClient.device_kind === 'desktop' ? '当前正在使用此设备登录账号。' : copy.currentMobileHint}
+                </p>
+              )}
+              <button type="button" className="btn btn-danger" disabled={selectedClientCurrent}
+                onClick={() => remove(selectedClient.device_id)} data-testid={`unbind-device-${selectedClient.device_id}`}>
+                {copy.removeDeviceAction}
+              </button>
+            </>
+          )}
+        </DeviceDrawer>
       )}
     </div>
   );

@@ -12,6 +12,7 @@ import {
 import type { LocalHostSettings, PrivilegeLevel } from '../../protocol/messages';
 
 interface LocalHostPanelProps {
+  embedded?: boolean;
   env?: LocalHostEnvInfo | null;
   status?: LocalHostStatusSnapshot | null;
   busy?: 'starting' | 'stopping' | 'probing' | null;
@@ -53,10 +54,10 @@ const qualityFields = [
 
 /** Locks startup settings while the host is running and keeps tray preferences editable. */
 export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
-  env, status, busy, errorMessage, settings, onChangeSettings, onToggleMinimizeToTray,
+  embedded = false, env, status, busy, errorMessage, settings, onChangeSettings, onToggleMinimizeToTray,
   onStart, onStop, onReprobe,
 }) => {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(embedded);
   const [stage3Caps, setStage3Caps] = useState<Stage3CapabilitiesSnapshot | null>(null);
   const [serviceBusy, setServiceBusy] = useState(false);
   const [serviceNotice, setServiceNotice] = useState<{ ok: boolean; message: string } | null>(null);
@@ -113,7 +114,7 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
   };
 
   return (
-    <section className="surface-card local-host-panel">
+    <section className={embedded ? 'local-host-panel local-host-panel-embedded' : 'surface-card local-host-panel'}>
       <header className="local-host-header">
         <div className="local-host-heading">
           <div className="host-device-badge" aria-hidden="true"><Monitor size={20} /></div>
@@ -236,6 +237,15 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
               </div>
             </fieldset>
             <div className="toggle-list">
+              <label className="toggle-row">
+                <span>{copy.autoHostToggle}</span>
+                <input
+                  type="checkbox"
+                  checked={settings.autoHostOnLogin}
+                  disabled={!onChangeSettings}
+                  onChange={(event) => update('autoHostOnLogin', event.target.checked)}
+                />
+              </label>
               <label className="toggle-row">
                 <span>{copy.audioToggle}</span>
                 <input type="checkbox" checked={settings.audioEnabled} disabled={running || Boolean(busy) || !onChangeSettings} onChange={(event) => update('audioEnabled', event.target.checked)} />

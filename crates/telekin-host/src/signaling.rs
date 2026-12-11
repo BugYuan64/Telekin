@@ -24,6 +24,7 @@ use crate::agent_hub::AgentControlHub;
 use crate::config::{CachedHostSession, HostConfig, clear_cached_session, save_cached_session};
 use crate::encoder::ResolvedEncoder;
 use crate::ipc_server::run_ipc_server;
+use crate::media_transport::{HostCodecCapabilities, probe_codec_capabilities};
 use crate::rtc::{HostRtcSession, select_monitor};
 
 /// 被控端运行期状态，供命令行日志与 Windows 桌面一体端 UI 和系统托盘同步展示。
@@ -108,6 +109,7 @@ pub async fn run_host_agent_with_control<F>(
         config,
         monitors,
         resolved_encoder,
+        codec_capabilities: None,
         agent_hub: Arc::clone(&agent_hub),
         on_status: &on_status,
         backoff_secs: 1,
@@ -176,6 +178,7 @@ struct HostAgent<'a> {
     config: HostConfig,
     monitors: Vec<MonitorInfo>,
     resolved_encoder: ResolvedEncoder,
+    codec_capabilities: Option<HostCodecCapabilities>,
     agent_hub: Arc<AgentControlHub>,
     on_status: &'a (dyn Fn(HostAgentStatus) + Send + Sync),
     backoff_secs: u64,
@@ -212,7 +215,9 @@ impl HostAgent<'_> {
                 monitors: self.monitors.clone(),
                 capabilities,
             }
-        } else if let (Some(email), Some(password)) = (config.email.clone(), config.password.clone()) {
+        } else if let (Some(email), Some(password)) =
+            (config.email.clone(), config.password.clone())
+        {
             SignalingMessage::HostLoginRegister {
                 email,
                 password,
@@ -268,6 +273,20 @@ impl HostAgent<'_> {
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown(shutdown_rx) => break Ok(()),
+                _ = async {
+                    if let Some(session) = &mut active_session {
+                        session.wait_for_failure().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(session) = active_session.take() {
+                        session.shutdown().await;
+                        (self.on_status)(HostAgentStatus::Online {
+                            host_id: self.config.host_id.clone(),
+                        });
+                    }
+                }
                 _ = heartbeat.tick() => {
                     let ts_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -312,10 +331,12 @@ impl HostAgent<'_> {
 
         let session_close = if let Some(session) = active_session.take() {
             session.shutdown().await;
-            loop_result.is_ok().then_some(SignalingMessage::SessionClose {
-                session_id: session.session_id,
-                reason: Some("host_stopped".to_string()),
-            })
+            loop_result
+                .is_ok()
+                .then_some(SignalingMessage::SessionClose {
+                    session_id: session.session_id,
+                    reason: Some("host_stopped".to_string()),
+                })
         } else {
             None
         };
@@ -359,7 +380,8 @@ impl HostAgent<'_> {
                         warn!(error = %err, "持久化本地会话令牌失败（不影响本次运行）");
                     }
                 }
-                let summaries: Vec<String> = ice_servers.iter().map(|s| s.redacted_summary()).collect();
+                let summaries: Vec<String> =
+                    ice_servers.iter().map(|s| s.redacted_summary()).collect();
                 info!(
                     host_id = %host_id,
                     account = %user.email,
@@ -387,7 +409,20 @@ impl HostAgent<'_> {
                 if let Some(old) = active_session.take() {
                     old.shutdown().await;
                 }
-                match HostRtcSession::start(
+                if self.codec_capabilities.is_none() {
+                    let ffmpeg_path = config.ffmpeg_path.clone();
+                    self.codec_capabilities = Some(
+                        tokio::task::spawn_blocking(move || probe_codec_capabilities(&ffmpeg_path))
+                            .await
+                            .unwrap_or_default(),
+                    );
+                }
+                let codec_caps = self
+                    .codec_capabilities
+                    .as_ref()
+                    .expect("cached codec capabilities")
+                    .clone();
+                match HostRtcSession::start_with_codec_capabilities(
                     session_id.clone(),
                     client_name.clone(),
                     ice_servers,
@@ -396,6 +431,7 @@ impl HostAgent<'_> {
                     self.resolved_encoder,
                     out_tx.clone(),
                     Arc::clone(&self.agent_hub),
+                    codec_caps,
                 )
                 .await
                 {

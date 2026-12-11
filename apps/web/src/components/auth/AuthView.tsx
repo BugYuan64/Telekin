@@ -7,17 +7,18 @@
  * - 登录或注册成功后将有效会话回调给根应用并自动拉起同账号设备列表。
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, KeyRound, LogIn, Mail, Monitor, Moon, Sun, UserPlus } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import { resolveApiBaseUrl, type AuthSession } from '../../protocol/messages';
+import { resolveApiBaseUrl, type AuthSession, type ClientDeviceInfo } from '../../protocol/messages';
 import {
   AuthApiError,
   confirmPasswordReset,
   loginAccount,
   registerAccount,
   requestPasswordReset,
+  requestRegisterCode,
 } from '../../rtc/authApi';
 import type { ThemeMode } from '../../theme/themeStore';
 
@@ -27,12 +28,14 @@ interface AuthViewProps {
   clientName: string;
   themeMode: ThemeMode;
   noticeMessage?: string | null;
-  onResetSignalingUrl?: () => void;
+  deviceInfo?: ClientDeviceInfo;
   onToggleThemeMode: () => void;
   onAuthenticated: (session: AuthSession) => void;
 }
 
 type AuthMode = 'login' | 'register' | 'reset';
+type CodeMode = Exclude<AuthMode, 'login'>;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** 呈现账号认证与找回密码表单，将成功的登录会话交给父组件。 */
 export const AuthView: React.FC<AuthViewProps> = ({
@@ -41,7 +44,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   clientName,
   themeMode,
   noticeMessage,
-  onResetSignalingUrl,
+  deviceInfo,
   onToggleThemeMode,
   onAuthenticated,
 }) => {
@@ -50,57 +53,69 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [resetCode, setResetCode] = useState('');
+  const [registerCode, setRegisterCode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [sendingCode, setSendingCode] = useState(false);
-  const [cooldownSecs, setCooldownSecs] = useState(0);
+  const [sendingCode, setSendingCode] = useState<CodeMode | null>(null);
+  const [cooldowns, setCooldowns] = useState({ register: 0, reset: 0 });
+  const modeVersion = useRef(0);
+  const cooldownActive = cooldowns.register > 0 || cooldowns.reset > 0;
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [networkFailure, setNetworkFailure] = useState(false);
 
   useEffect(() => {
-    if (cooldownSecs <= 0) return undefined;
+    if (!cooldownActive) return;
     const timer = window.setInterval(() => {
-      setCooldownSecs((prev) => (prev <= 1 ? 0 : prev - 1));
+      setCooldowns((prev) => ({
+        register: Math.max(0, prev.register - 1),
+        reset: Math.max(0, prev.reset - 1),
+      }));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [cooldownSecs]);
+  }, [cooldownActive]);
 
   const switchMode = (nextMode: AuthMode) => {
+    if (submitting || nextMode === mode) return;
+    modeVersion.current += 1;
     setMode(nextMode);
     setError(null);
     setNetworkFailure(false);
-    if (nextMode !== 'login') {
-      setSuccessMessage(null);
-    }
+    setSuccessMessage(null);
     if (nextMode === 'reset') {
       setPassword('');
       setConfirmPassword('');
       setResetCode('');
     }
+    if (nextMode === 'register') setRegisterCode('');
   };
 
-  /** 发送 6 位邮箱重置验证码并启动冷却倒计时。 */
-  const handleSendResetCode = async () => {
+  /** 发送 6 位邮箱验证码，根据用途分别计算冷却时间和显示提示。 */
+  const sendEmailCode = async (codeMode: CodeMode) => {
+    if (sendingCode || cooldowns[codeMode] > 0) return;
     const cleanEmail = email.trim();
-    if (!cleanEmail.includes('@')) {
-      setNetworkFailure(false);
-      setSuccessMessage(null);
-      setError(COPY.auth.resetEmailRequired);
+    const isRegister = codeMode === 'register';
+    setNetworkFailure(false);
+    setSuccessMessage(null);
+    if (isRegister ? !EMAIL_PATTERN.test(cleanEmail) : !cleanEmail.includes('@')) {
+      setError(isRegister ? COPY.auth.registerEmailRequired : COPY.auth.resetEmailRequired);
       return;
     }
     setError(null);
-    setSuccessMessage(null);
-    setNetworkFailure(false);
-    setSendingCode(true);
+    setSendingCode(codeMode);
+    const version = modeVersion.current;
     try {
       const apiBase = resolveApiBaseUrl(signalingUrl);
-      const res = await requestPasswordReset(apiBase, cleanEmail);
+      const requestCode = isRegister ? requestRegisterCode : requestPasswordReset;
+      const res = await requestCode(apiBase, cleanEmail);
       const mins = Math.max(1, Math.round(res.expiresInSecs / 60));
-      setCooldownSecs(Math.max(1, res.cooldownSecs));
-      setSuccessMessage(COPY.auth.resetCodeSentNotice(mins));
+      setCooldowns((prev) => ({ ...prev, [codeMode]: Math.max(isRegister ? 60 : 1, res.cooldownSecs) }));
+      if (version === modeVersion.current) {
+        setSuccessMessage(isRegister ? COPY.auth.registerCodeSentNotice(mins) : COPY.auth.resetCodeSentNotice(mins));
+      }
     } catch (err) {
+      if (version !== modeVersion.current) return;
       if (err instanceof AuthApiError) {
         setNetworkFailure(err.code === 'network');
         setError(err.message);
@@ -109,13 +124,17 @@ export const AuthView: React.FC<AuthViewProps> = ({
         setError(COPY.auth.networkError);
       }
     } finally {
-      setSendingCode(false);
+      setSendingCode(null);
     }
   };
+
+  const handleSendRegisterCode = () => sendEmailCode('register');
+  const handleSendResetCode = () => sendEmailCode('reset');
 
   /** 校验表单并调用登录、注册或密码重置接口，分别提示业务错误与网络异常。 */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     const cleanEmail = email.trim();
 
     if (mode === 'reset') {
@@ -154,7 +173,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
         setPassword('');
         setConfirmPassword('');
         setResetCode('');
-        setCooldownSecs(0);
+        setCooldowns((prev) => ({ ...prev, reset: 0 }));
         setMode('login');
         setSuccessMessage(COPY.auth.resetSuccessNotice);
       } catch (err) {
@@ -171,6 +190,19 @@ export const AuthView: React.FC<AuthViewProps> = ({
       return;
     }
 
+    const cleanCode = registerCode.trim();
+    if (mode === 'register') {
+      if (!EMAIL_PATTERN.test(cleanEmail)) {
+        setNetworkFailure(false);
+        setError(COPY.auth.registerEmailRequired);
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanCode)) {
+        setNetworkFailure(false);
+        setError(COPY.auth.registerCodeRequired);
+        return;
+      }
+    }
     if (!cleanEmail.includes('@') || password.length < 8) {
       setNetworkFailure(false);
       setError(COPY.auth.invalidEmailOrPass);
@@ -188,11 +220,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
               email: cleanEmail,
               password,
               displayName,
+              code: cleanCode,
+              device: deviceInfo,
             })
           : await loginAccount(apiBase, {
               email: cleanEmail,
               password,
               clientLabel: clientName,
+              device: deviceInfo,
             });
       onAuthenticated(session);
     } catch (err) {
@@ -211,7 +246,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const themeLabel =
     themeMode === 'dark' ? COPY.nav.quickThemeToLight : COPY.nav.quickThemeToDark;
 
-  const alertText = error || successMessage || noticeMessage;
+  const alertText = error && networkFailure && !isCustomSignalingUrl
+    ? COPY.auth.networkError
+    : error || successMessage || noticeMessage;
+  const cooldownSecs = mode === 'login' ? 0 : cooldowns[mode];
+  const codeInputId = mode === 'register' ? 'auth-register-code' : 'auth-reset-code';
   const alertTone = error ? 'danger' : successMessage ? 'ok' : 'warn';
 
   return (
@@ -291,20 +330,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
             data-testid="auth-alert"
           >
             <span>{alertText}</span>
-            {error && networkFailure && isCustomSignalingUrl && onResetSignalingUrl && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                style={{ marginLeft: 'auto', flexShrink: 0 }}
-                onClick={() => {
-                  onResetSignalingUrl();
-                  setError(null);
-                  setNetworkFailure(false);
-                }}
-              >
-                {COPY.auth.resetDefaultServer}
-              </button>
-            )}
           </div>
         )}
 
@@ -326,40 +351,44 @@ export const AuthView: React.FC<AuthViewProps> = ({
             />
           </div>
 
-          {mode === 'reset' && (
+          {mode !== 'login' && (
             <div className="view-enter">
-              <label className="field-label" htmlFor="auth-reset-code">
-                {COPY.auth.resetCodeLabel}
+              <label className="field-label" htmlFor={codeInputId}>
+                {mode === 'register' ? COPY.auth.registerCodeLabel : COPY.auth.resetCodeLabel}
               </label>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
-                  id="auth-reset-code"
+                  id={codeInputId}
                   type="text"
                   inputMode="numeric"
                   maxLength={6}
                   className="input mono"
                   style={{ flex: 1 }}
-                  value={resetCode}
-                  onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder={COPY.auth.resetCodePlaceholder}
+                  value={mode === 'register' ? registerCode : resetCode}
+                  onChange={(e) => {
+                    const code = e.target.value.replace(/\D/g, '').slice(0, 6);
+                    if (mode === 'register') setRegisterCode(code);
+                    else setResetCode(code);
+                  }}
+                  placeholder={mode === 'register' ? COPY.auth.registerCodePlaceholder : COPY.auth.resetCodePlaceholder}
                   autoComplete="one-time-code"
-                  data-testid="auth-reset-code-input"
+                  data-testid={mode === 'register' ? 'auth-register-code-input' : 'auth-reset-code-input'}
                 />
                 <button
                   type="button"
                   className="btn"
                   style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
-                  disabled={sendingCode || cooldownSecs > 0}
-                  onClick={handleSendResetCode}
-                  data-testid="auth-send-code-btn"
+                  disabled={sendingCode !== null || cooldownSecs > 0}
+                  onClick={mode === 'register' ? handleSendRegisterCode : handleSendResetCode}
+                  data-testid={mode === 'register' ? 'auth-send-register-code-btn' : 'auth-send-code-btn'}
                 >
                   <Mail size={15} />
                   <span>
-                    {sendingCode
+                    {sendingCode === mode
                       ? COPY.auth.sendingResetCode
                       : cooldownSecs > 0
                         ? COPY.auth.resendCodeCountdown(cooldownSecs)
-                        : COPY.auth.sendResetCode}
+                        : mode === 'register' ? COPY.auth.sendRegisterCode : COPY.auth.sendResetCode}
                   </span>
                 </button>
               </div>

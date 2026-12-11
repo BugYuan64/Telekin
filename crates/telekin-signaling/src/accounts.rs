@@ -21,8 +21,9 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use telekin_protocol::{
-    AuthValidationError, ErrorCode, HostCapabilities, MonitorInfo, UserProfile, hash_token_digest,
-    validate_email, validate_host_id, validate_password,
+    AuthValidationError, ClientDeviceInfo, DeviceKind, DeviceOs, ErrorCode, HostCapabilities,
+    MonitorInfo, UserProfile, hash_token_digest, validate_email, validate_host_id,
+    validate_password,
 };
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -81,17 +82,35 @@ pub struct BoundDeviceRecord {
     pub last_seen_ms: u64,
 }
 
+/// 持久化账号绑定的控制端设备记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundClientDeviceRecord {
+    pub user_id: String,
+    pub device_id: String,
+    pub display_name: String,
+    pub device_kind: DeviceKind,
+    pub os: DeviceOs,
+    pub linked_host_id: Option<String>,
+    pub bound_at_ms: u64,
+    pub last_seen_ms: u64,
+}
+
+/// 注册验证码有效期（秒）：10 分钟。
+pub const REGISTER_CODE_TTL_SECS: u64 = 600;
+/// 同一邮箱两次发送注册验证码的最小冷却间隔（秒）。
+pub const REGISTER_CODE_COOLDOWN_SECS: u64 = 60;
+
 /// 密码重置验证码有效期（秒）：10 分钟。
 pub const PASSWORD_RESET_TTL_SECS: u64 = 600;
 /// 同一邮箱两次发送验证码的最小冷却间隔（秒）。
 pub const PASSWORD_RESET_COOLDOWN_SECS: u64 = 60;
 /// 单个验证码允许的最大错误尝试次数。
-const PASSWORD_RESET_MAX_ATTEMPTS: u32 = 5;
+pub(crate) const VERIFICATION_MAX_ATTEMPTS: u32 = 5;
 /// 同一邮箱在 15 分钟滑动窗口内最多请求的验证码次数。
-const PASSWORD_RESET_MAX_REQUESTS_PER_WINDOW: usize = 5;
-const PASSWORD_RESET_WINDOW_SECS: u64 = 900;
+const VERIFICATION_MAX_REQUESTS_PER_WINDOW: usize = 5;
+const VERIFICATION_WINDOW_SECS: u64 = 900;
 
-/// 持久化密码重置验证码记录（仅存 SHA-256 摘要，不存明文验证码）。
+/// 持久化邮箱验证码记录（仅存 SHA-256 摘要，不存明文验证码）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PasswordResetRecord {
     pub(crate) code_digest: String,
@@ -109,6 +128,10 @@ pub(crate) struct StoreSnapshot {
     pub(crate) devices: HashMap<String, BoundDeviceRecord>,
     #[serde(default)]
     pub(crate) password_resets: HashMap<String, PasswordResetRecord>,
+    #[serde(default)]
+    pub(crate) register_codes: HashMap<String, PasswordResetRecord>,
+    #[serde(default)]
+    pub(crate) client_devices: HashMap<String, BoundClientDeviceRecord>,
 }
 
 #[derive(Clone)]
@@ -120,7 +143,7 @@ enum StorageBackend {
     Postgres(PgStore),
 }
 
-/// 共享账号、令牌摘要、失败限流计数、密码重置码和绑定设备状态的仓储。
+/// 共享账号、令牌摘要、邮箱验证码、限流计数和绑定设备状态的仓储。
 #[derive(Clone)]
 pub struct AccountStore {
     backend: StorageBackend,
@@ -129,6 +152,7 @@ pub struct AccountStore {
     token_ttl_ms: u64,
     login_failures: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
     reset_requests: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
+    register_code_requests: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
 }
 
 impl AccountStore {
@@ -151,6 +175,7 @@ impl AccountStore {
             token_ttl_ms: token_ttl_days.max(1) * 24 * 60 * 60 * 1000,
             login_failures: Arc::new(RwLock::new(HashMap::new())),
             reset_requests: Arc::new(RwLock::new(HashMap::new())),
+            register_code_requests: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -184,10 +209,16 @@ impl AccountStore {
                 token_ttl_ms: token_ttl_days.max(1) * 24 * 60 * 60 * 1000,
                 login_failures: Arc::new(RwLock::new(HashMap::new())),
                 reset_requests: Arc::new(RwLock::new(HashMap::new())),
+                register_code_requests: Arc::new(RwLock::new(HashMap::new())),
             });
         }
 
-        Self::open(data_dir, auth_max_failures, auth_window_secs, token_ttl_days)
+        Self::open(
+            data_dir,
+            auth_max_failures,
+            auth_window_secs,
+            token_ttl_days,
+        )
     }
 
     /// 返回当前生效的持久化后端名称（`postgres` / `json` / `memory`）。
@@ -215,6 +246,92 @@ impl AccountStore {
         let normalized_email = validate_email(email).map_err(map_validation_error)?;
         validate_password(password).map_err(map_validation_error)?;
 
+        self.create_account(normalized_email, password, display_name, token_label, None)
+            .await
+    }
+
+    /// 校验一次性注册验证码后创建账号及首条会话令牌。
+    pub async fn register_with_verification(
+        &self,
+        email: &str,
+        password: &str,
+        display_name: Option<&str>,
+        code: &str,
+        token_label: &str,
+    ) -> Result<(UserProfile, String), (ErrorCode, String)> {
+        let email = validate_email(email).map_err(map_validation_error)?;
+        validate_password(password).map_err(map_validation_error)?;
+        let code = code.trim();
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err((
+                ErrorCode::InvalidPayload,
+                "请输入 6 位数字注册验证码".to_string(),
+            ));
+        }
+
+        let digest = hash_register_code(&email, code);
+        let record = match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let mut guard = snapshot.write().await;
+                let record = guard
+                    .register_codes
+                    .get_mut(&email)
+                    .ok_or_else(register_code_expired)?;
+                let original = record.clone();
+                let error = if !register_code_is_valid(record, now_unix_ms()) {
+                    guard.register_codes.remove(&email);
+                    Some(register_code_expired())
+                } else if !constant_time_eq_hex(&record.code_digest, &digest) {
+                    record.attempts += 1;
+                    Some(register_code_incorrect())
+                } else {
+                    None
+                };
+                if let Some(error) = error {
+                    if let Err(err) = persist_json_locked(file_path.as_deref(), &guard) {
+                        guard.register_codes.insert(email, original);
+                        return Err(err);
+                    }
+                    return Err(error);
+                }
+                original
+            }
+            StorageBackend::Postgres(pg) => {
+                let record = pg
+                    .get_register_code(&email)
+                    .await?
+                    .ok_or_else(register_code_expired)?;
+                if !register_code_is_valid(&record, now_unix_ms()) {
+                    pg.delete_register_code(
+                        &email,
+                        Some(&record.code_digest),
+                        Some(record.created_at_ms),
+                    )
+                    .await?;
+                    return Err(register_code_expired());
+                }
+                if !constant_time_eq_hex(&record.code_digest, &digest) {
+                    pg.increment_register_code_attempts(&email, &record).await?;
+                    return Err(register_code_incorrect());
+                }
+                record
+            }
+        };
+        self.create_account(email, password, display_name, token_label, Some(&record))
+            .await
+    }
+
+    async fn create_account(
+        &self,
+        normalized_email: String,
+        password: &str,
+        display_name: Option<&str>,
+        token_label: &str,
+        verified_code: Option<&PasswordResetRecord>,
+    ) -> Result<(UserProfile, String), (ErrorCode, String)> {
         let password_hash = hash_password_argon2(password)?;
         let raw_token = generate_random_token();
         let token_digest = hash_token_digest(&raw_token);
@@ -250,15 +367,38 @@ impl AccountStore {
                         "该邮箱已注册，请直接登录".to_string(),
                     ));
                 }
+                let consumed_code = if let Some(verified) = verified_code {
+                    let current = guard
+                        .register_codes
+                        .get(&normalized_email)
+                        .ok_or_else(register_code_expired)?;
+                    if !register_code_is_valid(current, now_unix_ms())
+                        || current.created_at_ms != verified.created_at_ms
+                        || !constant_time_eq_hex(&current.code_digest, &verified.code_digest)
+                    {
+                        return Err(register_code_expired());
+                    }
+                    guard.register_codes.remove(&normalized_email)
+                } else {
+                    None
+                };
                 guard
                     .email_to_user
                     .insert(normalized_email.clone(), user_id.clone());
-                guard.users.insert(user_id, user);
-                guard.tokens.insert(token_digest, stored_token);
-                persist_json_locked(file_path.as_deref(), &guard)?;
+                guard.users.insert(user_id.clone(), user);
+                guard.tokens.insert(token_digest.clone(), stored_token);
+                if let Err(err) = persist_json_locked(file_path.as_deref(), &guard) {
+                    guard.email_to_user.remove(&normalized_email);
+                    guard.users.remove(&user_id);
+                    guard.tokens.remove(&token_digest);
+                    if let Some(record) = consumed_code {
+                        guard.register_codes.insert(normalized_email, record);
+                    }
+                    return Err(err);
+                }
             }
             StorageBackend::Postgres(pg) => {
-                pg.insert_user_with_token(&user, &token_digest, &stored_token)
+                pg.insert_user_with_token(&user, &token_digest, &stored_token, verified_code)
                     .await?;
             }
         }
@@ -379,13 +519,7 @@ impl AccountStore {
     ) -> Result<(UserProfile, String), (ErrorCode, String)> {
         if register_if_missing {
             let normalized = validate_email(email).map_err(map_validation_error)?;
-            let exists = match &self.backend {
-                StorageBackend::Json { snapshot, .. } => {
-                    snapshot.read().await.email_to_user.contains_key(&normalized)
-                }
-                StorageBackend::Postgres(pg) => pg.email_exists(&normalized).await?,
-            };
-            if !exists {
+            if !self.email_exists(&normalized).await? {
                 return self.register(email, password, None, token_label).await;
             }
         }
@@ -409,7 +543,10 @@ impl AccountStore {
                 if token_rec.expires_at_ms <= now_ms {
                     return None;
                 }
-                guard.users.get(&token_rec.user_id).map(StoredUser::to_profile)
+                guard
+                    .users
+                    .get(&token_rec.user_id)
+                    .map(StoredUser::to_profile)
             }
             StorageBackend::Postgres(pg) => pg.verify_token(&digest, now_ms).await,
         }
@@ -478,15 +615,8 @@ impl AccountStore {
                 Ok(record)
             }
             StorageBackend::Postgres(pg) => {
-                pg.upsert_bound_device(
-                    user_id,
-                    host_id,
-                    &safe_name,
-                    monitors,
-                    capabilities,
-                    now_ms,
-                )
-                .await
+                pg.upsert_bound_device(user_id, host_id, &safe_name, monitors, capabilities, now_ms)
+                    .await
             }
         }
     }
@@ -533,6 +663,201 @@ impl AccountStore {
         }
     }
 
+    /// 绑定或更新控制端设备，保留首次绑定时间。
+    pub async fn bind_or_update_client_device(
+        &self,
+        user_id: &str,
+        info: &ClientDeviceInfo,
+    ) -> Result<BoundClientDeviceRecord, (ErrorCode, String)> {
+        validate_host_id(&info.device_id).map_err(map_validation_error)?;
+        let now_ms = now_unix_ms();
+        let display_name = info.display_name.trim();
+        let mut record = BoundClientDeviceRecord {
+            user_id: user_id.to_string(),
+            device_id: info.device_id.clone(),
+            display_name: if display_name.is_empty() {
+                info.device_id.clone()
+            } else {
+                display_name.chars().take(64).collect()
+            },
+            device_kind: info.device_kind,
+            os: info.os,
+            linked_host_id: info.linked_host_id.clone(),
+            bound_at_ms: now_ms,
+            last_seen_ms: now_ms,
+        };
+        match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let key = device_storage_key(user_id, &info.device_id);
+                let mut guard = snapshot.write().await;
+                if let Some(prior) = guard.client_devices.get(&key) {
+                    record.bound_at_ms = prior.bound_at_ms;
+                    record.last_seen_ms = record.last_seen_ms.max(prior.last_seen_ms);
+                }
+                let prior = guard.client_devices.insert(key.clone(), record.clone());
+                if let Err(err) = persist_json_locked(file_path.as_deref(), &guard) {
+                    guard.client_devices.remove(&key);
+                    if let Some(prior) = prior {
+                        guard.client_devices.insert(key, prior);
+                    }
+                    return Err(err);
+                }
+                Ok(record)
+            }
+            StorageBackend::Postgres(pg) => pg.upsert_client_device(record).await,
+        }
+    }
+
+    /// 列出指定账号的已绑定控制端设备。
+    pub async fn list_user_client_devices(&self, user_id: &str) -> Vec<BoundClientDeviceRecord> {
+        match &self.backend {
+            StorageBackend::Json { snapshot, .. } => snapshot
+                .read()
+                .await
+                .client_devices
+                .values()
+                .filter(|dev| dev.user_id == user_id)
+                .cloned()
+                .collect(),
+            StorageBackend::Postgres(pg) => pg.list_user_client_devices(user_id).await,
+        }
+    }
+
+    /// 解绑指定账号的控制端设备，返回绑定是否存在。
+    pub async fn unbind_client_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool, (ErrorCode, String)> {
+        match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let key = device_storage_key(user_id, device_id);
+                let mut guard = snapshot.write().await;
+                let Some(record) = guard.client_devices.remove(&key) else {
+                    return Ok(false);
+                };
+                if let Err(err) = persist_json_locked(file_path.as_deref(), &guard) {
+                    guard.client_devices.insert(key, record);
+                    return Err(err);
+                }
+                Ok(true)
+            }
+            StorageBackend::Postgres(pg) => pg.delete_client_device(user_id, device_id).await,
+        }
+    }
+
+    async fn email_exists(&self, normalized_email: &str) -> Result<bool, (ErrorCode, String)> {
+        match &self.backend {
+            StorageBackend::Json { snapshot, .. } => Ok(snapshot
+                .read()
+                .await
+                .email_to_user
+                .contains_key(normalized_email)),
+            StorageBackend::Postgres(pg) => pg.email_exists(normalized_email).await,
+        }
+    }
+
+    /// 为尚未注册的邮箱签发 6 位注册验证码，仅持久化验证码摘要。
+    pub async fn prepare_register_verification(
+        &self,
+        email: &str,
+    ) -> Result<(String, String), (ErrorCode, String)> {
+        let normalized = validate_email(email).map_err(map_validation_error)?;
+        if self.email_exists(&normalized).await? {
+            return Err((
+                ErrorCode::EmailAlreadyExists,
+                "该邮箱已注册，请直接登录".to_string(),
+            ));
+        }
+
+        let mut requests = self.register_code_requests.write().await;
+        let history = requests.entry(normalized.clone()).or_default();
+        let now = Instant::now();
+        check_verification_request_limit(history, now, REGISTER_CODE_COOLDOWN_SECS)?;
+        let code = generate_six_digit_code();
+        let now_ms = now_unix_ms();
+        let record = PasswordResetRecord {
+            code_digest: hash_register_code(&normalized, &code),
+            attempts: 0,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + REGISTER_CODE_TTL_SECS * 1000,
+        };
+        match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let mut guard = snapshot.write().await;
+                if guard.email_to_user.contains_key(&normalized) {
+                    return Err((
+                        ErrorCode::EmailAlreadyExists,
+                        "该邮箱已注册，请直接登录".to_string(),
+                    ));
+                }
+                let prior = guard.register_codes.insert(normalized.clone(), record);
+                if let Err(err) = persist_json_locked(file_path.as_deref(), &guard) {
+                    guard.register_codes.remove(&normalized);
+                    if let Some(prior) = prior {
+                        guard.register_codes.insert(normalized, prior);
+                    }
+                    return Err(err);
+                }
+            }
+            StorageBackend::Postgres(pg) => pg.upsert_register_code(&normalized, &record).await?,
+        }
+        history.push_back(now);
+        Ok((normalized, code))
+    }
+
+    /// 回滚注册验证码和冷却计时，使邮件发送失败后能够立即重试。
+    pub async fn rollback_register_verification(&self, normalized_email: &str) {
+        self.rollback_register_code(normalized_email, None).await;
+    }
+
+    /// 仅回滚本次发送失败的验证码，避免清理较新的验证码。
+    pub(crate) async fn rollback_failed_register_email(&self, email: &str, code: &str) {
+        let digest = hash_register_code(email, code);
+        self.rollback_register_code(email, Some(&digest)).await;
+    }
+
+    async fn rollback_register_code(&self, email: &str, digest: Option<&str>) {
+        let mut requests = self.register_code_requests.write().await;
+        let removed = match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let mut guard = snapshot.write().await;
+                let matches = guard.register_codes.get(email).is_some_and(|record| {
+                    digest.is_none_or(|hash| constant_time_eq_hex(&record.code_digest, hash))
+                });
+                if matches {
+                    let prior = guard.register_codes.remove(email).expect("checked code");
+                    if persist_json_locked(file_path.as_deref(), &guard).is_err() {
+                        guard.register_codes.insert(email.to_string(), prior);
+                        return;
+                    }
+                }
+                matches
+            }
+            StorageBackend::Postgres(pg) => pg
+                .delete_register_code(email, digest, None)
+                .await
+                .unwrap_or(false),
+        };
+        if (removed || digest.is_none())
+            && let Some(history) = requests.get_mut(email)
+        {
+            history.pop_back();
+        }
+    }
+
     async fn record_login_failure(&self, normalized_email: &str) {
         let mut failures_map = self.login_failures.write().await;
         failures_map
@@ -549,45 +874,14 @@ impl AccountStore {
     ) -> Result<Option<(String, String)>, (ErrorCode, String)> {
         let normalized = validate_email(email).map_err(map_validation_error)?;
         let now = Instant::now();
-        let window = Duration::from_secs(PASSWORD_RESET_WINDOW_SECS);
-        let cooldown = Duration::from_secs(PASSWORD_RESET_COOLDOWN_SECS);
-
         {
             let mut req_map = self.reset_requests.write().await;
             let history = req_map.entry(normalized.clone()).or_default();
-            while history
-                .front()
-                .is_some_and(|ts| now.duration_since(*ts) >= window)
-            {
-                history.pop_front();
-            }
-            if let Some(last) = history.back()
-                && now.duration_since(*last) < cooldown
-            {
-                let wait = cooldown
-                    .saturating_sub(now.duration_since(*last))
-                    .as_secs()
-                    .max(1);
-                return Err((
-                    ErrorCode::RateLimited,
-                    format!("验证码发送过于频繁，请 {wait} 秒后再试"),
-                ));
-            }
-            if history.len() >= PASSWORD_RESET_MAX_REQUESTS_PER_WINDOW {
-                return Err((
-                    ErrorCode::RateLimited,
-                    "请求验证码次数过多，请 15 分钟后再试".to_string(),
-                ));
-            }
+            check_verification_request_limit(history, now, PASSWORD_RESET_COOLDOWN_SECS)?;
             history.push_back(now);
         }
 
-        let exists = match &self.backend {
-            StorageBackend::Json { snapshot, .. } => {
-                snapshot.read().await.email_to_user.contains_key(&normalized)
-            }
-            StorageBackend::Postgres(pg) => pg.email_exists(&normalized).await?,
-        };
+        let exists = self.email_exists(&normalized).await?;
         if !exists {
             return Ok(None);
         }
@@ -662,9 +956,12 @@ impl AccountStore {
 
         let now_ms = now_unix_ms();
         let existing = match &self.backend {
-            StorageBackend::Json { snapshot, .. } => {
-                snapshot.read().await.password_resets.get(&normalized).cloned()
-            }
+            StorageBackend::Json { snapshot, .. } => snapshot
+                .read()
+                .await
+                .password_resets
+                .get(&normalized)
+                .cloned(),
             StorageBackend::Postgres(pg) => pg.get_password_reset(&normalized).await?,
         };
 
@@ -675,7 +972,7 @@ impl AccountStore {
             ));
         };
 
-        if rec.expires_at_ms <= now_ms || rec.attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+        if rec.expires_at_ms <= now_ms || rec.attempts >= VERIFICATION_MAX_ATTEMPTS {
             match &self.backend {
                 StorageBackend::Json {
                     file_path,
@@ -706,14 +1003,14 @@ impl AccountStore {
                     let mut guard = snapshot.write().await;
                     if let Some(entry) = guard.password_resets.get_mut(&normalized) {
                         entry.attempts += 1;
-                        if entry.attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+                        if entry.attempts >= VERIFICATION_MAX_ATTEMPTS {
                             guard.password_resets.remove(&normalized);
                         }
                         let _ = persist_json_locked(file_path.as_deref(), &guard);
                     }
                 }
                 StorageBackend::Postgres(pg) => {
-                    pg.increment_password_reset_attempts(&normalized, PASSWORD_RESET_MAX_ATTEMPTS)
+                    pg.increment_password_reset_attempts(&normalized, VERIFICATION_MAX_ATTEMPTS)
                         .await?;
                 }
             }
@@ -734,12 +1031,18 @@ impl AccountStore {
             } => {
                 let mut guard = snapshot.write().await;
                 let Some(uid) = guard.email_to_user.get(&normalized).cloned() else {
-                    return Err((ErrorCode::AuthFailed, "账号不存在或验证码已失效".to_string()));
+                    return Err((
+                        ErrorCode::AuthFailed,
+                        "账号不存在或验证码已失效".to_string(),
+                    ));
                 };
                 if let Some(user) = guard.users.get_mut(&uid) {
                     user.password_hash = new_hash;
                 } else {
-                    return Err((ErrorCode::AuthFailed, "账号不存在或验证码已失效".to_string()));
+                    return Err((
+                        ErrorCode::AuthFailed,
+                        "账号不存在或验证码已失效".to_string(),
+                    ));
                 }
                 guard.tokens.retain(|_, tok| tok.user_id != uid);
                 guard.password_resets.remove(&normalized);
@@ -763,10 +1066,66 @@ impl AccountStore {
     }
 }
 
+/// 校验同一邮箱的发送冷却和滑动窗口。
+fn check_verification_request_limit(
+    history: &mut VecDeque<Instant>,
+    now: Instant,
+    cooldown_secs: u64,
+) -> Result<(), (ErrorCode, String)> {
+    let window = Duration::from_secs(VERIFICATION_WINDOW_SECS);
+    let cooldown = Duration::from_secs(cooldown_secs);
+    while history
+        .front()
+        .is_some_and(|ts| now.duration_since(*ts) >= window)
+    {
+        history.pop_front();
+    }
+    if let Some(last) = history.back()
+        && now.duration_since(*last) < cooldown
+    {
+        let wait = cooldown
+            .saturating_sub(now.duration_since(*last))
+            .as_secs()
+            .max(1);
+        return Err((
+            ErrorCode::RateLimited,
+            format!("验证码发送过于频繁，请 {wait} 秒后再试"),
+        ));
+    }
+    if history.len() >= VERIFICATION_MAX_REQUESTS_PER_WINDOW {
+        return Err((
+            ErrorCode::RateLimited,
+            "请求验证码次数过多，请 15 分钟后再试".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn hash_register_code(email: &str, code: &str) -> String {
+    hash_token_digest(&format!("register:{email}:{code}"))
+}
+
+fn register_code_is_valid(record: &PasswordResetRecord, now_ms: u64) -> bool {
+    record.expires_at_ms > now_ms && record.attempts < VERIFICATION_MAX_ATTEMPTS
+}
+
+pub(crate) fn register_code_expired() -> (ErrorCode, String) {
+    (
+        ErrorCode::AuthFailed,
+        "注册验证码已过期或错误次数过多，请重新获取".to_string(),
+    )
+}
+
+fn register_code_incorrect() -> (ErrorCode, String) {
+    (
+        ErrorCode::AuthFailed,
+        "注册验证码不正确，请检查后重试".to_string(),
+    )
+}
+
 fn load_json_snapshot(data_dir: Option<&Path>) -> Result<(Option<PathBuf>, StoreSnapshot), String> {
     if let Some(dir) = data_dir {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("创建数据目录 {} 失败: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| format!("创建数据目录 {} 失败: {e}", dir.display()))?;
         let path = dir.join("accounts.json");
         let loaded = if path.exists() {
             let raw = fs::read_to_string(&path)
@@ -803,11 +1162,20 @@ fn persist_json_locked(
     let bytes = serde_json::to_vec_pretty(snapshot)
         .map_err(|e| (ErrorCode::InternalError, format!("序列化账号数据失败: {e}")))?;
     let tmp_path = path.with_extension("json.tmp");
-    let mut file = File::create(&tmp_path)
-        .map_err(|e| (ErrorCode::InternalError, format!("写入临时账号文件失败: {e}")))?;
+    let mut file = File::create(&tmp_path).map_err(|e| {
+        (
+            ErrorCode::InternalError,
+            format!("写入临时账号文件失败: {e}"),
+        )
+    })?;
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
-        .map_err(|e| (ErrorCode::InternalError, format!("同步账号数据到磁盘失败: {e}")))?;
+        .map_err(|e| {
+            (
+                ErrorCode::InternalError,
+                format!("同步账号数据到磁盘失败: {e}"),
+            )
+        })?;
 
     #[cfg(unix)]
     {
@@ -815,8 +1183,12 @@ fn persist_json_locked(
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
 
-    fs::rename(&tmp_path, path)
-        .map_err(|e| (ErrorCode::InternalError, format!("原子替换账号文件失败: {e}")))?;
+    fs::rename(&tmp_path, path).map_err(|e| {
+        (
+            ErrorCode::InternalError,
+            format!("原子替换账号文件失败: {e}"),
+        )
+    })?;
     Ok(())
 }
 

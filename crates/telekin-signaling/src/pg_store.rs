@@ -3,7 +3,7 @@
 //! 职责：
 //! - 使用纯 Rust `tokio-postgres` + `deadpool-postgres`（无 C/OpenSSL 依赖，兼容静态 musl 交叉编译）
 //!   连接复用的 PostgreSQL 实例；
-//! - 启动时幂等创建 `telekin_users`、`telekin_tokens` 与 `telekin_bound_devices` 三张表；
+//! - 启动时幂等创建账号、令牌、设备绑定和验证码表；
 //! - 若数据库尚为空且存在历史 `accounts.json` 快照，在单事务内自动迁移现有账号、令牌与绑定设备；
 //! - 提供原子化账号注册、令牌校验/清理/吊销与按 `(user_id, host_id)` 隔离的设备读写操作。
 
@@ -16,8 +16,10 @@ use tokio_postgres::{Config as PgConfig, NoTls};
 use tracing::{error, info};
 
 use crate::accounts::{
-    BoundDeviceRecord, PasswordResetRecord, StoreSnapshot, StoredToken, StoredUser,
+    BoundClientDeviceRecord, BoundDeviceRecord, PasswordResetRecord, StoreSnapshot, StoredToken,
+    StoredUser, VERIFICATION_MAX_ATTEMPTS, register_code_expired,
 };
+use crate::now_unix_ms;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS telekin_users (
@@ -56,6 +58,26 @@ CREATE TABLE IF NOT EXISTS telekin_password_resets (
     attempts      INTEGER NOT NULL DEFAULT 0,
     created_at_ms BIGINT NOT NULL,
     expires_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telekin_register_codes (
+    email         TEXT PRIMARY KEY,
+    code_digest   TEXT NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telekin_client_devices (
+    user_id        TEXT NOT NULL REFERENCES telekin_users(user_id) ON DELETE CASCADE,
+    device_id      TEXT NOT NULL,
+    display_name   TEXT NOT NULL,
+    device_kind    TEXT NOT NULL,
+    os             TEXT NOT NULL,
+    linked_host_id TEXT,
+    bound_at_ms    BIGINT NOT NULL,
+    last_seen_ms   BIGINT NOT NULL,
+    PRIMARY KEY (user_id, device_id)
 );
 "#;
 
@@ -96,7 +118,12 @@ impl PgStore {
         &self,
         snapshot: &StoreSnapshot,
     ) -> Result<(usize, usize, usize), String> {
-        if snapshot.users.is_empty() && snapshot.tokens.is_empty() && snapshot.devices.is_empty() {
+        if snapshot.users.is_empty()
+            && snapshot.tokens.is_empty()
+            && snapshot.devices.is_empty()
+            && snapshot.client_devices.is_empty()
+            && snapshot.register_codes.is_empty()
+        {
             return Ok((0, 0, 0));
         }
 
@@ -198,25 +225,51 @@ impl PgStore {
             }
         }
 
+        for device in snapshot.client_devices.values() {
+            if snapshot.users.contains_key(&device.user_id) {
+                write_client_device(&tx, device)
+                    .await
+                    .map_err(|e| format!("迁移控制端设备 {} 失败: {e:?}", device.device_id))?;
+            }
+        }
+        let now_ms = now_unix_ms();
+        for (email, record) in &snapshot.register_codes {
+            if record.expires_at_ms > now_ms && !snapshot.email_to_user.contains_key(email) {
+                tx.execute(
+                    "INSERT INTO telekin_register_codes
+                        (email, code_digest, attempts, created_at_ms, expires_at_ms)
+                     VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                    &[
+                        email,
+                        &record.code_digest,
+                        &(record.attempts as i32),
+                        &(record.created_at_ms as i64),
+                        &(record.expires_at_ms as i64),
+                    ],
+                )
+                .await
+                .map_err(|e| format!("迁移注册验证码失败: {e}"))?;
+            }
+        }
+
         tx.commit()
             .await
             .map_err(|e| format!("提交 accounts.json 迁移事务失败: {e}"))?;
 
         info!(
             imported_users,
-            imported_tokens,
-            imported_devices,
-            "已自动将历史 accounts.json 数据导入 PostgreSQL"
+            imported_tokens, imported_devices, "已自动将历史 accounts.json 数据导入 PostgreSQL"
         );
         Ok((imported_users, imported_tokens, imported_devices))
     }
 
-    /// 在单事务内写入新账号与首条令牌摘要，邮箱重复映射为 `EmailAlreadyExists`。
+    /// 在单事务内写入新账号与首条令牌摘要，并在邮箱注册验证模式下消费验证码。
     pub(crate) async fn insert_user_with_token(
         &self,
         user: &StoredUser,
         token_digest: &str,
         token: &StoredToken,
+        verified_code: Option<&PasswordResetRecord>,
     ) -> Result<(), (ErrorCode, String)> {
         let mut client = self.get_client().await?;
         let tx = client
@@ -247,6 +300,28 @@ impl PgStore {
             return Err(internal_db_error("写入新账号", err));
         }
 
+        if let Some(record) = verified_code {
+            // 事务内再次检查验证码版本、有效期和尝试次数，防止并发消费或覆盖。
+            let affected = tx
+                .execute(
+                    "DELETE FROM telekin_register_codes
+                 WHERE email = $1 AND code_digest = $2 AND created_at_ms = $3
+                     AND expires_at_ms > $4 AND attempts < $5",
+                    &[
+                        &user.email,
+                        &record.code_digest,
+                        &(record.created_at_ms as i64),
+                        &(now_unix_ms() as i64),
+                        &(VERIFICATION_MAX_ATTEMPTS as i32),
+                    ],
+                )
+                .await
+                .map_err(|e| internal_db_error("消费注册验证码", e))?;
+            if affected == 0 {
+                return Err(register_code_expired());
+            }
+        }
+
         tx.execute(
             "INSERT INTO telekin_tokens (token_digest, user_id, label, created_at_ms, expires_at_ms)
              VALUES ($1, $2, $3, $4, $5)",
@@ -268,7 +343,10 @@ impl PgStore {
     }
 
     /// 检查规范化邮箱是否已注册。
-    pub(crate) async fn email_exists(&self, normalized_email: &str) -> Result<bool, (ErrorCode, String)> {
+    pub(crate) async fn email_exists(
+        &self,
+        normalized_email: &str,
+    ) -> Result<bool, (ErrorCode, String)> {
         let client = self.get_client().await?;
         let row = client
             .query_opt(
@@ -409,8 +487,12 @@ impl PgStore {
         capabilities: HostCapabilities,
         now_ms: u64,
     ) -> Result<BoundDeviceRecord, (ErrorCode, String)> {
-        let monitors_json = serde_json::to_string(&monitors)
-            .map_err(|e| (ErrorCode::InternalError, format!("序列化设备显示器失败: {e}")))?;
+        let monitors_json = serde_json::to_string(&monitors).map_err(|e| {
+            (
+                ErrorCode::InternalError,
+                format!("序列化设备显示器失败: {e}"),
+            )
+        })?;
         let caps_json = serde_json::to_string(&capabilities)
             .map_err(|e| (ErrorCode::InternalError, format!("序列化设备能力失败: {e}")))?;
 
@@ -486,8 +568,8 @@ impl PgStore {
                 let last_seen_ms: i64 = r.get("last_seen_ms");
                 let monitors: Vec<MonitorInfo> =
                     serde_json::from_str(&monitors_text).unwrap_or_default();
-                let capabilities: HostCapabilities = serde_json::from_str(&caps_text)
-                    .unwrap_or(HostCapabilities {
+                let capabilities: HostCapabilities =
+                    serde_json::from_str(&caps_text).unwrap_or(HostCapabilities {
                         video_codecs: Vec::new(),
                         audio: false,
                         clipboard: false,
@@ -520,6 +602,174 @@ impl PgStore {
             )
             .await
             .map_err(|e| internal_db_error("解绑设备记录", e))?;
+        Ok(affected > 0)
+    }
+
+    /// 绑定或更新控制端设备；保留首次绑定时间和最新上线时间。
+    pub(crate) async fn upsert_client_device(
+        &self,
+        mut record: BoundClientDeviceRecord,
+    ) -> Result<BoundClientDeviceRecord, (ErrorCode, String)> {
+        let client = self.get_client().await?;
+        let row = write_client_device(&client, &record).await?;
+        record.bound_at_ms = read_timestamp(&row, "bound_at_ms");
+        record.last_seen_ms = read_timestamp(&row, "last_seen_ms");
+        Ok(record)
+    }
+
+    /// 列出指定账号的全部已绑定控制端设备。
+    pub(crate) async fn list_user_client_devices(
+        &self,
+        user_id: &str,
+    ) -> Vec<BoundClientDeviceRecord> {
+        let Ok(client) = self.get_client().await else {
+            return Vec::new();
+        };
+        let rows = match client
+            .query(
+                "SELECT device_id, display_name, to_json(device_kind)::text AS kind_json,
+                to_json(os)::text AS os_json, linked_host_id, bound_at_ms, last_seen_ms
+             FROM telekin_client_devices WHERE user_id = $1",
+                &[&user_id],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                error!(error = %err, user_id = %user_id, "查询控制端设备列表失败");
+                return Vec::new();
+            }
+        };
+        rows.into_iter()
+            .filter_map(|row| {
+                let kind: &str = row.get("kind_json");
+                let os: &str = row.get("os_json");
+                let (Ok(device_kind), Ok(os)) =
+                    (serde_json::from_str(kind), serde_json::from_str(os))
+                else {
+                    error!(user_id = %user_id, "控制端设备类型或系统无效");
+                    return None;
+                };
+                Some(BoundClientDeviceRecord {
+                    user_id: user_id.to_string(),
+                    device_id: row.get("device_id"),
+                    display_name: row.get("display_name"),
+                    device_kind,
+                    os,
+                    linked_host_id: row.get("linked_host_id"),
+                    bound_at_ms: read_timestamp(&row, "bound_at_ms"),
+                    last_seen_ms: read_timestamp(&row, "last_seen_ms"),
+                })
+            })
+            .collect()
+    }
+
+    /// 删除指定账号下的控制端绑定。
+    pub(crate) async fn delete_client_device(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<bool, (ErrorCode, String)> {
+        let affected = self
+            .get_client()
+            .await?
+            .execute(
+                "DELETE FROM telekin_client_devices WHERE user_id = $1 AND device_id = $2",
+                &[&user_id, &device_id],
+            )
+            .await
+            .map_err(|e| internal_db_error("解绑控制端设备", e))?;
+        Ok(affected > 0)
+    }
+
+    /// 写入或替换尚未注册邮箱的验证码摘要。
+    pub(crate) async fn upsert_register_code(
+        &self,
+        email: &str,
+        record: &PasswordResetRecord,
+    ) -> Result<(), (ErrorCode, String)> {
+        let affected = self.get_client().await?.execute(
+            "INSERT INTO telekin_register_codes (email, code_digest, attempts, created_at_ms, expires_at_ms)
+             SELECT $1, $2, 0, $3, $4 WHERE NOT EXISTS (SELECT 1 FROM telekin_users WHERE email = $1)
+             ON CONFLICT (email) DO UPDATE SET
+                code_digest = EXCLUDED.code_digest, attempts = 0,
+                created_at_ms = EXCLUDED.created_at_ms, expires_at_ms = EXCLUDED.expires_at_ms",
+            &[&email, &record.code_digest, &(record.created_at_ms as i64), &(record.expires_at_ms as i64)],
+        ).await.map_err(|e| internal_db_error("保存注册验证码", e))?;
+        if affected == 0 {
+            return Err((
+                ErrorCode::EmailAlreadyExists,
+                "该邮箱已注册，请直接登录".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 读取指定邮箱的注册验证码记录。
+    pub(crate) async fn get_register_code(
+        &self,
+        email: &str,
+    ) -> Result<Option<PasswordResetRecord>, (ErrorCode, String)> {
+        let row = self
+            .get_client()
+            .await?
+            .query_opt(
+                "SELECT code_digest, attempts, created_at_ms, expires_at_ms
+             FROM telekin_register_codes WHERE email = $1",
+                &[&email],
+            )
+            .await
+            .map_err(|e| internal_db_error("查询注册验证码", e))?;
+        Ok(row.map(|row| PasswordResetRecord {
+            code_digest: row.get("code_digest"),
+            attempts: row.get::<_, i32>("attempts").max(0) as u32,
+            created_at_ms: read_timestamp(&row, "created_at_ms"),
+            expires_at_ms: read_timestamp(&row, "expires_at_ms"),
+        }))
+    }
+
+    /// 递增当前验证码的错误次数；已被替换或作废的记录保持原状。
+    pub(crate) async fn increment_register_code_attempts(
+        &self,
+        email: &str,
+        record: &PasswordResetRecord,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.get_client()
+            .await?
+            .execute(
+                "UPDATE telekin_register_codes SET attempts = attempts + 1
+             WHERE email = $1 AND code_digest = $2 AND created_at_ms = $3 AND attempts < $4",
+                &[
+                    &email,
+                    &record.code_digest,
+                    &(record.created_at_ms as i64),
+                    &(VERIFICATION_MAX_ATTEMPTS as i32),
+                ],
+            )
+            .await
+            .map_err(|e| internal_db_error("更新注册验证码失败计数", e))?;
+        Ok(())
+    }
+
+    /// 删除注册验证码，可按摘要和签发时间核对记录版本。
+    pub(crate) async fn delete_register_code(
+        &self,
+        email: &str,
+        digest: Option<&str>,
+        created_at_ms: Option<u64>,
+    ) -> Result<bool, (ErrorCode, String)> {
+        let created_at_ms = created_at_ms.map(|time| time as i64);
+        let affected = self
+            .get_client()
+            .await?
+            .execute(
+                "DELETE FROM telekin_register_codes WHERE email = $1
+                AND ($2::text IS NULL OR code_digest = $2)
+                AND ($3::bigint IS NULL OR created_at_ms = $3)",
+                &[&email, &digest, &created_at_ms],
+            )
+            .await
+            .map_err(|e| internal_db_error("清理注册验证码", e))?;
         Ok(affected > 0)
     }
 
@@ -607,10 +857,16 @@ impl PgStore {
     }
 
     /// 删除指定邮箱的密码重置验证码记录。
-    pub(crate) async fn delete_password_reset(&self, email: &str) -> Result<(), (ErrorCode, String)> {
+    pub(crate) async fn delete_password_reset(
+        &self,
+        email: &str,
+    ) -> Result<(), (ErrorCode, String)> {
         let client = self.get_client().await?;
         client
-            .execute("DELETE FROM telekin_password_resets WHERE email = $1", &[&email])
+            .execute(
+                "DELETE FROM telekin_password_resets WHERE email = $1",
+                &[&email],
+            )
             .await
             .map_err(|e| internal_db_error("清理密码重置验证码", e))?;
         Ok(())
@@ -637,16 +893,16 @@ impl PgStore {
             .map_err(|e| internal_db_error("更新账号密码哈希", e))?;
 
         let Some(row) = row else {
-            return Err((ErrorCode::AuthFailed, "账号不存在或验证码已失效".to_string()));
+            return Err((
+                ErrorCode::AuthFailed,
+                "账号不存在或验证码已失效".to_string(),
+            ));
         };
         let user_id: String = row.get("user_id");
 
-        tx.execute(
-            "DELETE FROM telekin_tokens WHERE user_id = $1",
-            &[&user_id],
-        )
-        .await
-        .map_err(|e| internal_db_error("吊销旧会话令牌", e))?;
+        tx.execute("DELETE FROM telekin_tokens WHERE user_id = $1", &[&user_id])
+            .await
+            .map_err(|e| internal_db_error("吊销旧会话令牌", e))?;
 
         tx.execute(
             "DELETE FROM telekin_password_resets WHERE email = $1",
@@ -670,6 +926,32 @@ impl PgStore {
             )
         })
     }
+}
+
+async fn write_client_device(
+    client: &impl deadpool_postgres::GenericClient,
+    record: &BoundClientDeviceRecord,
+) -> Result<tokio_postgres::Row, (ErrorCode, String)> {
+    let kind = serde_json::to_string(&record.device_kind)
+        .map_err(|e| (ErrorCode::InternalError, format!("序列化设备类型失败: {e}")))?;
+    let os = serde_json::to_string(&record.os)
+        .map_err(|e| (ErrorCode::InternalError, format!("序列化设备系统失败: {e}")))?;
+    client.query_one(
+        "INSERT INTO telekin_client_devices
+            (user_id, device_id, display_name, device_kind, os, linked_host_id, bound_at_ms, last_seen_ms)
+         VALUES ($1, $2, $3, $4::text::jsonb #>> '{}', $5::text::jsonb #>> '{}', $6, $7, $8)
+         ON CONFLICT (user_id, device_id) DO UPDATE SET
+            display_name = EXCLUDED.display_name, device_kind = EXCLUDED.device_kind,
+            os = EXCLUDED.os, linked_host_id = EXCLUDED.linked_host_id,
+            last_seen_ms = GREATEST(telekin_client_devices.last_seen_ms, EXCLUDED.last_seen_ms)
+         RETURNING bound_at_ms, last_seen_ms",
+        &[&record.user_id, &record.device_id, &record.display_name, &kind, &os,
+            &record.linked_host_id, &(record.bound_at_ms as i64), &(record.last_seen_ms as i64)],
+    ).await.map_err(|e| internal_db_error("保存控制端设备", e))
+}
+
+fn read_timestamp(row: &tokio_postgres::Row, column: &str) -> u64 {
+    row.get::<_, i64>(column).max(0) as u64
 }
 
 fn internal_db_error(action: &str, err: tokio_postgres::Error) -> (ErrorCode, String) {

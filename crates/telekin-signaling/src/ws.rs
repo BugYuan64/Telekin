@@ -112,15 +112,19 @@ async fn dispatch_message(
     }
 
     match msg {
-        SignalingMessage::ClientAuth { token } => {
-            match state.authenticate_client(conn_id, &token, tx.clone()).await {
-                Ok((user, hosts, active_host_id)) => {
+        SignalingMessage::ClientAuth { token, device } => {
+            match state
+                .authenticate_client(conn_id, &token, device, tx.clone())
+                .await
+            {
+                Ok((user, hosts, client_devices, active_host_id)) => {
                     *role = ConnectionRole::Client {
                         user_id: user.user_id.clone(),
                     };
                     let _ = tx.try_send(SignalingMessage::ClientAuthenticated {
                         user,
                         hosts,
+                        client_devices,
                         active_host_id,
                     });
                 }
@@ -223,9 +227,11 @@ async fn dispatch_message(
                 });
                 return;
             };
-            let (hosts, active_host_id) = state.list_user_hosts(user_id).await;
+            let (hosts, client_devices, active_host_id) =
+                state.list_user_devices_full(user_id).await;
             let _ = tx.try_send(SignalingMessage::HostList {
                 hosts,
+                client_devices,
                 active_host_id,
             });
         }

@@ -150,7 +150,8 @@ jobs:
           python3 - <<'PY'
           import re
           from pathlib import Path
-          manifest = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          android_main = Path("src-tauri/gen/android/app/src/main")
+          manifest = android_main / "AndroidManifest.xml"
           text = manifest.read_text(encoding="utf-8")
           perms = [
               "android.permission.INTERNET",
@@ -173,8 +174,108 @@ jobs:
                   '<application\n        android:usesCleartextTraffic="true"',
                   1,
               )
+          required_changes = (
+              "orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
+          ).split("|")
+          config_pattern = r'android:configChanges="([^"]*)"'
+
+          def update_config_changes(match):
+              activity = match[0]
+              config = re.search(config_pattern, activity)
+              values = config[1].split("|") if config else []
+              changes = "|".join(dict.fromkeys(filter(None, [*values, *required_changes])))
+              attribute = f'android:configChanges="{changes}"'
+              if config:
+                  return re.sub(config_pattern, attribute, activity)
+              return activity.replace("<activity", f"<activity {attribute}", 1)
+
+          text, activity_count = re.subn(
+              r'<activity(?=\s)[^>]*\bandroid:name="(?:[^"<>]*\.)?MainActivity"[^>]*>',
+              update_config_changes,
+              text,
+          )
+          if activity_count != 1:
+              raise SystemExit(f"Expected one manifest entry for MainActivity, found {activity_count}")
           manifest.write_text(text, encoding="utf-8")
           print("Patched AndroidManifest.xml cleanly")
+
+          activities = list((android_main / "java").rglob("MainActivity.kt"))
+          if len(activities) != 1:
+              raise SystemExit(f"Expected one generated MainActivity.kt, found {len(activities)}")
+          main_activity = activities[0]
+          kotlin = main_activity.read_text(encoding="utf-8")
+          if "class TelekinAndroidBridge" not in kotlin:
+              imports = (
+                  "android.content.pm.ActivityInfo",
+                  "android.os.Build",
+                  "android.view.WindowManager",
+                  "android.webkit.JavascriptInterface",
+                  "android.webkit.WebView",
+                  "androidx.core.view.WindowCompat",
+                  "androidx.core.view.WindowInsetsCompat",
+                  "androidx.core.view.WindowInsetsControllerCompat",
+              )
+              package_line = re.search(r"^package [^\n]+$", kotlin, re.MULTILINE)
+              if not package_line:
+                  raise SystemExit(f"Missing package declaration in {main_activity}")
+              existing_imports = set(re.findall(r"^import (\S+)$", kotlin, re.MULTILINE))
+              added_imports = "\n".join(f"import {name}" for name in imports if name not in existing_imports)
+              if added_imports:
+                  offset = package_line.end()
+                  kotlin = kotlin[:offset] + "\n\n" + added_imports + kotlin[offset:]
+
+              activity_class = re.search(r"\bclass MainActivity\s*:\s*TauriActivity\(\)\s*(\{)?", kotlin)
+              if not activity_class or "override fun onWebViewCreate" in kotlin:
+                  raise SystemExit(f"Unexpected MainActivity template in {main_activity}")
+              bridge = r"""
+              override fun onWebViewCreate(webView: WebView) {
+                  super.onWebViewCreate(webView)
+                  webView.settings.mediaPlaybackRequiresUserGesture = false
+                  webView.settings.domStorageEnabled = true
+                  webView.addJavascriptInterface(TelekinAndroidBridge(this), "TelekinAndroid")
+              }
+
+              private class TelekinAndroidBridge(private val activity: MainActivity) {
+                  @JavascriptInterface
+                  fun getDeviceName(): String {
+                      val manufacturer = Build.MANUFACTURER.trim()
+                      val model = Build.MODEL.trim()
+                      return if (model.startsWith(manufacturer, ignoreCase = true)) {
+                          model
+                      } else {
+                          "$manufacturer $model".trim()
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun setScreenOrientation(mode: String) {
+                      activity.runOnUiThread {
+                          val window = activity.window
+                          val controller = WindowCompat.getInsetsController(window, window.decorView)
+                          activity.requestedOrientation = when (mode) {
+                              "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                              "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                              else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                          }
+                          if (mode == "landscape") {
+                              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                              controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                              controller.hide(WindowInsetsCompat.Type.systemBars())
+                          } else {
+                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                              controller.show(WindowInsetsCompat.Type.systemBars())
+                          }
+                      }
+                  }
+              }
+          """
+              offset = activity_class.end()
+              if activity_class[1]:
+                  kotlin = kotlin[:offset] + bridge + kotlin[offset:]
+              else:
+                  kotlin = kotlin[:offset].rstrip() + " {" + bridge + "}\n" + kotlin[offset:]
+              main_activity.write_text(kotlin, encoding="utf-8")
+          print(f"Patched Android WebView and device bridge in {main_activity}")
           PY
 
       - name: Build Android universal APK (arm64 + armv7)
@@ -308,8 +409,9 @@ jobs:
           | **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### 使用说明
-          - **Windows 控/被控一体客户端**：登录邮箱后即可控制同账号下其他在线设备，也可在「我的设备」顶部一键开启**「本机被控服务」**并最小化到系统托盘常驻后台（开启本机被控需系统安装 FFmpeg，如 \`winget install Gyan.FFmpeg\`）。
-          - **Android 控制端**：直接安装 APK，首次登录填写你的自建信令服务地址（如 \`wss://<你的域名>/ws\`）后登录同一邮箱即可直触/触控板远程控制 Windows 桌面。
+          - **账号与连接**。客户端内置信令服务器，登录后可在「连接与外观」设置中自定义地址。注册账号时需输入通过邮箱收到的 6 位验证码。
+          - **Windows 控/被控一体客户端**。安装 FFmpeg 后，启动客户端并登录即可自动上线，允许同账号的其他设备远程控制本机。关闭窗口可最小化到系统托盘。
+          - **Android 控制端**。安装 APK 并登录同一邮箱，选择在线电脑即可自动横屏远控，支持直触和触控板操作。
 
           ### 校验摘要（SHA-256）
           \`\`\`text

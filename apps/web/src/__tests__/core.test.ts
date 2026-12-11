@@ -1,6 +1,6 @@
 /** 覆盖网页端主题、协议配置与远程视口的核心逻辑。 */
 
-import { createElement, type ComponentProps } from 'react';
+import { createElement, useState, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -36,6 +36,9 @@ import {
   parseMediaChunkHeader,
 } from '../media/MediaFrameAssembler';
 import { AuthView } from '../components/auth/AuthView';
+import { DevicesView, type DevicesViewProps } from '../components/devices/DevicesView';
+import { LocalHostPanel } from '../components/devices/LocalHostPanel';
+import { AppShell, type AppShellProps } from '../components/shell/AppShell';
 import { SettingsView } from '../components/settings/SettingsView';
 import {
   CONTROL_CHANNEL_LABEL,
@@ -45,6 +48,7 @@ import {
   createDefaultClientSettings,
   createDefaultLocalHostSettings,
   createDefaultRemoteInputPreferences,
+  getOrCreateClientDeviceInfo,
   isAgentOwnershipMode,
   loadLocalHostSettings,
   loadRemoteInputPreferences,
@@ -55,14 +59,18 @@ import {
   type AgentReportSnapshot,
   type AgentTaskReport,
   type BuiltinAgentTaskRequest,
+  type ClientDeviceSummary,
   type ControlMessage,
   type ControlOwnershipMode,
   type ControlOwnershipState,
   type CursorShapeKind,
   type HostFeatureState,
+  type HostSummary,
   type RemoteInputPreferences,
 } from '../protocol/messages';
-import { AuthApiError, confirmPasswordReset, loginAccount, requestPasswordReset } from '../rtc/authApi';
+import {
+  AuthApiError, confirmPasswordReset, loginAccount, registerAccount, requestPasswordReset, requestRegisterCode,
+} from '../rtc/authApi';
 import { RemoteSessionController } from '../rtc/remoteSession';
 import {
   DEFAULT_THEMES,
@@ -73,6 +81,16 @@ import {
   loadThemeState,
   sanitizeThemeTokens,
 } from '../theme/themeStore';
+
+// AuthView starts on login. Render its register state with the server renderer used by this suite.
+vi.mock('react', async (importOriginal) => {
+  const react = await importOriginal<typeof import('react')>();
+  return { ...react, useState: vi.fn(react.useState) };
+});
+
+const accountUser = {
+  user_id: 'user-1', email: 'user@example.test', display_name: 'Telekin User', created_at_ms: 1,
+};
 
 describe('themeStore', () => {
   it.each([
@@ -201,6 +219,46 @@ describe('native signaling configuration & login/settings boundary', () => {
     expect(settingsMarkup).toContain(DEFAULT_SIGNALING_WS_URL);
   });
 
+  it('renders the registration verification controls without a signaling server field', () => {
+    vi.mocked(useState).mockReturnValueOnce(['register', vi.fn()]);
+    const markup = renderToStaticMarkup(createElement(AuthView, {
+      signalingUrl: DEFAULT_SIGNALING_WS_URL,
+      clientName: 'Test Client',
+      themeMode: 'dark',
+      onToggleThemeMode: vi.fn(),
+      onAuthenticated: vi.fn(),
+    }));
+    expect(markup).toMatch(/aria-selected="true"[^>]*data-testid="auth-tab-register"/);
+    expect(markup).toContain('data-testid="auth-register-code-input"');
+    expect(markup).toContain('data-testid="auth-send-register-code-btn"');
+    expect(markup).not.toContain('auth-server-url');
+  });
+
+  it('sends the registration email and includes the verification code and device when registering', async () => {
+    const apiBase = 'https://example.test';
+    const device = {
+      device_id: 'dev-android', display_name: 'iQOO Neo10 Pro+', os: 'android', device_kind: 'mobile', linked_host_id: null,
+    } as const;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ cooldown_secs: 60, expires_in_secs: 600 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'test-access-token', user: accountUser }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await expect(requestRegisterCode(apiBase, ` ${accountUser.email} `)).resolves.toEqual({ cooldownSecs: 60, expiresInSecs: 600 });
+      await expect(registerAccount(apiBase, {
+        email: ` ${accountUser.email} `, password: 'Password123', displayName: ' Test User ', code: ' 012345 ', device,
+      })).resolves.toEqual({ accessToken: 'test-access-token', user: accountUser });
+      expect(fetchMock.mock.calls.map(([url, request]) => [url, request.method, JSON.parse(request.body)])).toEqual([
+        [`${apiBase}/api/auth/register/code`, 'POST', { email: accountUser.email }],
+        [`${apiBase}/api/auth/register`, 'POST', {
+          email: accountUser.email, password: 'Password123', display_name: 'Test User', code: '012345', device,
+        }],
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('aborts hung auth requests on timeout and surfaces the target host', async () => {
     const fetchMock = vi.fn(
       (_input: unknown, init?: RequestInit) =>
@@ -269,7 +327,7 @@ describe('native signaling configuration & login/settings boundary', () => {
 });
 
 describe('local host settings', () => {
-  it('round-trips the host preferences under the versioned storage key', () => {
+  it.each([true, false])('round-trips host preferences with autoHostOnLogin=%s', (autoHostOnLogin) => {
     const values = new Map<string, string>();
     const storage = {
       getItem: (key: string) => values.get(key) ?? null,
@@ -287,6 +345,7 @@ describe('local host settings', () => {
       clipboardEnabled: false,
       ffmpegPath: 'ffmpeg.exe',
       minimizeToTray: false,
+      autoHostOnLogin,
     } as const;
     saveLocalHostSettings(settings, storage);
     expect(values.has('telekin.localHost.v1')).toBe(true);
@@ -295,6 +354,7 @@ describe('local host settings', () => {
 
   it('falls back for corrupt or unavailable storage and invalid individual fields', () => {
     const defaults = createDefaultLocalHostSettings();
+    expect(defaults.autoHostOnLogin).toBe(true);
     expect(loadLocalHostSettings({ getItem: () => '{invalid' })).toEqual(defaults);
     expect(loadLocalHostSettings({ getItem: () => { throw new Error('storage disabled'); } })).toEqual(defaults);
     expect(loadLocalHostSettings({
@@ -309,11 +369,158 @@ describe('local host settings', () => {
       'reprobeAction', 'advancedToggle', 'advancedClose', 'displayNameLabel', 'hostIdLabel',
       'encoderLabel', 'encoderAuto', 'encoderAmf', 'encoderNvenc', 'encoderQsv', 'encoderMf',
       'encoderX264', 'fpsLabel', 'bitrateLabel', 'maxWidthLabel', 'ffmpegPathLabel',
-      'ffmpegPathPlaceholder', 'audioToggle', 'clipboardToggle', 'trayToggle', 'ffmpegReadyPrefix',
+      'ffmpegPathPlaceholder', 'autoHostToggle', 'audioToggle', 'clipboardToggle', 'trayToggle', 'ffmpegReadyPrefix',
       'ffmpegMissingTitle', 'ffmpegMissingHint', 'controlledByPrefix', 'monitorsCountSuffix',
       'startFailedFallback', 'stopFailedFallback', 'serverUrlMissing',
     ];
     for (const key of keys) expect(COPY.localHost[key]).toMatch(/\S/);
+  });
+});
+
+describe('client device identity', () => {
+  it('persists a generated device ID and classifies Android mobile and Windows desktop', async () => {
+    // Independent module instances model a page reload and avoid reusing the in-memory ID.
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+    };
+    vi.stubGlobal('window', { localStorage: storage });
+    vi.stubGlobal('screen', { width: 412, height: 915 });
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 15; iQOO Neo10 Pro+ Build/TEST) Mobile' });
+    try {
+      const android = getOrCreateClientDeviceInfo({ platformOs: 'web', isTauri: false });
+      expect(android).toMatchObject({ os: 'android', device_kind: 'mobile', display_name: 'iQOO Neo10 Pro+' });
+      expect(android.device_id).toMatch(/^dev-[a-f0-9]{12}$/);
+      expect(values.get('telekin.deviceId.v1')).toBe(android.device_id);
+
+      vi.resetModules();
+      const reloaded = await import('../protocol/messages');
+      vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' });
+      const windows = reloaded.getOrCreateClientDeviceInfo({
+        platformOs: 'windows', isTauri: true, customName: 'BJY', linkedHostId: 'bjy-pc',
+      });
+      expect(windows).toEqual({
+        device_id: android.device_id, display_name: 'BJY', os: 'windows', device_kind: 'desktop', linked_host_id: 'bjy-pc',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+const bjyHost: HostSummary = {
+  host_id: 'bjy-pc', display_name: 'BJY', online: true, monitors: [],
+  capabilities: { video_codecs: ['h264'], audio: true, clipboard: true, max_fps: 60 },
+  bound_at_ms: 1, last_seen_ms: 2, active_session: false,
+};
+const bjyClient: ClientDeviceSummary = {
+  device_id: 'dev-bjy', display_name: 'BJY Windows Client', device_kind: 'desktop', os: 'windows',
+  online: true, bound_at_ms: 1, last_seen_ms: 2, linked_host_id: bjyHost.host_id,
+};
+const androidPhone: ClientDeviceSummary = {
+  device_id: 'dev-iqoo', display_name: 'iQOO Neo10 Pro+', device_kind: 'mobile', os: 'android',
+  online: true, bound_at_ms: 1, last_seen_ms: 2,
+};
+
+function renderDevices(props: Partial<DevicesViewProps> = {}) {
+  return renderToStaticMarkup(createElement(DevicesView, {
+    user: accountUser, signalingWsUrl: DEFAULT_SIGNALING_WS_URL, hosts: [bjyHost], clientDevices: [bjyClient, androidPhone],
+    currentDeviceId: bjyClient.device_id, localHostId: bjyHost.host_id, selfControllingHostId: null,
+    accountActiveHostId: null, pendingSwitchHostId: null, signalingConnected: true, isConnecting: false, errorMessage: null,
+    onRefresh: vi.fn(), onConnect: vi.fn(), onCancelSwitch: vi.fn(), onEnterSession: vi.fn(),
+    onDisconnectActive: vi.fn(), onUnbind: vi.fn(), canHostDesktop: true,
+    ...props,
+  }));
+}
+
+describe('grouped device directory', () => {
+  it('renders one local computer and the Android device in their own expanded groups', () => {
+    const markup = renderDevices();
+    const [computers, mobiles] = markup.split(COPY.devices.groupMobileTablet);
+    expect(markup).toContain(`<h1>${COPY.devices.allDevicesTitle}</h1>`);
+    expect(markup.match(/class="device-group-toggle" aria-expanded="true"/g)).toHaveLength(2);
+    expect(computers).toContain(`${COPY.devices.groupComputers} <span class="device-group-count">1</span>`);
+    expect(computers).toContain('data-testid="host-card-bjy-pc"');
+    expect(computers).toContain('class="local-machine-tag">本机');
+    expect(computers).toContain('data-testid="device-info-bjy-pc"');
+    expect(computers).not.toContain('data-testid="connect-host-bjy-pc"');
+    expect(markup).not.toContain('BJY Windows Client');
+    expect(mobiles).toContain('<span class="device-group-count">1</span>');
+    expect(mobiles).toContain('data-testid="client-device-card-dev-iqoo"');
+    expect(mobiles).toContain('iQOO Neo10 Pro+');
+    expect(mobiles).toContain('data-testid="device-info-dev-iqoo"');
+    expect(markup).not.toContain('local-host-toggle-btn');
+    expect(markup).not.toContain('class="surface-card bind-guide-panel"');
+  });
+
+  it('shows a synthetic local computer before its first connection and merges its linked client', () => {
+    const markup = renderDevices({
+      hosts: [], localHostId: null,
+      localHostSettings: { ...createDefaultLocalHostSettings(), hostId: bjyHost.host_id, displayName: 'BJY' },
+    });
+    expect(markup).toContain('data-testid="host-card-bjy-pc"');
+    expect(markup).toContain('data-testid="host-status-bjy-pc"');
+    expect(markup).toContain(COPY.devices.pausedShort);
+    expect(markup).toContain('class="local-machine-tag">本机');
+    expect(markup).not.toContain('data-testid="client-device-card-dev-bjy"');
+  });
+
+  it('offers a connection from an Android device and marks the Android device as current', () => {
+    const markup = renderDevices({ canHostDesktop: false, currentDeviceId: androidPhone.device_id, localHostId: null });
+    const [computers, mobiles] = markup.split(COPY.devices.groupMobileTablet);
+    expect(computers).toContain('data-testid="connect-host-bjy-pc"');
+    expect(computers).not.toContain('class="local-machine-tag"');
+    expect(mobiles).toContain('class="local-machine-tag">本机');
+    expect(markup).not.toContain('data-testid="client-device-card-dev-bjy"');
+  });
+
+  it('keeps occupied and controlled hosts out of the connection actions', () => {
+    const occupied = renderDevices({ canHostDesktop: false, hosts: [{ ...bjyHost, active_session: true }] });
+    expect(occupied).toContain('data-testid="occupied-host-bjy-pc"');
+    expect(occupied).not.toContain('data-testid="connect-host-bjy-pc"');
+    const controlled = renderDevices({ canHostDesktop: false, selfControllingHostId: bjyHost.host_id });
+    expect(controlled).toContain('data-testid="enter-host-bjy-pc"');
+    expect(controlled).toContain('data-testid="disconnect-host-bjy-pc"');
+    expect(controlled).not.toContain('data-testid="connect-host-bjy-pc"');
+  });
+
+  it('opens the local host parameters by default when embedded', () => {
+    const markup = renderToStaticMarkup(createElement(LocalHostPanel, {
+      embedded: true, settings: createDefaultLocalHostSettings(), onChangeSettings: vi.fn(),
+    }));
+    expect(markup).toContain('class="local-host-panel local-host-panel-embedded"');
+    expect(markup).toContain('data-testid="local-host-config-toggle"');
+    expect(markup).toContain(COPY.localHost.autoHostToggle);
+  });
+});
+
+function renderShell(props: Partial<AppShellProps> = {}) {
+  return renderToStaticMarkup(createElement(AppShell, {
+    user: accountUser, activeTab: 'devices', onSelectTab: vi.fn(), signalingStatus: 'connected',
+    onlineHostCount: 1, hasActiveSession: false, themeMode: 'dark', onToggleThemeMode: vi.fn(),
+    onLogout: vi.fn(), children: 'Content', ...props,
+  }));
+}
+
+describe('application navigation', () => {
+  it('renders the slim rail and compact tabs with theme and account controls', () => {
+    const markup = renderShell();
+    expect(markup).toContain('class="app-rail mobile-topbar"');
+    expect(markup).toContain('class="mobile-tab-bar"');
+    expect(markup).toContain('data-immersive-session="false"');
+    expect(markup).toContain('data-testid="sidebar-theme-toggle"');
+    expect(markup).toContain('data-testid="sidebar-account-btn"');
+    expect(markup).toContain('class="rail-count">1');
+    expect(markup).not.toContain('data-testid="sidebar-logout-btn"');
+  });
+
+  it('sets the compact chrome visibility hook for immersive remote sessions', () => {
+    const markup = renderShell({ activeTab: 'session', hasActiveSession: true, immersiveSession: true });
+    expect(markup).toContain('data-immersive-session="true"');
+    expect(markup).toContain('class="main-canvas-frame page-scroll remote-full-bleed"');
+    expect(markup).toContain('class="nav-live-dot status-dot"');
+    expect(markup).toContain('>Content</main>');
   });
 });
 

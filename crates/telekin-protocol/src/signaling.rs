@@ -114,16 +114,68 @@ pub enum ErrorCode {
     InternalError,
 }
 
+/// 控制端设备类型。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Desktop,
+    Mobile,
+    Tablet,
+}
+
+/// 控制端操作系统或网页环境。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceOs {
+    Windows,
+    Macos,
+    Linux,
+    Android,
+    Ios,
+    Web,
+}
+
+/// 控制端认证时可选上报的设备信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientDeviceInfo {
+    pub device_id: String,
+    pub display_name: String,
+    pub device_kind: DeviceKind,
+    pub os: DeviceOs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_host_id: Option<String>,
+}
+
+/// 已绑定控制端的设备资料和在线状态。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientDeviceSummary {
+    pub device_id: String,
+    pub display_name: String,
+    pub device_kind: DeviceKind,
+    pub os: DeviceOs,
+    pub online: bool,
+    pub bound_at_ms: u64,
+    pub last_seen_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_host_id: Option<String>,
+}
+
 /// 信令通道 JSON 帧（按 `type` 字段区分消息类型）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalingMessage {
     /// 控制端使用登录后获得的 Bearer Token 完成 WebSocket 身份认证。
-    ClientAuth { token: String },
+    ClientAuth {
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<ClientDeviceInfo>,
+    },
     /// 服务端确认控制端已通过账号认证，并下发账号信息、名下绑定设备与当前活跃会话摘要。
     ClientAuthenticated {
         user: UserProfile,
         hosts: Vec<HostSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        client_devices: Vec<ClientDeviceSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_host_id: Option<String>,
     },
@@ -165,6 +217,8 @@ pub enum SignalingMessage {
     /// 服务端下发本账号名下的全部绑定设备（含在线/离线与当前被控设备标识）。
     HostList {
         hosts: Vec<HostSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        client_devices: Vec<ClientDeviceSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_host_id: Option<String>,
     },
@@ -242,5 +296,65 @@ mod tests {
         assert!(raw.contains(r#""force_switch":true"#));
         let decoded: SignalingMessage = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(req, decoded);
+    }
+}
+
+#[cfg(test)]
+mod client_device_tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn client_device_messages_round_trip() {
+        let device = ClientDeviceInfo {
+            device_id: "mobile-01".to_string(),
+            display_name: "Phone".to_string(),
+            device_kind: DeviceKind::Mobile,
+            os: DeviceOs::Android,
+            linked_host_id: None,
+        };
+        let auth = SignalingMessage::ClientAuth {
+            token: "test-token".to_string(),
+            device: Some(device),
+        };
+        let encoded = to_value(&auth).unwrap();
+        assert_eq!(encoded["device"]["device_kind"], "mobile");
+        assert_eq!(encoded["device"]["os"], "android");
+        assert!(encoded["device"].get("linked_host_id").is_none());
+        assert_eq!(from_value::<SignalingMessage>(encoded).unwrap(), auth);
+
+        let list = SignalingMessage::HostList {
+            hosts: Vec::new(),
+            client_devices: vec![ClientDeviceSummary {
+                device_id: "mobile-01".to_string(),
+                display_name: "Phone".to_string(),
+                device_kind: DeviceKind::Mobile,
+                os: DeviceOs::Android,
+                online: true,
+                bound_at_ms: 123,
+                last_seen_ms: 456,
+                linked_host_id: Some("host-01".to_string()),
+            }],
+            active_host_id: Some("host-01".to_string()),
+        };
+        let encoded = to_value(&list).unwrap();
+        assert_eq!(encoded["client_devices"][0]["online"], true);
+        assert_eq!(encoded["client_devices"][0]["linked_host_id"], "host-01");
+        assert_eq!(from_value::<SignalingMessage>(encoded).unwrap(), list);
+    }
+
+    #[test]
+    fn client_device_fields_are_optional_on_the_v2_wire() {
+        let frames = [
+            json!({"type": "client_auth", "token": "test-token"}),
+            json!({"type": "host_list", "hosts": []}),
+            json!({"type": "client_authenticated", "hosts": [], "user": {
+                "user_id": "user-01", "email": "user@example.com", "display_name": "User", "created_at_ms": 0,
+            }}),
+        ];
+        for frame in frames {
+            let decoded = from_value::<SignalingMessage>(frame.clone()).unwrap();
+            assert_eq!(to_value(decoded).unwrap(), frame);
+        }
     }
 }

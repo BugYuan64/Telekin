@@ -109,7 +109,9 @@ impl Mailer {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .ok_or_else(|| "SMTP 发信配置缺少 mail.smtp_password（密码或授权码）".to_string())?;
+                .ok_or_else(|| {
+                    "SMTP 发信配置缺少 mail.smtp_password（密码或授权码）".to_string()
+                })?;
             let port = if cfg.smtp_port == 0 {
                 match security {
                     SmtpSecurity::Tls => 465,
@@ -173,6 +175,30 @@ impl Mailer {
             "你好，\n\n你正在重置 Telekin 账号（{to_email}）的登录密码。\n\n你的 6 位验证码为：{code}\n\n该验证码 {ttl_mins} 分钟内有效，且仅可使用一次。如非本人操作，请忽略此邮件。\n\nTelekin 远程桌面"
         );
 
+        self.send_plain_email(to_email, subject, &body).await
+    }
+
+    /// 向目标邮箱发送 6 位账号注册验证码邮件。
+    pub async fn send_register_verification_code(
+        &self,
+        to_email: &str,
+        code: &str,
+        ttl_mins: u64,
+    ) -> Result<(), String> {
+        let subject = "Telekin 账号注册验证码";
+        let body = format!(
+            "你好，\n\n你正在为邮箱（{to_email}）注册 Telekin 账号。\n\n你的 6 位注册验证码为：{code}\n\n该验证码 {ttl_mins} 分钟内有效，仅可使用一次。如非本人操作，请忽略此邮件。\n\nTelekin 远程桌面"
+        );
+        self.send_plain_email(to_email, subject, &body).await
+    }
+
+    /// 使用已配置的邮件传输发送纯文本邮件。
+    async fn send_plain_email(
+        &self,
+        to_email: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), String> {
         match &self.transport {
             MailTransport::Smtp {
                 host,
@@ -186,7 +212,7 @@ impl Mailer {
                     &self.from_email,
                     to_email,
                     subject,
-                    &body,
+                    body,
                 );
                 send_via_smtp(
                     host,
@@ -207,7 +233,7 @@ impl Mailer {
                     &self.from_email,
                     to_email,
                     subject,
-                    &body,
+                    body,
                 )
                 .await
             }
@@ -255,7 +281,15 @@ async fn send_via_smtp(
                 .map_err(|e| format!("SMTP TLS 握手失败 ({host}:{port}): {e}"))?;
             let mut reader = BufReader::new(tls);
             smtp_expect(&mut reader, &[220]).await?;
-            smtp_send_after_ehlo(&mut reader, username, password, from_email, to_email, rfc5322_message).await
+            smtp_send_after_ehlo(
+                &mut reader,
+                username,
+                password,
+                from_email,
+                to_email,
+                rfc5322_message,
+            )
+            .await
         }
         SmtpSecurity::StartTls => {
             let mut reader = BufReader::new(tcp);
@@ -271,12 +305,28 @@ async fn send_via_smtp(
                 .map_err(|_| format!("SMTP STARTTLS 升级超时 ({host}:{port})"))?
                 .map_err(|e| format!("SMTP STARTTLS 升级失败 ({host}:{port}): {e}"))?;
             let mut tls_reader = BufReader::new(tls);
-            smtp_send_after_ehlo(&mut tls_reader, username, password, from_email, to_email, rfc5322_message).await
+            smtp_send_after_ehlo(
+                &mut tls_reader,
+                username,
+                password,
+                from_email,
+                to_email,
+                rfc5322_message,
+            )
+            .await
         }
         SmtpSecurity::None => {
             let mut reader = BufReader::new(tcp);
             smtp_expect(&mut reader, &[220]).await?;
-            smtp_send_after_ehlo(&mut reader, username, password, from_email, to_email, rfc5322_message).await
+            smtp_send_after_ehlo(
+                &mut reader,
+                username,
+                password,
+                from_email,
+                to_email,
+                rfc5322_message,
+            )
+            .await
         }
     }
 }
@@ -306,7 +356,12 @@ where
         plain.extend_from_slice(username.as_bytes());
         plain.push(0);
         plain.extend_from_slice(password.as_bytes());
-        smtp_cmd(stream, &format!("AUTH PLAIN {}", BASE64.encode(&plain)), &[235]).await?;
+        smtp_cmd(
+            stream,
+            &format!("AUTH PLAIN {}", BASE64.encode(&plain)),
+            &[235],
+        )
+        .await?;
     }
 
     smtp_cmd(stream, &format!("MAIL FROM:<{from_email}>"), &[250]).await?;
@@ -314,10 +369,13 @@ where
     smtp_cmd(stream, "DATA", &[354]).await?;
 
     let payload = format!("{}\r\n.\r\n", dot_stuff_smtp(rfc5322_message));
-    timeout(MAIL_IO_TIMEOUT, stream.get_mut().write_all(payload.as_bytes()))
-        .await
-        .map_err(|_| "写入 SMTP 邮件正文超时".to_string())?
-        .map_err(|e| format!("写入 SMTP 邮件正文失败: {e}"))?;
+    timeout(
+        MAIL_IO_TIMEOUT,
+        stream.get_mut().write_all(payload.as_bytes()),
+    )
+    .await
+    .map_err(|_| "写入 SMTP 邮件正文超时".to_string())?
+    .map_err(|e| format!("写入 SMTP 邮件正文失败: {e}"))?;
     timeout(MAIL_IO_TIMEOUT, stream.get_mut().flush())
         .await
         .map_err(|_| "刷新 SMTP 缓冲超时".to_string())?
@@ -454,8 +512,8 @@ async fn send_via_resend(
         .map_err(|_| "连接 Resend API 超时".to_string())?
         .map_err(|e| format!("连接 Resend API 失败: {e}"))?;
     let connector = build_tls_connector()?;
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|_| "无效的 Resend 主机名".to_string())?;
+    let server_name =
+        ServerName::try_from(host.to_string()).map_err(|_| "无效的 Resend 主机名".to_string())?;
     let mut tls = timeout(MAIL_IO_TIMEOUT, connector.connect(server_name, tcp))
         .await
         .map_err(|_| "Resend TLS 握手超时".to_string())?
@@ -504,7 +562,9 @@ async fn send_via_resend(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     if !(200..300).contains(&status_code) {
-        return Err(format!("Resend 返回异常状态 ({status_code}): {status_line}"));
+        return Err(format!(
+            "Resend 返回异常状态 ({status_code}): {status_line}"
+        ));
     }
     Ok(())
 }
@@ -525,7 +585,10 @@ mod tests {
         assert!(msg.contains("From: =?UTF-8?B?"));
         assert!(msg.contains("To: <user@example.com>"));
         assert!(msg.contains("Content-Transfer-Encoding: base64"));
-        assert_eq!(dot_stuff_smtp("hello\r\n.dot\r\nok"), "hello\r\n..dot\r\nok");
+        assert_eq!(
+            dot_stuff_smtp("hello\r\n.dot\r\nok"),
+            "hello\r\n..dot\r\nok"
+        );
         assert_eq!(parse_smtp_code("250-smtp.qq.com\r\n"), Some(250));
         assert_eq!(parse_smtp_code("bad"), None);
     }

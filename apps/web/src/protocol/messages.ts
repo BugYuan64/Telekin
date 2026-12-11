@@ -7,7 +7,7 @@
  */
 
 import { COPY } from '../copy/zhCN';
-import type { HostEncoderPreference } from '../desktop/tauriBridge';
+import { getNativeAndroidDeviceName, type HostEncoderPreference } from '../desktop/tauriBridge';
 
 export const DEFAULT_SIGNALING_WS_URL = 'wss://remote.wsnbb.shop/ws';
 export const POINTER_CHANNEL_LABEL = 'pointer';
@@ -24,6 +24,28 @@ export interface UserProfile {
 export interface AuthSession {
   accessToken: string;
   user: UserProfile;
+}
+
+export type DeviceKind = 'desktop' | 'mobile' | 'tablet';
+export type DeviceOs = 'windows' | 'macos' | 'linux' | 'android' | 'ios' | 'web';
+
+export interface ClientDeviceInfo {
+  device_id: string;
+  display_name: string;
+  device_kind: DeviceKind;
+  os: DeviceOs;
+  linked_host_id?: string | null;
+}
+
+export interface ClientDeviceSummary {
+  device_id: string;
+  display_name: string;
+  device_kind: DeviceKind;
+  os: DeviceOs;
+  online: boolean;
+  bound_at_ms: number;
+  last_seen_ms: number;
+  linked_host_id?: string | null;
 }
 
 export interface IceServerConfig {
@@ -83,15 +105,21 @@ export const ERROR_CODES = [
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 export type SignalingMessage =
-  | { type: 'client_auth'; token: string }
+  | { type: 'client_auth'; token: string; device?: ClientDeviceInfo }
   | {
       type: 'client_authenticated';
       user: UserProfile;
       hosts: HostSummary[];
       active_host_id?: string | null;
+      client_devices?: ClientDeviceSummary[];
     }
   | { type: 'client_list_hosts' }
-  | { type: 'host_list'; hosts: HostSummary[]; active_host_id?: string | null }
+  | {
+      type: 'host_list';
+      hosts: HostSummary[];
+      active_host_id?: string | null;
+      client_devices?: ClientDeviceSummary[];
+    }
   | {
       type: 'session_request';
       host_id: string;
@@ -484,6 +512,7 @@ export interface LocalHostSettings {
   clipboardEnabled: boolean;
   ffmpegPath: string;
   minimizeToTray: boolean;
+  autoHostOnLogin: boolean;
 }
 
 /** 持久化在本地的远程键鼠手感、光标和弱网自适应偏好。 */
@@ -506,6 +535,8 @@ const LOCAL_HOST_STORAGE_KEY = 'telekin.localHost.v1';
 const SETTINGS_STORAGE_KEY = 'telekin.settings.v1';
 const AUTH_STORAGE_KEY = 'telekin.auth.v1';
 const REMOTE_INPUT_STORAGE_KEY = 'telekin.remoteInput.v1';
+const DEVICE_ID_STORAGE_KEY = 'telekin.deviceId.v1';
+let fallbackDeviceId: string | undefined;
 
 /** 返回内置或构建环境变量指定的默认信令 WebSocket 地址。 */
 export function getDefaultSignalingWsUrl(): string {
@@ -536,6 +567,84 @@ function detectDefaultClientName(): string {
   if (/Windows/i.test(ua)) return COPY.clientNames.windows;
   if (/Mac/i.test(ua)) return COPY.clientNames.macos;
   return COPY.clientNames.defaultWeb;
+}
+
+/** 优先读取已保存的设备标识，存储不可用时在当前页面中复用。 */
+function getOrCreateClientDeviceId(): string {
+  let storage: Storage | undefined;
+  try {
+    storage = typeof window === 'undefined' ? undefined : window.localStorage;
+    const savedId = storage?.getItem(DEVICE_ID_STORAGE_KEY);
+    if (savedId && /^[a-zA-Z0-9_-]{3,64}$/.test(savedId)) {
+      fallbackDeviceId = savedId;
+      return savedId;
+    }
+  } catch {
+    // 隐私模式或嵌入环境可能禁止本地存储。
+  }
+
+  if (!fallbackDeviceId) {
+    const bytes = new Uint8Array(6);
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(bytes);
+    } else {
+      bytes.forEach((_, index) => { bytes[index] = Math.floor(Math.random() * 256); });
+    }
+    fallbackDeviceId = `dev-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+  }
+  try {
+    storage?.setItem(DEVICE_ID_STORAGE_KEY, fallbackDeviceId);
+  } catch {
+    // 写入受限时仍可使用当前页面的设备标识。
+  }
+  return fallbackDeviceId;
+}
+
+/** 为账号自动绑定生成稳定标识、设备类别与可识别的设备名称。 */
+export function getOrCreateClientDeviceInfo(options: {
+  platformOs: string;
+  isTauri: boolean;
+  customName?: string;
+  linkedHostId?: string | null;
+}): ClientDeviceInfo {
+  const { platformOs, isTauri, customName, linkedHostId } = options;
+  const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
+  const minScreen = typeof screen === 'undefined' ? 0 : Math.min(screen.width, screen.height);
+  const name = customName?.trim();
+  let os: DeviceOs = 'web';
+  let deviceKind: DeviceKind = 'desktop';
+  let displayName: string = name || COPY.clientNames.defaultWeb;
+
+  if (platformOs === 'android' || /Android/i.test(ua)) {
+    os = 'android';
+    deviceKind = /Tablet|Pad/i.test(ua) || (minScreen >= 600 && !/Mobile/i.test(ua)) ? 'tablet' : 'mobile';
+    const genericName = /^(?:android(?:[ -]?(?:浏览器|browser|webview))?|chrome(?: mobile)?|telekin web|webview)$/i;
+    const uaModel = /;\s*([^;()]+?)\s+Build\//i.exec(ua)?.[1]?.trim();
+    const customAndroidName = name && !genericName.test(name) ? name : undefined;
+    displayName = getNativeAndroidDeviceName() || customAndroidName || uaModel
+      || (deviceKind === 'tablet' ? 'Android 平板' : 'Android 手机');
+  } else if (platformOs === 'ios' || /iPhone|iPad|iPod/i.test(ua)) {
+    os = 'ios';
+    deviceKind = /iPad/i.test(ua) ? 'tablet' : 'mobile';
+    displayName = name || (deviceKind === 'tablet' ? 'iPad' : /iPod/i.test(ua) ? 'iPod' : 'iPhone');
+  } else if (platformOs === 'windows' || /Windows/i.test(ua)) {
+    os = 'windows';
+    displayName = name || (isTauri ? 'Windows 电脑' : COPY.clientNames.windows);
+  } else if (platformOs === 'macos' || /Mac/i.test(ua)) {
+    os = 'macos';
+    displayName = name || (isTauri ? 'Mac 电脑' : COPY.clientNames.macos);
+  } else if (platformOs === 'linux' || /Linux/i.test(ua)) {
+    os = 'linux';
+    displayName = name || 'Linux 电脑';
+  }
+
+  return {
+    device_id: getOrCreateClientDeviceId(),
+    display_name: displayName,
+    device_kind: deviceKind,
+    os,
+    linked_host_id: linkedHostId ?? null,
+  };
 }
 
 /** 显式配置优先；留空或无效时默认使用内置的 VPS 信令服务器地址。 */
@@ -583,6 +692,7 @@ export function createDefaultLocalHostSettings(): LocalHostSettings {
     clipboardEnabled: true,
     ffmpegPath: '',
     minimizeToTray: true,
+    autoHostOnLogin: true,
   };
 }
 
@@ -613,6 +723,7 @@ export function loadLocalHostSettings(storage?: Pick<Storage, 'getItem'>): Local
       clipboardEnabled: typeof parsed.clipboardEnabled === 'boolean' ? parsed.clipboardEnabled : defaults.clipboardEnabled,
       ffmpegPath: typeof parsed.ffmpegPath === 'string' ? parsed.ffmpegPath : defaults.ffmpegPath,
       minimizeToTray: typeof parsed.minimizeToTray === 'boolean' ? parsed.minimizeToTray : defaults.minimizeToTray,
+      autoHostOnLogin: typeof parsed.autoHostOnLogin === 'boolean' ? parsed.autoHostOnLogin : defaults.autoHostOnLogin,
     };
   } catch {
     return defaults;

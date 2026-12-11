@@ -11,6 +11,7 @@
 //!
 //! 通过 Tokio 调度采集、编码和数据通道任务。上层信令负责账号认证、会话路由和重连。
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ use tracing::{debug, info, warn};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
@@ -316,6 +318,7 @@ pub struct HostRtcSession {
     /// 信令服务分配的会话标识，用于匹配 SDP、ICE 和结束通知。
     pub session_id: String,
     pc: Arc<RTCPeerConnection>,
+    rtc_failed: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
     input: Arc<Mutex<DesktopController>>,
 }
@@ -333,6 +336,38 @@ impl HostRtcSession {
         resolved_encoder: ResolvedEncoder,
         signaling_tx: mpsc::Sender<SignalingMessage>,
         agent_hub: Arc<AgentControlHub>,
+    ) -> Result<Self, String> {
+        let ffmpeg_path = config.ffmpeg_path.clone();
+        let codec_caps =
+            tokio::task::spawn_blocking(move || probe_codec_capabilities(&ffmpeg_path))
+                .await
+                .unwrap_or_default();
+        Self::start_with_codec_capabilities(
+            session_id,
+            client_name,
+            ice_servers,
+            config,
+            monitors,
+            resolved_encoder,
+            signaling_tx,
+            agent_hub,
+            codec_caps,
+        )
+        .await
+    }
+
+    /// 使用已探测的编码能力建立会话，避免每次接入时重新启动 FFmpeg 探测进程。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_with_codec_capabilities(
+        session_id: String,
+        client_name: String,
+        ice_servers: Vec<IceServerConfig>,
+        config: HostConfig,
+        monitors: Vec<MonitorInfo>,
+        resolved_encoder: ResolvedEncoder,
+        signaling_tx: mpsc::Sender<SignalingMessage>,
+        agent_hub: Arc<AgentControlHub>,
+        codec_caps: HostCodecCapabilities,
     ) -> Result<Self, String> {
         let mut media_engine = MediaEngine::default();
 
@@ -355,24 +390,30 @@ impl HostRtcSession {
             },
         ];
 
-        media_engine
-            .register_codec(
-                RTCRtpCodecParameters {
-                    capability: RTCRtpCodecCapability {
-                        mime_type: MIME_TYPE_H264.to_owned(),
-                        clock_rate: 90000,
-                        channels: 0,
-                        sdp_fmtp_line:
-                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                                .to_owned(),
-                        rtcp_feedback: video_rtcp_feedback,
+        // Android WebView 可能只在 Offer 中声明部分 H.264 配置。
+        for (payload_type, profile) in [
+            (102, "42e01f"),
+            (106, "42001f"),
+            (108, "4d001f"),
+            (112, "640c1f"),
+        ] {
+            media_engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        capability: RTCRtpCodecCapability {
+                            mime_type: MIME_TYPE_H264.to_owned(),
+                            clock_rate: 90000,
+                            channels: 0,
+                            sdp_fmtp_line: format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={profile}"),
+                            rtcp_feedback: video_rtcp_feedback.clone(),
+                        },
+                        payload_type,
+                        ..Default::default()
                     },
-                    payload_type: 102,
-                    ..Default::default()
-                },
-                RTPCodecType::Video,
-            )
-            .map_err(|e| format!("注册 H.264 编解码器失败: {e}"))?;
+                    RTPCodecType::Video,
+                )
+                .map_err(|e| format!("注册 H.264 编解码器失败: {e}"))?;
+        }
 
         media_engine
             .register_codec(
@@ -395,7 +436,14 @@ impl HostRtcSession {
         registry = register_default_interceptors(registry, &mut media_engine)
             .map_err(|e| format!("注册 WebRTC 拦截器失败: {e}"))?;
 
+        // 排除 Fake-IP TUN 和 IPv4 链路本地地址，避免发布不可达的候选。
+        let mut setting_engine = SettingEngine::default();
+        setting_engine.set_ip_filter(Box::new(|ip: IpAddr| match ip {
+            IpAddr::V4(ip) => !matches!(ip.octets(), [198, 18 | 19, ..] | [169, 254, ..]),
+            IpAddr::V6(_) => true,
+        }));
         let api = APIBuilder::new()
+            .with_setting_engine(setting_engine)
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .build();
@@ -422,9 +470,7 @@ impl HostRtcSession {
             RTCRtpCodecCapability {
                 mime_type: MIME_TYPE_H264.to_owned(),
                 clock_rate: 90000,
-                sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                        .to_owned(),
+                sdp_fmtp_line: String::new(),
                 ..Default::default()
             },
             "telekin-video".to_owned(),
@@ -459,11 +505,6 @@ impl HostRtcSession {
         let takeover_signal = agent_hub.takeover_signal();
         let counters = Arc::new(TelemetryCounters::new(&config));
         let control_dc_slot: DataChannelSlot = Arc::new(Mutex::new(None));
-        let ffmpeg_path = config.ffmpeg_path.clone();
-        let codec_caps =
-            tokio::task::spawn_blocking(move || probe_codec_capabilities(&ffmpeg_path))
-                .await
-                .unwrap_or_default();
         let features = Arc::new(SessionFeatures {
             privacy_screen: Arc::new(DwmPrivacyScreen::new()),
             display_manager: Arc::new(SyncMutex::new(DisplayTopologyManager::new())),
@@ -509,49 +550,59 @@ impl HostRtcSession {
             }));
         }
 
-        // 2. 断开时释放键鼠，失败或关闭时另行通知推流任务退出
+        // 2. 暂时断线时释放人工输入；连接失败或关闭时结束推流并恢复显示设置。
+        let (rtc_failed_tx, rtc_failed) = watch::channel(false);
         {
             let sid = session_id.clone();
             let sd_tx = shutdown_tx.clone();
             let input_ref = Arc::clone(&input);
             let features = Arc::clone(&features);
             let cfg_tx = stream_cfg_tx.clone();
-            let test_pattern = config.test_pattern;
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let sid = sid.clone();
                 let sd_tx = sd_tx.clone();
                 let input_ref = Arc::clone(&input_ref);
                 let features = Arc::clone(&features);
                 let cfg_tx = cfg_tx.clone();
+                let rtc_failed_tx = rtc_failed_tx.clone();
+                let signaling_tx = signaling_tx.clone();
                 Box::pin(async move {
                     info!(session_id = %sid, state = ?state, "WebRTC 连接状态变更");
-                    if matches!(
-                        state,
-                        RTCPeerConnectionState::Failed
-                            | RTCPeerConnectionState::Closed
-                            | RTCPeerConnectionState::Disconnected
-                    ) {
-                        let mut controller = input_ref.lock().await;
-                        features.restore();
-                        controller.human_release_all();
-                        if state == RTCPeerConnectionState::Disconnected {
-                            replace_monitors(
-                                &cfg_tx,
-                                &mut controller,
-                                enumerate_monitors(test_pattern),
-                            );
-                        } else if !controller.ownership_state().mode.is_agent() {
-                            controller.invalidate_observations();
+                    match state {
+                        RTCPeerConnectionState::Connected => {
+                            features.reconnect(&sd_tx);
+                            cfg_tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
                         }
-                        drop(controller);
-                        if matches!(
-                            state,
-                            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
-                        ) {
-                            let _ = sd_tx.send(true);
+                        RTCPeerConnectionState::Disconnected => {
+                            input_ref.lock().await.human_release_all();
                         }
-                    } else if state == RTCPeerConnectionState::Connected {
-                        features.reconnect(&sd_tx);
+                        RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                            {
+                                let mut controller = input_ref.lock().await;
+                                features.restore();
+                                controller.human_release_all();
+                                if !controller.ownership_state().mode.is_agent() {
+                                    controller.invalidate_observations();
+                                }
+                                let _ = sd_tx.send(true);
+                            }
+                            if state == RTCPeerConnectionState::Failed {
+                                let close = SignalingMessage::SessionClose {
+                                    session_id: sid,
+                                    reason: Some("rtc_failed".to_string()),
+                                };
+                                // 写队列拥塞时异步补发，避免阻塞 PeerConnection 的关闭回调。
+                                if let Err(mpsc::error::TrySendError::Full(close)) =
+                                    signaling_tx.try_send(close)
+                                {
+                                    tokio::spawn(async move {
+                                        let _ = signaling_tx.send(close).await;
+                                    });
+                                }
+                                rtc_failed_tx.send_replace(true);
+                            }
+                        }
+                        _ => {}
                     }
                 })
             }));
@@ -1173,9 +1224,18 @@ impl HostRtcSession {
             },
             session_id,
             pc,
+            rtc_failed,
             shutdown_tx,
             input,
         })
+    }
+
+    /// 等待 RTC 失败以通知信令循环清理当前会话。
+    pub(crate) async fn wait_for_failure(&mut self) {
+        // `wait_for` 可在 select! 分支取消后安全重试。
+        if self.rtc_failed.wait_for(|failed| *failed).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// 为嵌入式宿主组件提供与 RTC 人类输入共用的桌面权威入口。

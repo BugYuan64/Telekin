@@ -12,12 +12,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use telekin_protocol::{ErrorCode, HostSummary, IceServerConfig, PROTOCOL_VERSION, UserProfile};
+use telekin_protocol::{
+    ClientDeviceInfo, ClientDeviceSummary, ErrorCode, HostSummary, IceServerConfig,
+    PROTOCOL_VERSION, UserProfile,
+};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::accounts::{PASSWORD_RESET_COOLDOWN_SECS, PASSWORD_RESET_TTL_SECS};
+use crate::accounts::{
+    PASSWORD_RESET_COOLDOWN_SECS, PASSWORD_RESET_TTL_SECS, REGISTER_CODE_COOLDOWN_SECS,
+    REGISTER_CODE_TTL_SECS,
+};
 use crate::registry::SignalingState;
 use crate::ws::ws_handler;
 use tracing::{error, info};
@@ -29,6 +35,7 @@ struct HealthResponse {
     online_hosts: usize,
     storage: &'static str,
     password_reset_enabled: bool,
+    register_verification_required: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +50,10 @@ struct RegisterRequest {
     password: String,
     #[serde(default)]
     display_name: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    device: Option<ClientDeviceInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +62,8 @@ struct LoginRequest {
     password: String,
     #[serde(default)]
     client_label: Option<String>,
+    #[serde(default)]
+    device: Option<ClientDeviceInfo>,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +80,7 @@ struct MeResponse {
 #[derive(Debug, Serialize)]
 struct DevicesResponse {
     hosts: Vec<HostSummary>,
+    client_devices: Vec<ClientDeviceSummary>,
     active_host_id: Option<String>,
 }
 
@@ -81,12 +95,12 @@ struct OkResponse {
 }
 
 #[derive(Debug, Deserialize)]
-struct PasswordResetRequestBody {
+struct EmailCodeRequest {
     email: String,
 }
 
 #[derive(Debug, Serialize)]
-struct PasswordResetRequestResponse {
+struct EmailCodeResponse {
     ok: bool,
     cooldown_secs: u64,
     expires_in_secs: u64,
@@ -103,24 +117,22 @@ struct PasswordResetConfirmBody {
 pub fn build_router(state: SignalingState, static_dir: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers([
-            header::CONTENT_TYPE,
-            header::AUTHORIZATION,
-            header::ACCEPT,
-        ]);
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
 
     let router = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/auth/register", post(register_handler))
+        .route("/api/auth/register/code", post(register_code_handler))
         .route("/api/auth/login", post(login_handler))
-        .route("/api/auth/password-reset/request", post(password_reset_request_handler))
-        .route("/api/auth/password-reset/confirm", post(password_reset_confirm_handler))
+        .route(
+            "/api/auth/password-reset/request",
+            post(password_reset_request_handler),
+        )
+        .route(
+            "/api/auth/password-reset/confirm",
+            post(password_reset_confirm_handler),
+        )
         .route("/api/auth/logout", post(logout_handler))
         .route("/api/auth/me", get(me_handler))
         .route("/api/devices", get(devices_handler))
@@ -153,9 +165,7 @@ fn error_response(code: ErrorCode, message: String) -> Response {
         ErrorCode::EmailAlreadyExists
         | ErrorCode::HostIdTaken
         | ErrorCode::AlreadyControlling
-        | ErrorCode::HostBusy => {
-            StatusCode::CONFLICT
-        }
+        | ErrorCode::HostBusy => StatusCode::CONFLICT,
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ErrorCode::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -201,6 +211,7 @@ async fn health_handler(State(state): State<SignalingState>) -> Json<HealthRespo
         online_hosts: state.total_online_hosts().await,
         storage: state.storage_backend(),
         password_reset_enabled: state.mailer().is_some(),
+        register_verification_required: state.mailer().is_some(),
     })
 }
 
@@ -210,13 +221,43 @@ async fn register_handler(
     State(state): State<SignalingState>,
     Json(req): Json<RegisterRequest>,
 ) -> Response {
-    match state
-        .accounts()
-        .register(&req.email, &req.password, req.display_name.as_deref(), "web-register")
-        .await
-    {
+    let accounts = state.accounts();
+    let display_name = req.display_name.as_deref();
+    let code = req
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty());
+    let result = if let Some(code) = code {
+        accounts
+            .register_with_verification(
+                &req.email,
+                &req.password,
+                display_name,
+                code,
+                "web-register",
+            )
+            .await
+    } else if state.mailer().is_some() {
+        return error_response(
+            ErrorCode::InvalidPayload,
+            "请输入 6 位数字注册验证码".to_string(),
+        );
+    } else {
+        accounts
+            .register(&req.email, &req.password, display_name, "web-register")
+            .await
+    };
+    match result {
         Ok((user, access_token)) => {
-            (StatusCode::CREATED, Json(AuthResponse { access_token, user })).into_response()
+            if let Some(device) = req.device {
+                state.bind_http_client_device(&user.user_id, &device).await;
+            }
+            (
+                StatusCode::CREATED,
+                Json(AuthResponse { access_token, user }),
+            )
+                .into_response()
         }
         Err((code, msg)) => error_response(code, msg),
     }
@@ -235,16 +276,60 @@ async fn login_handler(
         .await
     {
         Ok((user, access_token)) => {
+            if let Some(device) = req.device {
+                state.bind_http_client_device(&user.user_id, &device).await;
+            }
             (StatusCode::OK, Json(AuthResponse { access_token, user })).into_response()
         }
         Err((code, msg)) => error_response(code, msg),
     }
 }
 
+/// 为尚未注册的邮箱生成并发送 6 位注册验证码。
+async fn register_code_handler(
+    State(state): State<SignalingState>,
+    Json(req): Json<EmailCodeRequest>,
+) -> Response {
+    let Some(mailer) = state.mailer() else {
+        return error_response(
+            ErrorCode::InternalError,
+            "服务端尚未配置邮件发送服务，暂不支持发送注册验证码".to_string(),
+        );
+    };
+    let (email, code) = match state
+        .accounts()
+        .prepare_register_verification(&req.email)
+        .await
+    {
+        Ok(prepared) => prepared,
+        Err((code, msg)) => return error_response(code, msg),
+    };
+    if let Err(err) = mailer
+        .send_register_verification_code(&email, &code, REGISTER_CODE_TTL_SECS / 60)
+        .await
+    {
+        state
+            .accounts()
+            .rollback_failed_register_email(&email, &code)
+            .await;
+        error!(email = %email, error = %err, "发送注册验证码邮件失败");
+        return error_response(
+            ErrorCode::InternalError,
+            "验证码邮件发送失败，请稍后重试或检查服务端邮件配置".to_string(),
+        );
+    }
+    Json(EmailCodeResponse {
+        ok: true,
+        cooldown_secs: REGISTER_CODE_COOLDOWN_SECS,
+        expires_in_secs: REGISTER_CODE_TTL_SECS,
+    })
+    .into_response()
+}
+
 /// 生成 6 位密码重置验证码并通过配置的邮件服务发送到目标邮箱。
 async fn password_reset_request_handler(
     State(state): State<SignalingState>,
-    Json(req): Json<PasswordResetRequestBody>,
+    Json(req): Json<EmailCodeRequest>,
 ) -> Response {
     let Some(mailer) = state.mailer() else {
         return error_response(
@@ -264,7 +349,10 @@ async fn password_reset_request_handler(
             .send_password_reset_code(&normalized_email, &code, ttl_mins)
             .await
         {
-            state.accounts().rollback_password_reset(&normalized_email).await;
+            state
+                .accounts()
+                .rollback_password_reset(&normalized_email)
+                .await;
             error!(email = %normalized_email, error = %err, "发送密码重置验证码邮件失败");
             return error_response(
                 ErrorCode::InternalError,
@@ -276,7 +364,7 @@ async fn password_reset_request_handler(
 
     (
         StatusCode::OK,
-        Json(PasswordResetRequestResponse {
+        Json(EmailCodeResponse {
             ok: true,
             cooldown_secs: PASSWORD_RESET_COOLDOWN_SECS,
             expires_in_secs: PASSWORD_RESET_TTL_SECS,
@@ -327,11 +415,12 @@ async fn devices_handler(State(state): State<SignalingState>, headers: HeaderMap
         Ok(res) => res,
         Err(resp) => return resp,
     };
-    let (hosts, active_host_id) = state.list_user_hosts(&user.user_id).await;
+    let (hosts, client_devices, active_host_id) = state.list_user_devices_full(&user.user_id).await;
     (
         StatusCode::OK,
         Json(DevicesResponse {
             hosts,
+            client_devices,
             active_host_id,
         }),
     )
@@ -351,7 +440,10 @@ async fn unbind_device_handler(
     };
     match state.unbind_user_device(&user.user_id, &host_id).await {
         Ok(true) => (StatusCode::OK, Json(OkResponse { ok: true })).into_response(),
-        Ok(false) => error_response(ErrorCode::HostNotFound, "当前账号下未找到该设备".to_string()),
+        Ok(false) => error_response(
+            ErrorCode::HostNotFound,
+            "当前账号下未找到该设备".to_string(),
+        ),
         Err((code, msg)) => error_response(code, msg),
     }
 }

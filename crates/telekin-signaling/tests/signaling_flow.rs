@@ -1,8 +1,11 @@
 //! `telekin-signaling` v2 邮箱账号绑定、账号隔离与单设备独占控制集成测试。
 
 use futures_util::{SinkExt, StreamExt};
-use telekin_protocol::{ErrorCode, HostCapabilities, MonitorInfo, SignalingMessage};
-use telekin_signaling::{SignalingConfig, SignalingState, build_router};
+use telekin_protocol::{
+    ClientDeviceInfo, ClientDeviceSummary, DeviceKind, DeviceOs, ErrorCode, HostCapabilities,
+    MonitorInfo, SignalingMessage,
+};
+use telekin_signaling::{AccountStore, MailConfig, SignalingConfig, SignalingState, build_router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
@@ -16,6 +19,10 @@ async fn spawn_test_server(auth_max_failures: usize) -> (String, SignalingState)
         auth_window_secs: 60,
         ..SignalingConfig::default()
     };
+    spawn_test_server_with_config(cfg).await
+}
+
+async fn spawn_test_server_with_config(cfg: SignalingConfig) -> (String, SignalingState) {
     let state = SignalingState::new(cfg).expect("init state");
     let app = build_router(state.clone(), None);
 
@@ -133,7 +140,14 @@ async fn account_isolation_auto_bind_and_single_device_control() {
 
     // 3. Bob 登录控制端：完全看不到 Alice 的设备，也无法发起连接
     let (mut bob_client_ws, _) = connect_async(&ws_url).await.expect("bob client");
-    send_msg(&mut bob_client_ws, &SignalingMessage::ClientAuth { token: bob_token }).await;
+    send_msg(
+        &mut bob_client_ws,
+        &SignalingMessage::ClientAuth {
+            token: bob_token,
+            device: None,
+        },
+    )
+    .await;
     match recv_msg(&mut bob_client_ws).await {
         SignalingMessage::ClientAuthenticated { hosts, .. } => assert!(hosts.is_empty()),
         other => panic!("expected ClientAuthenticated, got {other:?}"),
@@ -158,6 +172,7 @@ async fn account_isolation_auto_bind_and_single_device_control() {
         &mut alice_client_ws,
         &SignalingMessage::ClientAuth {
             token: alice_token,
+            device: None,
         },
     )
     .await;
@@ -181,7 +196,9 @@ async fn account_isolation_auto_bind_and_single_device_control() {
     .await;
     let sid1 = loop {
         match recv_msg(&mut alice_client_ws).await {
-            SignalingMessage::SessionAccepted { session_id, host, .. } => {
+            SignalingMessage::SessionAccepted {
+                session_id, host, ..
+            } => {
                 assert_eq!(host.host_id, "alice-pc-1");
                 break session_id;
             }
@@ -232,7 +249,9 @@ async fn account_isolation_auto_bind_and_single_device_control() {
     .await;
     let sid2 = loop {
         match recv_msg(&mut alice_client_ws).await {
-            SignalingMessage::SessionAccepted { session_id, host, .. } => {
+            SignalingMessage::SessionAccepted {
+                session_id, host, ..
+            } => {
                 assert_eq!(host.host_id, "alice-pc-2");
                 break session_id;
             }
@@ -328,8 +347,22 @@ async fn single_controller_per_device_blocks_second_controller_until_release() {
     // 同一账号的两个控制端（例如电脑浏览器 + 手机浏览器）同时在线
     let (mut ctrl_a, _) = connect_async(&ws_url).await.expect("ctrl_a");
     let (mut ctrl_b, _) = connect_async(&ws_url).await.expect("ctrl_b");
-    send_msg(&mut ctrl_a, &SignalingMessage::ClientAuth { token: token.clone() }).await;
-    send_msg(&mut ctrl_b, &SignalingMessage::ClientAuth { token }).await;
+    send_msg(
+        &mut ctrl_a,
+        &SignalingMessage::ClientAuth {
+            token: token.clone(),
+            device: None,
+        },
+    )
+    .await;
+    send_msg(
+        &mut ctrl_b,
+        &SignalingMessage::ClientAuth {
+            token,
+            device: None,
+        },
+    )
+    .await;
     let _ = recv_msg(&mut ctrl_a).await;
     let _ = recv_msg(&mut ctrl_b).await;
 
@@ -345,7 +378,9 @@ async fn single_controller_per_device_blocks_second_controller_until_release() {
     .await;
     let sid_a = loop {
         match recv_msg(&mut ctrl_a).await {
-            SignalingMessage::SessionAccepted { session_id, host, .. } => {
+            SignalingMessage::SessionAccepted {
+                session_id, host, ..
+            } => {
                 assert_eq!(host.active_client_name.as_deref(), Some("Laptop Chrome"));
                 break session_id;
             }
@@ -374,7 +409,10 @@ async fn single_controller_per_device_blocks_second_controller_until_release() {
                     break;
                 }
                 SignalingMessage::HostList { hosts, .. } => {
-                    assert_eq!(hosts[0].active_client_name.as_deref(), Some("Laptop Chrome"));
+                    assert_eq!(
+                        hosts[0].active_client_name.as_deref(),
+                        Some("Laptop Chrome")
+                    );
                     continue;
                 }
                 other => panic!("expected HostBusy for ctrl_b, got {other:?}"),
@@ -441,7 +479,7 @@ async fn unbind_device_delivers_session_close_to_active_host_and_client() {
         assert!(matches!(recv_msg(&mut host).await, SignalingMessage::HostRegistered { .. }));
 
         let (mut client, _) = connect_async(&ws_url).await.expect("client connect");
-        send_msg(&mut client, &SignalingMessage::ClientAuth { token: token.clone() }).await;
+        send_msg(&mut client, &SignalingMessage::ClientAuth { token: token.clone(), device: None }).await;
         assert!(matches!(recv_msg(&mut client).await, SignalingMessage::ClientAuthenticated { .. }));
         send_msg(
             &mut client,
@@ -483,7 +521,7 @@ async fn unbind_device_delivers_session_close_to_active_host_and_client() {
             }
         }
         assert!(matches!(recv_msg(&mut client).await,
-            SignalingMessage::HostList { hosts, active_host_id: None } if hosts.is_empty()
+            SignalingMessage::HostList { hosts, active_host_id: None, .. } if hosts.is_empty()
         ));
         assert_eq!(state.total_online_hosts().await, 0);
     })
@@ -507,7 +545,10 @@ async fn authenticated_connections_reject_reauthentication() {
         monitors: sample_monitors(),
         capabilities: sample_caps(),
     };
-    let client_auth = SignalingMessage::ClientAuth { token };
+    let client_auth = SignalingMessage::ClientAuth {
+        token,
+        device: None,
+    };
 
     timeout(Duration::from_secs(5), async {
         let (mut host, _) = connect_async(&ws_url).await.expect("host connect");
@@ -636,4 +677,304 @@ async fn password_reset_verifies_code_rotates_password_and_revokes_tokens() {
         .await
         .expect_err("code cannot be replayed");
     assert_eq!(replay.0, ErrorCode::AuthFailed);
+}
+
+/// 验证注册验证码的格式、尝试上限、冷却、回滚和一次性消费。
+#[tokio::test]
+async fn registration_verification_is_rate_limited_and_consumed() {
+    let accounts = AccountStore::open(None, 5, 60, 1).unwrap();
+    let (email, code) = accounts
+        .prepare_register_verification(" Verify@Example.COM ")
+        .await
+        .unwrap();
+    assert_eq!(email, "verify@example.com");
+    assert_eq!(code.len(), 6);
+    assert!(code.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(
+        accounts
+            .prepare_register_verification(&email)
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::RateLimited
+    );
+    let password = "VerifyPass123";
+    for _ in 0..5 {
+        assert_eq!(
+            accounts
+                .register_with_verification(&email, password, None, "abc", "test")
+                .await
+                .unwrap_err()
+                .0,
+            ErrorCode::InvalidPayload
+        );
+    }
+    let wrong_code = if code == "000000" { "111111" } else { "000000" };
+    for _ in 0..5 {
+        let error = accounts
+            .register_with_verification(&email, password, None, wrong_code, "test")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            (
+                ErrorCode::AuthFailed,
+                "注册验证码不正确，请检查后重试".to_string()
+            )
+        );
+    }
+    let error = accounts
+        .register_with_verification(&email, password, None, &code, "test")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        (
+            ErrorCode::AuthFailed,
+            "注册验证码已过期或错误次数过多，请重新获取".to_string()
+        )
+    );
+
+    accounts.rollback_register_verification(&email).await;
+    let (_, code) = accounts
+        .prepare_register_verification(&email)
+        .await
+        .unwrap();
+    let (user, token) = accounts
+        .register_with_verification(&email, password, Some("Verified"), &code, "test")
+        .await
+        .unwrap();
+    assert_eq!(accounts.verify_token(&token).await, Some(user));
+    assert_eq!(
+        accounts
+            .prepare_register_verification(&email)
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::EmailAlreadyExists
+    );
+    assert_eq!(
+        accounts
+            .register_with_verification(&email, password, None, &code, "test")
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::AuthFailed
+    );
+}
+
+fn sample_client_device() -> ClientDeviceInfo {
+    ClientDeviceInfo {
+        device_id: "android-01".to_string(),
+        display_name: "Android Controller".to_string(),
+        device_kind: DeviceKind::Mobile,
+        os: DeviceOs::Android,
+        linked_host_id: Some("desk-host".to_string()),
+    }
+}
+
+async fn request_json(
+    addr: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(addr).await.expect("HTTP connect");
+    let authorization = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("send request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("read response");
+    let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+    let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).expect("response JSON"))
+}
+
+/// HTTP 登录绑定设备，WebSocket 更新在线状态，解绑后实时移除列表项。
+#[tokio::test]
+async fn client_device_auto_binding_broadcasts_presence_and_removal() {
+    timeout(Duration::from_secs(10), async {
+        let (url, state) = spawn_test_server(5).await;
+        let addr = url.trim_start_matches("ws://").trim_end_matches("/ws");
+        let (_, observer_token) = state.accounts()
+            .register("device@example.com", "DevicePass123", None, "test").await.unwrap();
+        let device = sample_client_device();
+        let login_body = serde_json::json!({
+            "email": "device@example.com", "password": "DevicePass123", "device": &device,
+        });
+        let (status, response) = request_json(addr, "POST", "/api/auth/login", None, &login_body.to_string()).await;
+        assert_eq!(status, 200);
+        let login_token = response["access_token"].as_str().unwrap().to_owned();
+        let (status, response) = request_json(addr, "GET", "/api/devices", Some(&observer_token), "").await;
+        assert_eq!(status, 200);
+        let offline: Vec<ClientDeviceSummary> = serde_json::from_value(response["client_devices"].clone()).unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].device_id, device.device_id);
+        assert!(!offline[0].online);
+
+        let (mut observer, _) = connect_async(&url).await.expect("observer connect");
+        send_msg(&mut observer, &SignalingMessage::ClientAuth { token: observer_token.clone(), device: None }).await;
+        assert!(matches!(recv_msg(&mut observer).await,
+            SignalingMessage::ClientAuthenticated { client_devices, .. } if client_devices == offline));
+
+        let (mut client, _) = connect_async(&url).await.expect("client connect");
+        let standalone = ClientDeviceInfo { device_id: "ws-only-01".to_string(), ..device };
+        let auth = SignalingMessage::ClientAuth { token: login_token, device: Some(standalone.clone()) };
+        send_msg(&mut client, &auth).await;
+        let SignalingMessage::ClientAuthenticated { client_devices, .. } = recv_msg(&mut client).await else {
+            panic!("expected ClientAuthenticated");
+        };
+        assert_eq!(client_devices.len(), 2);
+        assert_eq!(client_devices[0].device_id, standalone.device_id);
+        assert!(client_devices[0].online);
+        assert_eq!(client_devices[0].linked_host_id, standalone.linked_host_id);
+        assert_eq!(client_devices[1], offline[0]);
+        assert!(matches!(recv_msg(&mut observer).await,
+            SignalingMessage::HostList { client_devices: devices, .. } if devices == client_devices));
+
+        client.close(None).await.expect("close client");
+        assert!(matches!(recv_msg(&mut observer).await,
+            SignalingMessage::HostList { client_devices, .. }
+                if client_devices.len() == 2 && client_devices.iter().all(|device| !device.online)));
+
+        let path = format!("/api/devices/{}", standalone.device_id);
+        let (status, _) = request_json(addr, "DELETE", &path, Some(&observer_token), "").await;
+        assert_eq!(status, 200);
+        assert!(matches!(recv_msg(&mut observer).await,
+            SignalingMessage::HostList { client_devices, .. } if client_devices == offline));
+        let (status, _) = request_json(addr, "DELETE", &path, Some(&observer_token), "").await;
+        assert_eq!(status, 404);
+    }).await.expect("device changes published promptly");
+}
+
+/// 保留无邮件模式的 HTTP 验证码注册与健康检查兼容行为。
+#[tokio::test]
+async fn http_registration_uses_supplied_code_without_mailer() {
+    timeout(Duration::from_secs(10), async {
+        let (url, state) = spawn_test_server(5).await;
+        let addr = url.trim_start_matches("ws://").trim_end_matches("/ws");
+        let (status, health) = request_json(addr, "GET", "/api/health", None, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(health["register_verification_required"], false);
+        let email = "signup@example.com";
+        let body = serde_json::json!({ "email": email });
+        let (status, body) = request_json(addr, "POST", "/api/auth/register/code", None, &body.to_string()).await;
+        assert_eq!(status, 500);
+        assert_eq!(body["code"], "internal_error");
+        let (_, code) = state.accounts().prepare_register_verification(email).await.unwrap();
+        let body = serde_json::json!({
+            "email": email, "password": "SignupPass123", "code": code, "device": sample_client_device(),
+        }).to_string();
+        let (status, registration) = request_json(addr, "POST", "/api/auth/register", None, &body).await;
+        assert_eq!(status, 201);
+        let token = registration["access_token"].as_str().unwrap();
+        let (_, devices) = request_json(addr, "GET", "/api/devices", Some(token), "").await;
+        assert_eq!(devices["client_devices"][0]["device_id"], "android-01");
+        assert_eq!(devices["client_devices"][0]["online"], false);
+        let (status, _) = request_json(addr, "POST", "/api/auth/register", None, &body).await;
+        assert_eq!(status, 401);
+    }).await.expect("registration completes promptly");
+}
+
+/// 启用邮件配置后，HTTP 注册缺少验证码时直接拒绝，无需访问邮件服务。
+#[tokio::test]
+async fn http_registration_requires_code_when_mailer_is_configured() {
+    timeout(Duration::from_secs(10), async {
+        let (url, state) = spawn_test_server_with_config(SignalingConfig {
+            data_dir: None,
+            mail: Some(MailConfig {
+                from_email: "telekin@example.com".to_string(),
+                resend_api_key: Some("test-placeholder".to_string()),
+                ..MailConfig::default()
+            }),
+            ..SignalingConfig::default()
+        })
+        .await;
+        let addr = url.trim_start_matches("ws://").trim_end_matches("/ws");
+        let (status, health) = request_json(addr, "GET", "/api/health", None, "").await;
+        assert_eq!(status, 200);
+        assert_eq!(health["register_verification_required"], true);
+        let email = "required@example.com";
+        let mut body = serde_json::json!({ "email": email, "password": "RequiredPass123" });
+        let (status, error) =
+            request_json(addr, "POST", "/api/auth/register", None, &body.to_string()).await;
+        assert_eq!(status, 400);
+        assert_eq!(error["code"], "invalid_payload");
+        let (_, code) = state
+            .accounts()
+            .prepare_register_verification(email)
+            .await
+            .unwrap();
+        body["code"] = code.into();
+        let (status, _) =
+            request_json(addr, "POST", "/api/auth/register", None, &body.to_string()).await;
+        assert_eq!(status, 201);
+    })
+    .await
+    .expect("verified registration completes promptly");
+}
+
+/// 旧快照无需预迁移即可加载，新验证码和控制端记录可跨重启保留。
+#[tokio::test]
+async fn legacy_json_snapshot_retains_new_registration_and_device_data() {
+    let folder = std::env::temp_dir().join(format!("telekin-accounts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&folder).unwrap();
+    let snapshot = folder.join("accounts.json");
+    std::fs::write(
+        &snapshot,
+        r#"{"schema_version":2,"users":{},"email_to_user":{},"tokens":{},"devices":{}}"#,
+    )
+    .unwrap();
+    let (email, code) = AccountStore::open(Some(&folder), 5, 60, 1)
+        .unwrap()
+        .prepare_register_verification("json@example.com")
+        .await
+        .unwrap();
+    let store = AccountStore::open(Some(&folder), 5, 60, 1).unwrap();
+    let (user, token) = store
+        .register_with_verification(&email, "SnapshotPass123", None, &code, "test")
+        .await
+        .unwrap();
+    let mut device = sample_client_device();
+    device.display_name = format!(" {} ", "设".repeat(65));
+    let bound = store
+        .bind_or_update_client_device(&user.user_id, &device)
+        .await
+        .unwrap();
+    assert_eq!(bound.display_name.chars().count(), 64);
+    drop(store);
+    let store = AccountStore::open(Some(&folder), 5, 60, 1).unwrap();
+    assert_eq!(store.verify_token(&token).await.as_ref(), Some(&user));
+    let persisted = store.list_user_client_devices(&user.user_id).await;
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].device_id, device.device_id);
+    assert_eq!(persisted[0].bound_at_ms, bound.bound_at_ms);
+    assert!(
+        store
+            .unbind_client_device(&user.user_id, &device.device_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .register_with_verification(&email, "SnapshotPass123", None, &code, "test")
+            .await
+            .unwrap_err()
+            .0,
+        ErrorCode::AuthFailed
+    );
+    std::fs::remove_file(snapshot).unwrap();
+    std::fs::remove_dir(folder).unwrap();
 }

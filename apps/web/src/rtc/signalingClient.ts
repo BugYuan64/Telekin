@@ -2,13 +2,15 @@
  * WebSocket 信令客户端模块（v2 账号令牌认证与单控会话协商）。
  *
  * 职责：
- * - 连接后立即发送 `ClientAuth { token }` 完成账号绑定视角认证；
+ * - 连接后立即发送 `ClientAuth { token, device }` 完成账号绑定视角认证；
  * - 维护指数退避自动重连与心跳；
  * - 将当前账号绑定设备列表、活跃被控设备 ID、会话批准/拒绝及 WebRTC SDP/ICE 事件分发给上层。
  */
 
 import { COPY } from '../copy/zhCN';
 import type {
+  ClientDeviceInfo,
+  ClientDeviceSummary,
   ErrorCode,
   HostSummary,
   IceServerConfig,
@@ -24,9 +26,10 @@ export interface SignalingEvents {
     user: UserProfile,
     hosts: HostSummary[],
     activeHostId: string | null,
+    clientDevices: ClientDeviceSummary[],
   ) => void;
   onAuthInvalid: (message: string) => void;
-  onHostList: (hosts: HostSummary[], activeHostId: string | null) => void;
+  onHostList: (hosts: HostSummary[], activeHostId: string | null, clientDevices: ClientDeviceSummary[]) => void;
   onSessionAccepted: (sessionId: string, host: HostSummary, iceServers: IceServerConfig[]) => void;
   onSessionRejected: (
     hostId: string,
@@ -49,6 +52,8 @@ export interface SignalingEvents {
 export class SignalingClient {
   private url: string;
   private accessToken: string;
+  private deviceInfo?: ClientDeviceInfo;
+  private sentDeviceKey: string | undefined;
   private readonly events: SignalingEvents;
   private socket: WebSocket | null = null;
   private reconnectTimer: number | null = null;
@@ -58,10 +63,18 @@ export class SignalingClient {
   private closedManually = false;
 
   /** 接收信令地址、访问令牌和事件回调，由 connect 启动连接。 */
-  constructor(url: string, accessToken: string, events: SignalingEvents) {
+  constructor(url: string, accessToken: string, events: SignalingEvents, deviceInfo?: ClientDeviceInfo) {
     this.url = url;
     this.accessToken = accessToken;
     this.events = events;
+    this.deviceInfo = deviceInfo;
+  }
+
+  /** 保存下次认证使用的设备资料，并告知调用方当前连接是否需要重新认证。 */
+  public setDeviceInfo(info?: ClientDeviceInfo): boolean {
+    this.deviceInfo = info;
+    return this.socket !== null && this.socket.readyState === WebSocket.OPEN
+      && this.sentDeviceKey !== JSON.stringify(info);
   }
 
   /** 启动连接并使用当前登录令牌进行认证。 */
@@ -123,7 +136,12 @@ export class SignalingClient {
       this.reconnectAttempt = 0;
       this.lastPongAt = Date.now();
       // 建连后立刻发送账号令牌认证，通过后再进入 connected 态
-      this.send({ type: 'client_auth', token: this.accessToken });
+      this.sentDeviceKey = JSON.stringify(this.deviceInfo);
+      this.send({
+        type: 'client_auth',
+        token: this.accessToken,
+        ...(this.deviceInfo ? { device: this.deviceInfo } : {}),
+      });
       this.startHeartbeat(ws);
     };
 
@@ -161,10 +179,10 @@ export class SignalingClient {
     switch (msg.type) {
       case 'client_authenticated':
         this.events.onStatusChange('connected');
-        this.events.onAuthenticated(msg.user, msg.hosts, msg.active_host_id ?? null);
+        this.events.onAuthenticated(msg.user, msg.hosts, msg.active_host_id ?? null, msg.client_devices ?? []);
         break;
       case 'host_list':
-        this.events.onHostList(msg.hosts, msg.active_host_id ?? null);
+        this.events.onHostList(msg.hosts, msg.active_host_id ?? null, msg.client_devices ?? []);
         break;
       case 'session_accepted':
         this.events.onSessionAccepted(msg.session_id, msg.host, msg.ice_servers);

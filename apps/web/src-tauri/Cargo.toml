@@ -1,6 +1,6 @@
 [package]
 name = "telekin-app"
-version = "0.4.2"
+version = "0.5.0"
 description = "Telekin 跨端远程桌面客户端（Windows 控/被控一体端与 Android 控制端）"
 authors = ["BugYuan64"]
 edition = "2024"

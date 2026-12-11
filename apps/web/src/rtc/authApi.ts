@@ -2,14 +2,14 @@
  * 邮箱账号注册/登录与设备解绑 HTTP REST 客户端模块。
  *
  * 职责：
- * - 封装 `/api/auth/register`、`/api/auth/login`、`/api/auth/me`、`/api/auth/logout` 及
+ * - 封装 `/api/auth/register/code`、`/api/auth/register`、`/api/auth/login`、`/api/auth/me`、`/api/auth/logout` 及
  *   `DELETE /api/devices/:host_id` 请求；
  * - 为全部请求附加可控超时，避免移动端弱网或不可达地址导致界面无限卡在「提交中…」；
  * - 将服务端标准 `ErrorCode` 统一映射为可读异常，供前端页面一致提示。
  */
 
 import { COPY } from '../copy/zhCN';
-import type { AuthSession, ErrorCode, UserProfile } from '../protocol/messages';
+import type { AuthSession, ClientDeviceInfo, ErrorCode, UserProfile } from '../protocol/messages';
 
 /** 认证与设备管理 REST 请求默认超时（毫秒）。 */
 export const AUTH_REQUEST_TIMEOUT_MS = 12_000;
@@ -84,10 +84,29 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
-/** 使用邮箱和密码注册新账号并返回登录会话，网络超时或 HTTP 失败时抛出异常。 */
+/** 向服务端申请发送 6 位注册邮箱验证码。 */
+export async function requestRegisterCode(
+  baseUrl: string,
+  email: string,
+  timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
+): Promise<{ cooldownSecs: number; expiresInSecs: number }> {
+  const data = await fetchJsonWithTimeout<{ cooldown_secs: number; expires_in_secs: number }>(
+    baseUrl,
+    '/api/auth/register/code',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email.trim() }),
+    },
+    timeoutMs,
+  );
+  return { cooldownSecs: data.cooldown_secs, expiresInSecs: data.expires_in_secs };
+}
+
+/** 使用邮箱验证码和密码注册新账号并返回登录会话，网络超时或 HTTP 失败时抛出异常。 */
 export async function registerAccount(
   baseUrl: string,
-  payload: { email: string; password: string; displayName?: string },
+  payload: { email: string; password: string; displayName?: string; code?: string; device?: ClientDeviceInfo },
   timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
 ): Promise<AuthSession> {
   const data = await fetchJsonWithTimeout<{ access_token: string; user: UserProfile }>(
@@ -100,6 +119,8 @@ export async function registerAccount(
         email: payload.email.trim(),
         password: payload.password,
         display_name: payload.displayName?.trim() || undefined,
+        code: payload.code?.trim() || undefined,
+        device: payload.device,
       }),
     },
     timeoutMs,
@@ -110,7 +131,7 @@ export async function registerAccount(
 /** 使用邮箱和密码登录已有账号并返回会话令牌，网络超时或 HTTP 失败时抛出异常。 */
 export async function loginAccount(
   baseUrl: string,
-  payload: { email: string; password: string; clientLabel?: string },
+  payload: { email: string; password: string; clientLabel?: string; device?: ClientDeviceInfo },
   timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
 ): Promise<AuthSession> {
   const data = await fetchJsonWithTimeout<{ access_token: string; user: UserProfile }>(
@@ -123,6 +144,7 @@ export async function loginAccount(
         email: payload.email.trim(),
         password: payload.password,
         client_label: payload.clientLabel,
+        device: payload.device,
       }),
     },
     timeoutMs,

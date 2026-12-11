@@ -18,6 +18,89 @@ export interface RuntimePlatformInfo {
   app_version: string;
 }
 
+/** Android WebView 通过原生接口提供设备型号和远控横屏切换。 */
+export interface TelekinAndroidBridge {
+  setScreenOrientation?: (mode: 'landscape' | 'portrait' | 'unspecified') => void;
+  getDeviceName?: () => string;
+}
+
+type AndroidBridgeWindow = Window & { TelekinAndroid?: TelekinAndroidBridge };
+type LockableScreenOrientation = ScreenOrientation & { lock?: (orientation: string) => Promise<void> };
+let remoteLandscapeRequested = false;
+
+/** 读取 Android 原生设备名称，接口不可用时由调用方选择回退名称。 */
+export function getNativeAndroidDeviceName(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return (window as AndroidBridgeWindow).TelekinAndroid?.getDeviceName?.()?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 结合运行平台、浏览器标识与指针类型识别移动或触控设备。 */
+export function isMobileOrTouchClient(platformOs?: string): boolean {
+  return platformOs === 'android' || platformOs === 'ios'
+    || (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent))
+    || (typeof window !== 'undefined' && (window.matchMedia?.('(pointer: coarse)').matches ?? false));
+}
+
+/** 进入远控横屏，网页上尽力使用全屏和方向锁定。 */
+export async function enterRemoteLandscapeMode(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  remoteLandscapeRequested = true;
+  let nativeOrientationSet = false;
+  try {
+    const bridge = (window as AndroidBridgeWindow).TelekinAndroid;
+    if (bridge?.setScreenOrientation) {
+      bridge.setScreenOrientation('landscape');
+      nativeOrientationSet = true;
+    }
+  } catch {
+    // 原生调用失败时尝试使用网页全屏。
+  }
+  try {
+    if ((!isTauriRuntime() || !nativeOrientationSet) && !document.fullscreenElement) {
+      await document.documentElement.requestFullscreen?.();
+    }
+  } catch {
+    // 全屏可能需要用户手势。
+  }
+  if (!remoteLandscapeRequested) {
+    await exitRemoteLandscapeMode();
+    return;
+  }
+  try {
+    const orientation = typeof screen === 'undefined' ? window.screen?.orientation : screen.orientation;
+    await (orientation as LockableScreenOrientation | undefined)?.lock?.('landscape');
+  } catch {
+    // 网页容器可能不支持方向锁定。
+  }
+  if (!remoteLandscapeRequested) await exitRemoteLandscapeMode();
+}
+
+/** 释放远控横屏与根元素全屏，恢复系统方向和导航栏。 */
+export async function exitRemoteLandscapeMode(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  remoteLandscapeRequested = false;
+  try {
+    (window as AndroidBridgeWindow).TelekinAndroid?.setScreenOrientation?.('unspecified');
+  } catch {
+    // 原生接口不可用时继续恢复网页状态。
+  }
+  try {
+    const orientation = typeof screen === 'undefined' ? window.screen?.orientation : screen.orientation;
+    orientation?.unlock?.();
+  } catch {
+    // 网页容器可能不支持解除方向锁定。
+  }
+  try {
+    if (document.fullscreenElement === document.documentElement) await document.exitFullscreen?.();
+  } catch {
+    // 全屏可能已经由用户退出。
+  }
+}
+
 /** 本机 Windows 被控端硬件与 FFmpeg 环境探测结果（与 Rust `LocalHostEnvInfo` 一一对应）。 */
 export interface LocalHostEnvInfo {
   supported: boolean;

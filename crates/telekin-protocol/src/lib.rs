@@ -53,5 +53,6 @@ pub use media_frame::{
     encode_media_frame_chunks,
 };
 pub use signaling::{
-    ErrorCode, HostCapabilities, HostSummary, MonitorInfo, SignalingMessage, UserProfile,
+    ClientDeviceInfo, ClientDeviceSummary, DeviceKind, DeviceOs, ErrorCode, HostCapabilities,
+    HostSummary, MonitorInfo, SignalingMessage, UserProfile,
 };

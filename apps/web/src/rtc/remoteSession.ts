@@ -62,6 +62,7 @@ export interface RemoteSessionCallbacks {
   onClipboardFromHost: (text: string, seq: number) => void;
   onDataChannelReady: () => void;
   onConnectionClosed: (reason: string) => void;
+  onNegotiationSlow?: (iceState: RTCIceConnectionState) => void;
 }
 
 /** 持有单个 RTC 连接，向调用方回传媒体、状态、剪贴板与信令事件。 */
@@ -76,6 +77,7 @@ export class RemoteSessionController {
   private readonly callbacks: RemoteSessionCallbacks;
   private readonly pendingRemoteCandidates: RTCIceCandidateInit[] = [];
   private remoteDescriptionReady = false;
+  private negotiationTimer: number | null = null;
   private statsTimer: number | null = null;
   private lastVideoBytes = 0;
   private lastPacketsLost = 0;
@@ -143,15 +145,30 @@ export class RemoteSessionController {
 
   /** 创建并转发 SDP Offer，协商失败或 SDP 为空时拒绝 Promise。 */
   public async startOffer(): Promise<void> {
-    const offer = await this.pc.createOffer();
     if (this.disposed) return;
-    await this.pc.setLocalDescription(offer);
-    if (this.disposed) return;
-    if (!offer.sdp) {
-      throw new Error(COPY.remote.offerEmptyError);
+    this.clearNegotiationTimer();
+    this.negotiationTimer = window.setTimeout(() => {
+      this.negotiationTimer = null;
+      const iceState = this.pc.iceConnectionState;
+      if (!this.disposed && iceState !== 'connected' && iceState !== 'completed') {
+        this.callbacks.onNegotiationSlow?.(iceState);
+      }
+    }, 18_000);
+
+    try {
+      const offer = await this.pc.createOffer();
+      if (this.disposed) return;
+      await this.pc.setLocalDescription(offer);
+      if (this.disposed) return;
+      if (!offer.sdp) {
+        throw new Error(COPY.remote.offerEmptyError);
+      }
+      this.callbacks.onSendOffer(this.sessionId, offer.sdp);
+      this.startStatsLoop();
+    } catch (error) {
+      this.clearNegotiationTimer();
+      throw error;
     }
-    this.callbacks.onSendOffer(this.sessionId, offer.sdp);
-    this.startStatsLoop();
   }
 
   /** 应用 SDP Answer 并补放候选，SDP 失败时拒绝 Promise，单条候选错误可忽略。 */
@@ -397,6 +414,7 @@ export class RemoteSessionController {
     this.controlChannel.onmessage = null;
     this.mediaChannel.onmessage = null;
     this.mediaAssembler.reset();
+    this.clearNegotiationTimer();
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -409,6 +427,13 @@ export class RemoteSessionController {
     } catch {
       // 忽略已关闭资源的清理异常
     }
+  }
+
+  /** 清除尚未触发的协商耗时提示。 */
+  private clearNegotiationTimer(): void {
+    if (this.negotiationTimer === null) return;
+    window.clearTimeout(this.negotiationTimer);
+    this.negotiationTimer = null;
   }
 
   /** 通过低延迟通道发送指针帧，通道未就绪或缓冲积压时丢弃。 */
@@ -454,12 +479,14 @@ export class RemoteSessionController {
       } else if (!this.remoteStream.getTrackById(event.track.id)) {
         this.remoteStream.addTrack(event.track);
       }
-      this.callbacks.onMediaStream(this.remoteStream);
+      this.callbacks.onMediaStream(new MediaStream(this.remoteStream.getTracks()));
     };
 
     this.pc.onconnectionstatechange = () => {
       if (this.disposed) return;
       this.emitQuickStats();
+      if (this.pc.connectionState === 'connected') this.clearNegotiationTimer();
+      if (this.pc.iceConnectionState === 'failed') return;
       if (this.pc.connectionState === 'failed' || this.pc.connectionState === 'closed') {
         this.callbacks.onConnectionClosed(COPY.remote.rtcStateClosed(this.pc.connectionState));
       }
@@ -467,6 +494,14 @@ export class RemoteSessionController {
 
     this.pc.oniceconnectionstatechange = () => {
       if (this.disposed) return;
+      const iceState = this.pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed' || iceState === 'failed') {
+        this.clearNegotiationTimer();
+      }
+      if (iceState === 'failed') {
+        this.callbacks.onConnectionClosed(COPY.remote.iceFailedHint);
+        return;
+      }
       this.emitQuickStats();
     };
   }

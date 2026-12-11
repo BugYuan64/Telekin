@@ -10,18 +10,19 @@
 //! 基于 Tokio 读写锁管理在线状态，以 `AccountStore` 提供绑定快照，并用有界队列投递
 //! `telekin-protocol` 消息。凭据存储归账号仓储，帧编码和连接角色选择归 WebSocket 层。
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use telekin_protocol::{
-    ErrorCode, HostCapabilities, HostSummary, IceServerConfig, MonitorInfo, SignalingMessage,
-    UserProfile, validate_host_id,
+    ClientDeviceInfo, ClientDeviceSummary, ErrorCode, HostCapabilities, HostSummary,
+    IceServerConfig, MonitorInfo, SignalingMessage, UserProfile, validate_host_id,
 };
 use tokio::sync::{RwLock, mpsc};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::accounts::{AccountStore, BoundDeviceRecord};
+use crate::accounts::{AccountStore, BoundClientDeviceRecord, BoundDeviceRecord};
 use crate::config::SignalingConfig;
 use crate::mailer::Mailer;
 use crate::now_unix_ms;
@@ -76,6 +77,7 @@ struct OnlineHostRecord {
 /// 已认证控制端运行时记录。
 struct OnlineClientRecord {
     user_id: String,
+    device_id: Option<String>,
     tx: mpsc::Sender<SignalingMessage>,
 }
 
@@ -191,8 +193,17 @@ impl SignalingState {
         &self,
         conn_id: &str,
         token: &str,
+        device: Option<ClientDeviceInfo>,
         tx: mpsc::Sender<SignalingMessage>,
-    ) -> Result<(UserProfile, Vec<HostSummary>, Option<String>), (ErrorCode, String)> {
+    ) -> Result<
+        (
+            UserProfile,
+            Vec<HostSummary>,
+            Vec<ClientDeviceSummary>,
+            Option<String>,
+        ),
+        (ErrorCode, String),
+    > {
         let Some(user) = self.accounts.verify_token(token).await else {
             return Err((
                 ErrorCode::AuthRequired,
@@ -200,19 +211,33 @@ impl SignalingState {
             ));
         };
 
+        let device_id =
+            if let Some(info) = device.filter(|info| validate_host_id(&info.device_id).is_ok()) {
+                self.bind_client_device(&user.user_id, &info).await;
+                Some(info.device_id)
+            } else {
+                None
+            };
+        let has_device = device_id.is_some();
         {
             let mut rt = self.runtime.write().await;
             rt.clients.insert(
                 conn_id.to_string(),
                 OnlineClientRecord {
                     user_id: user.user_id.clone(),
+                    device_id,
                     tx,
                 },
             );
         }
 
-        let (hosts, active_host_id) = self.list_user_hosts(&user.user_id).await;
-        Ok((user, hosts, active_host_id))
+        if has_device {
+            self.broadcast_user_host_list_except(&user.user_id, Some(conn_id))
+                .await;
+        }
+        let (hosts, client_devices, active_host_id) =
+            self.list_user_devices_full(&user.user_id).await;
+        Ok((user, hosts, client_devices, active_host_id))
     }
 
     /// 查询指定账号名下的全部绑定设备（合并持久化记录与实时在线/控制态）及当前被控设备 ID。
@@ -220,6 +245,42 @@ impl SignalingState {
         let bound = self.accounts.list_user_devices(user_id).await;
         let rt = self.runtime.read().await;
         merge_bound_and_online(&bound, &rt, user_id)
+    }
+
+    /// 查询指定账号的被控端、控制端及当前被控设备 ID。
+    pub async fn list_user_devices_full(
+        &self,
+        user_id: &str,
+    ) -> (Vec<HostSummary>, Vec<ClientDeviceSummary>, Option<String>) {
+        let (bound, clients) = tokio::join!(
+            self.accounts.list_user_devices(user_id),
+            self.accounts.list_user_client_devices(user_id)
+        );
+        let rt = self.runtime.read().await;
+        let (hosts, active_host_id) = merge_bound_and_online(&bound, &rt, user_id);
+        let client_devices = summarize_client_devices(clients, &rt, user_id);
+        (hosts, client_devices, active_host_id)
+    }
+
+    /// 保存 HTTP 登录或注册携带的控制端信息。在线状态仍由 WebSocket 连接维护。
+    pub(crate) async fn bind_http_client_device(&self, user_id: &str, device: &ClientDeviceInfo) {
+        if validate_host_id(&device.device_id).is_ok()
+            && self.bind_client_device(user_id, device).await
+        {
+            self.broadcast_user_host_list(user_id).await;
+        }
+    }
+
+    async fn bind_client_device(&self, user_id: &str, device: &ClientDeviceInfo) -> bool {
+        if let Err((code, message)) = self
+            .accounts
+            .bind_or_update_client_device(user_id, device)
+            .await
+        {
+            warn!(%user_id, device_id = %device.device_id, ?code, %message, "绑定控制端设备失败");
+            return false;
+        }
+        true
     }
 
     /// 校验设备标识并将已认证的被控端绑定上线，随后广播同账号设备列表。
@@ -257,7 +318,10 @@ impl SignalingState {
             {
                 return Err((
                     ErrorCode::HostIdTaken,
-                    format!("当前账号下的设备 ID '{}' 已在线，请更换标识或关闭旧进程", host_id),
+                    format!(
+                        "当前账号下的设备 ID '{}' 已在线，请更换标识或关闭旧进程",
+                        host_id
+                    ),
                 ));
             }
         }
@@ -361,10 +425,11 @@ impl SignalingState {
             }
             rt.hosts.remove(&key).is_some()
         };
-        if removed || was_online {
+        let client_removed = self.accounts.unbind_client_device(user_id, host_id).await;
+        if removed || was_online || matches!(&client_removed, Ok(true)) {
             self.broadcast_user_host_list(user_id).await;
         }
-        Ok(removed)
+        Ok(removed | client_removed?)
     }
 
     /// 在同一写锁下检查账号和设备的占用状态，并建立独占控制会话。
@@ -546,7 +611,10 @@ impl SignalingState {
             return Err((ErrorCode::SessionNotFound, "会话不存在或已关闭".to_string()));
         };
         if session.client_conn_id != sender_conn_id {
-            return Err((ErrorCode::Unauthorized, "仅会话控制端可发送 Offer".to_string()));
+            return Err((
+                ErrorCode::Unauthorized,
+                "仅会话控制端可发送 Offer".to_string(),
+            ));
         }
         let key = HostKey {
             user_id: session.user_id.clone(),
@@ -574,7 +642,10 @@ impl SignalingState {
             return Err((ErrorCode::SessionNotFound, "会话不存在或已关闭".to_string()));
         };
         if session.host_conn_id != sender_conn_id {
-            return Err((ErrorCode::Unauthorized, "仅会话被控端可发送 Answer".to_string()));
+            return Err((
+                ErrorCode::Unauthorized,
+                "仅会话被控端可发送 Answer".to_string(),
+            ));
         }
         let Some(client) = rt.clients.get(&session.client_conn_id) else {
             return Err((ErrorCode::SessionNotFound, "控制端已离线".to_string()));
@@ -671,7 +742,11 @@ impl SignalingState {
                             let sid = host.active_session_id.clone();
                             rt.hosts.remove(&key);
                             if let Some(session_id) = sid {
-                                close_session_locked(&mut rt, &session_id, Some("host_disconnected"));
+                                close_session_locked(
+                                    &mut rt,
+                                    &session_id,
+                                    Some("host_disconnected"),
+                                );
                             }
                             info!(user_id = %user_id, host_id = %host_id, "被控端离线并已清理");
                             Some(user_id.clone())
@@ -683,18 +758,19 @@ impl SignalingState {
                     }
                 }
                 ConnectionRole::Client { user_id } => {
-                    rt.clients.remove(conn_id);
+                    let had_device = rt
+                        .clients
+                        .remove(conn_id)
+                        .is_some_and(|rec| rec.device_id.is_some());
                     let owned_sid = rt
                         .sessions
                         .iter()
                         .find(|(_, s)| s.client_conn_id == conn_id)
                         .map(|(sid, _)| sid.clone());
-                    if let Some(sid) = owned_sid {
-                        close_session_locked(&mut rt, &sid, Some("client_disconnected"));
-                        Some(user_id.clone())
-                    } else {
-                        None
+                    if let Some(sid) = &owned_sid {
+                        close_session_locked(&mut rt, sid, Some("client_disconnected"));
                     }
+                    (had_device || owned_sid.is_some()).then(|| user_id.clone())
                 }
             }
         };
@@ -706,17 +782,62 @@ impl SignalingState {
 
     /// 向属于 `user_id` 的全部在线控制端广播最新绑定设备列表与当前控制态。
     async fn broadcast_user_host_list(&self, user_id: &str) {
-        let bound = self.accounts.list_user_devices(user_id).await;
+        self.broadcast_user_host_list_except(user_id, None).await;
+    }
+
+    async fn broadcast_user_host_list_except(&self, user_id: &str, excluded_conn_id: Option<&str>) {
+        let (bound, clients) = tokio::join!(
+            self.accounts.list_user_devices(user_id),
+            self.accounts.list_user_client_devices(user_id)
+        );
         let rt = self.runtime.read().await;
         let (hosts, active_host_id) = merge_bound_and_online(&bound, &rt, user_id);
         let msg = SignalingMessage::HostList {
             hosts,
+            client_devices: summarize_client_devices(clients, &rt, user_id),
             active_host_id,
         };
-        for client in rt.clients.values().filter(|c| c.user_id == user_id) {
-            let _ = client.tx.try_send(msg.clone());
+        for (conn_id, client) in &rt.clients {
+            if client.user_id == user_id && Some(conn_id.as_str()) != excluded_conn_id {
+                let _ = client.tx.try_send(msg.clone());
+            }
         }
     }
+}
+
+/// 根据同账号 WebSocket 在线记录汇总控制端设备，优先显示在线和最近活跃的设备。
+fn summarize_client_devices(
+    bound: Vec<BoundClientDeviceRecord>,
+    rt: &RuntimeInner,
+    user_id: &str,
+) -> Vec<ClientDeviceSummary> {
+    let online_ids: HashSet<&str> = rt
+        .clients
+        .values()
+        .filter(|client| client.user_id == user_id)
+        .filter_map(|client| client.device_id.as_deref())
+        .collect();
+    let mut devices: Vec<_> = bound
+        .into_iter()
+        .map(|record| ClientDeviceSummary {
+            online: online_ids.contains(record.device_id.as_str()),
+            device_id: record.device_id,
+            display_name: record.display_name,
+            device_kind: record.device_kind,
+            os: record.os,
+            bound_at_ms: record.bound_at_ms,
+            last_seen_ms: record.last_seen_ms,
+            linked_host_id: record.linked_host_id,
+        })
+        .collect();
+    devices.sort_unstable_by(|a, b| {
+        (Reverse(a.online), Reverse(a.last_seen_ms), &a.device_id).cmp(&(
+            Reverse(b.online),
+            Reverse(b.last_seen_ms),
+            &b.device_id,
+        ))
+    });
+    devices
 }
 
 /// 通过账号的会话索引取得当前被控设备 ID。

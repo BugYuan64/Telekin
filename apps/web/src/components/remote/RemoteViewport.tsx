@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { MousePointer2, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
+import { enterRemoteLandscapeMode, exitRemoteLandscapeMode } from '../../desktop/tauriBridge';
 import { probeClientMediaCapabilities, isProfileSupportedByClient, type ClientMediaCapabilities } from '../../media/MediaCodecProbe';
 import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
@@ -102,6 +103,8 @@ interface RemoteViewportProps {
   remoteClipboardNotice: string | null;
   defaultStreamConfig: StreamConfig;
   errorMessage: string | null;
+  autoLandscape?: boolean;
+  slowNegotiationNotice?: string | null;
   onGoDevices: () => void;
   onDisconnect: () => void;
 }
@@ -109,11 +112,13 @@ interface RemoteViewportProps {
 /** Renders the stream and forwards stage input through the active session controller. */
 export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   host, sessionState, sessionController, mediaStream, stats, remoteClipboardText,
-  remoteClipboardNotice, defaultStreamConfig, errorMessage, onGoDevices, onDisconnect,
+  remoteClipboardNotice, defaultStreamConfig, errorMessage, autoLandscape, slowNegotiationNotice,
+  onGoDevices, onDisconnect,
 }) => {
   const workspaceRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const landscapeActiveRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imeInputRef = useRef<HTMLInputElement>(null);
   const imeCompositionRef = useRef({ composing: false, committedText: '' });
@@ -196,6 +201,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   const hasStage = Boolean(host) || sessionState !== 'idle';
   const sessionEnded = sessionState === 'idle' || sessionState === 'closed' || sessionState === 'failed';
+  const shouldUseLandscape = autoLandscape && (sessionState === 'negotiating' || sessionState === 'connected');
   const privacyMode: PrivacyScreenMode = hostFeatureState?.privacy_screen ?? 'off';
   const privacyActive = privacyMode !== 'off';
   const activeTransport = webCodecsFailed ? 'webrtc_rtp' : hostFeatureState?.active_transport;
@@ -205,6 +211,20 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const isShortLandscape = viewportSize.height > 0 && viewportSize.height <= 520
     && viewportSize.width > viewportSize.height;
   const hideLocalCursor = isPointerLocked || inputPrefs.hideLocalCursor;
+
+  /** ??????????????????????? */
+  const exitLandscape = useCallback(() => {
+    if (!landscapeActiveRef.current) return;
+    landscapeActiveRef.current = false;
+    void exitRemoteLandscapeMode();
+  }, []);
+
+  useEffect(() => {
+    if (!shouldUseLandscape) return;
+    landscapeActiveRef.current = true;
+    void enterRemoteLandscapeMode();
+    return exitLandscape;
+  }, [shouldUseLandscape, exitLandscape]);
 
   useEffect(() => {
     saveRemoteInputPreferences(inputPrefs);
@@ -397,6 +417,24 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     if (remoteClipboardText) setClipboardDraft(remoteClipboardText);
   }, [remoteClipboardText]);
 
+  /** 在媒体源仍有效时重试播放，自动播放受限则先静音显示画面。 */
+  const retryVideoPlayback = useCallback(async (video: HTMLVideoElement, stream: MediaStream) => {
+    if (video.srcObject !== stream) return;
+    try {
+      await video.play();
+    } catch {
+      if (videoRef.current !== video || video.srcObject !== stream || !video.paused) return;
+      video.muted = true;
+      setAudioMuted(true);
+      setAudioBlocked(true);
+      try {
+        await video.play();
+      } catch {
+        // 等待媒体就绪事件或用户操作再次触发播放。
+      }
+    }
+  }, []);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -404,18 +442,15 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     video.srcObject = mediaStream;
     if (!mediaStream) return;
     if (video.videoWidth > 0) setRtcVideoSize({ width: video.videoWidth, height: video.videoHeight });
-    let cancelled = false;
-    video.play()
-      .then(() => { if (!cancelled) setAudioBlocked(false); })
-      .catch(() => {
-        if (cancelled) return;
-        video.muted = true;
-        setAudioMuted(true);
-        setAudioBlocked(true);
-        video.play().catch(() => undefined);
-      });
-    return () => { cancelled = true; };
-  }, [mediaStream, hasStage]);
+    void retryVideoPlayback(video, mediaStream);
+    return () => { video.srcObject = null; };
+  }, [mediaStream, hasStage, retryVideoPlayback]);
+
+  const handleVideoReady = (event: React.SyntheticEvent<HTMLVideoElement>) => {
+    const video = event.currentTarget;
+    if (video.videoWidth > 0) setRtcVideoSize({ width: video.videoWidth, height: video.videoHeight });
+    if (mediaStream && video.paused) void retryVideoPlayback(video, mediaStream);
+  };
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1119,7 +1154,13 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const disconnect = () => {
     releaseInputs();
     exitPointerLock();
+    exitLandscape();
     onDisconnect();
+  };
+
+  const goDevices = () => {
+    exitLandscape();
+    onGoDevices();
   };
 
   if (!host && sessionState === 'idle') {
@@ -1147,7 +1188,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         <p className="page-desc" style={{ margin: '10px auto 22px' }}>
           {COPY.remote.emptyDesc}
         </p>
-        <button type="button" className="btn btn-primary" onClick={onGoDevices}>
+        <button type="button" className="btn btn-primary" onClick={goDevices}>
           {COPY.remote.goDevices}
         </button>
       </div>
@@ -1272,6 +1313,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         </div>
       )}
 
+      {slowNegotiationNotice && !hasVideoFrame && !useWebCodecsCanvas && (
+        <div className="alert-banner" data-tone="warn" role="status">
+          <span>{slowNegotiationNotice}</span>
+        </div>
+      )}
+
       {audioBlocked && (
         <div className="alert-banner" data-tone="warn">
           <span>{COPY.remote.unlockAudioPrompt}</span>
@@ -1317,6 +1364,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
                 playsInline
                 hidden={useWebCodecsCanvas}
                 style={{ objectFit: OBJECT_FIT[viewScaleMode] }}
+                onLoadedMetadata={handleVideoReady}
+                onCanPlay={handleVideoReady}
                 onResize={(e) => {
                   const { videoWidth: width, videoHeight: height } = e.currentTarget;
                   setRtcVideoSize({ width, height });

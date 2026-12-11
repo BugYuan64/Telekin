@@ -38,14 +38,18 @@ pub fn default_ice_servers() -> Vec<IceServerConfig> {
     vec![
         IceServerConfig {
             urls: vec![
-                "stun:stun.l.google.com:19302".to_string(),
-                "stun:stun1.l.google.com:19302".to_string(),
+                "stun:stun.miwifi.com:3478".to_string(),
+                "stun:stun.chat.bilibili.com:3478".to_string(),
+                "stun:stun.hitv.com:3478".to_string(),
             ],
             username: None,
             credential: None,
         },
         IceServerConfig {
-            urls: vec!["stun:stun.cloudflare.com:3478".to_string()],
+            urls: vec![
+                "stun:stun.cloudflare.com:3478".to_string(),
+                "stun:stun.l.google.com:19302".to_string(),
+            ],
             username: None,
             credential: None,
         },

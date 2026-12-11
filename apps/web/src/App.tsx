@@ -9,7 +9,7 @@
  * - 串联连接配置、自定义 STUN/TURN 合并、双主题语义令牌持久化与平滑切换。
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { AuthView } from './components/auth/AuthView';
 import { DevicesView } from './components/devices/DevicesView';
@@ -20,6 +20,7 @@ import { COPY } from './copy/zhCN';
 import {
   getLocalHostStatus,
   getRuntimePlatform,
+  isMobileOrTouchClient,
   isTauriRuntime,
   probeLocalHostEnv,
   setMinimizeToTray,
@@ -32,7 +33,9 @@ import {
 } from './desktop/tauriBridge';
 import {
   DEFAULT_SIGNALING_WS_URL,
+  createDefaultClientSettings,
   getDefaultSignalingWsUrl,
+  getOrCreateClientDeviceInfo,
   isValidSignalingWsUrl,
   loadAuthSession,
   loadClientSettings,
@@ -43,6 +46,7 @@ import {
   saveClientSettings,
   saveLocalHostSettings,
   type AuthSession,
+  type ClientDeviceSummary,
   type ClientSettings,
   type HostSummary,
   type IceServerConfig,
@@ -95,6 +99,7 @@ export const App: React.FC = () => {
 
   const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>('disconnected');
   const [hosts, setHosts] = useState<HostSummary[]>([]);
+  const [clientDevices, setClientDevices] = useState<ClientDeviceSummary[]>([]);
   const [accountActiveHostId, setAccountActiveHostId] = useState<string | null>(null);
   const [pendingSwitchHostId, setPendingSwitchHostId] = useState<string | null>(null);
   const [activeHost, setActiveHost] = useState<HostSummary | null>(null);
@@ -102,6 +107,7 @@ export const App: React.FC = () => {
   const sessionStateRef = useRef<SessionLifecycle>('idle');
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [stats, setStats] = useState<ConnectionStats | null>(null);
+  const [slowNegotiationNotice, setSlowNegotiationNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [remoteClipboardText, setRemoteClipboardText] = useState('');
   const [remoteClipboardNotice, setRemoteClipboardNotice] = useState<string | null>(null);
@@ -112,6 +118,8 @@ export const App: React.FC = () => {
   const localHostStatusRef = useRef<LocalHostStatusSnapshot | null>(null);
   const localHostEventVersion = useRef(0);
   const localHostStartRef = useRef<Promise<LocalHostStatusSnapshot> | null>(null);
+  const manualHostStopRef = useRef(false);
+  const failedAutoHostStartRef = useRef<string | null>(null);
   const logoutPending = useRef(false);
   const sessionRef = useRef<RemoteSessionController | null>(null);
   const settingsRef = useRef<ClientSettings>(settings);
@@ -222,16 +230,30 @@ export const App: React.FC = () => {
     }
     setMediaStream(null);
     setStats(null);
+    setSlowNegotiationNotice(null);
   }, []);
 
   const signalingWsUrl = resolveSignalingWsUrl(settings.signalingUrl);
   const apiBaseUrl = resolveApiBaseUrl(settings.signalingUrl);
   const accessToken = authSession?.accessToken ?? null;
+  const accountEmail = authSession?.user.email;
+  const localHostId = localHostStatus?.host_id || localHostSettings.hostId || localHostEnv?.default_host_id || null;
+  const linkedHostId = platform.os === 'windows' && platform.can_host_desktop ? localHostId : null;
+  const currentDeviceInfo = useMemo(() => {
+    const customName = settings.clientName === createDefaultClientSettings().clientName ? undefined : settings.clientName;
+    return getOrCreateClientDeviceInfo({ platformOs: platform.os, isTauri: platform.is_tauri, customName, linkedHostId });
+  }, [platform.os, platform.is_tauri, settings.clientName, linkedHostId]);
+  const currentDeviceInfoRef = useRef(currentDeviceInfo);
+  currentDeviceInfoRef.current = currentDeviceInfo;
+  const isMobileClient = isMobileOrTouchClient(platform.os);
+  const hasActiveSession = sessionState === 'negotiating' || sessionState === 'connected';
+  const immersiveSession = activeTab === 'session' && hasActiveSession;
 
   useEffect(() => {
     if (!accessToken) {
       disposeActiveSession(false);
       setHosts([]);
+      setClientDevices([]);
       setAccountActiveHostId(null);
       setActiveHost(null);
       setSessionState('idle');
@@ -243,9 +265,10 @@ export const App: React.FC = () => {
       onStatusChange: (status) => {
         setSignalingStatus(status);
       },
-      onAuthenticated: (user, nextHosts, nextActiveHostId) => {
+      onAuthenticated: (user, nextHosts, nextActiveHostId, nextClientDevices) => {
         setAuthNotice(null);
         setHosts(nextHosts);
+        setClientDevices(nextClientDevices);
         setAccountActiveHostId(nextActiveHostId);
         if (!nextActiveHostId && (sessionStateRef.current === 'authenticating'
           || sessionStateRef.current === 'negotiating')) {
@@ -268,8 +291,9 @@ export const App: React.FC = () => {
         setAuthSession(null);
         setAuthNotice(message || COPY.errors.auth_required);
       },
-      onHostList: (nextHosts, nextActiveHostId) => {
+      onHostList: (nextHosts, nextActiveHostId, nextClientDevices) => {
         setHosts(nextHosts);
+        setClientDevices(nextClientDevices);
         setAccountActiveHostId(nextActiveHostId);
       },
       /** 接收控制授权后替换旧 RTC 会话并发起协商，失败时更新会话状态。 */
@@ -306,8 +330,16 @@ export const App: React.FC = () => {
           },
           onStats: (nextStats) => {
             setStats(nextStats);
+            if (nextStats.iceState === 'connected' || nextStats.iceState === 'completed') {
+              setSlowNegotiationNotice(null);
+            }
             if (nextStats.connectionState === 'connected') {
               setSessionState('connected');
+            }
+          },
+          onNegotiationSlow: (iceState) => {
+            if (sessionRef.current === controller) {
+              setSlowNegotiationNotice(COPY.remote.negotiationSlowNotice(iceState));
             }
           },
           onClipboardFromHost: (text) => {
@@ -325,7 +357,7 @@ export const App: React.FC = () => {
           },
           onConnectionClosed: (reason) => {
             if (sessionRef.current !== controller) return;
-            disposeActiveSession(false);
+            disposeActiveSession(true, 'rtc_connection_closed');
             setErrorMessage(reason);
             setSessionState('closed');
           },
@@ -390,7 +422,7 @@ export const App: React.FC = () => {
       onError: (code, message) => {
         setErrorMessage(COPY.errors[code] ?? message);
       },
-    });
+    }, currentDeviceInfoRef.current);
 
     signalingRef.current = client;
     client.connect(signalingWsUrl, accessToken);
@@ -402,8 +434,19 @@ export const App: React.FC = () => {
     };
   }, [signalingWsUrl, accessToken, disposeActiveSession, setSessionState]);
 
+  /** 设备资料变化时更新下次认证信息，空闲时可立即用新连接补齐绑定。 */
+  useEffect(() => {
+    const client = signalingRef.current;
+    if (!client?.setDeviceInfo(currentDeviceInfo)) return;
+    if (!hasActiveSession && sessionState !== 'authenticating' && signalingStatus === 'connected' && !logoutPending.current) {
+      client.connect();
+    }
+  }, [currentDeviceInfo, hasActiveSession, sessionState, signalingStatus]);
+
   /** 保存有效登录会话并打开设备页，供信令连接使用新令牌。 */
   const handleAuthenticated = (session: AuthSession) => {
+    manualHostStopRef.current = false;
+    failedAutoHostStartRef.current = null;
     saveAuthSession(session);
     setAuthSession(session);
     setAuthNotice(null);
@@ -413,6 +456,7 @@ export const App: React.FC = () => {
 
   /** 按当前 FFmpeg 路径重新探测，失败时在本机面板展示原因。 */
   const handleReprobeLocalHost = async () => {
+    failedAutoHostStartRef.current = null;
     setLocalHostBusy('probing');
     setLocalHostError(null);
     try {
@@ -425,18 +469,18 @@ export const App: React.FC = () => {
   };
 
   /** 即时同步切换后的托盘偏好，持久化由本机设置统一处理。 */
-  const handleToggleMinimizeToTray = (checked: boolean) => {
+  const handleToggleMinimizeToTray = useCallback((checked: boolean) => {
     void setMinimizeToTray(checked).catch((error: unknown) => {
       setLocalHostError(localHostErrorMessage(error, COPY.localHost.startFailedFallback));
     });
-  };
+  }, []);
 
   /** 使用当前账号与本机偏好启动服务，优先采用实时事件中的新快照。 */
-  const handleStartLocalHost = async () => {
-    if (!authSession || localHostBusy || localHostStartRef.current || logoutPending.current) return;
+  const handleStartLocalHost = useCallback(async (): Promise<boolean> => {
+    if (!accessToken || !accountEmail || localHostBusy || localHostStartRef.current || logoutPending.current) return false;
     if (!isValidSignalingWsUrl(signalingWsUrl)) {
       setLocalHostError(COPY.localHost.serverUrlMissing);
-      return;
+      return false;
     }
     setLocalHostBusy('starting');
     setLocalHostError(null);
@@ -445,8 +489,8 @@ export const App: React.FC = () => {
     try {
       const start = startLocalHost({
         signaling_url: signalingWsUrl,
-        access_token: authSession.accessToken,
-        email: authSession.user.email,
+        access_token: accessToken,
+        email: accountEmail,
         host_id: current.hostId.trim() || localHostEnv?.default_host_id || '',
         display_name: current.displayName.trim() || localHostEnv?.default_display_name || '',
         fps: current.fps,
@@ -464,16 +508,47 @@ export const App: React.FC = () => {
       if (localHostEventVersion.current === version) applyLocalHostStatus(next);
       const trayPreference = localHostSettingsRef.current.minimizeToTray;
       if (trayPreference !== current.minimizeToTray) handleToggleMinimizeToTray(trayPreference);
+      return true;
     } catch (error) {
       setLocalHostError(localHostErrorMessage(error, COPY.localHost.startFailedFallback));
+      return false;
     } finally {
       localHostStartRef.current = null;
       setLocalHostBusy(null);
     }
+  }, [accessToken, accountEmail, localHostBusy, signalingWsUrl, localHostEnv, applyLocalHostStatus, handleToggleMinimizeToTray]);
+
+  const autoHostStartKey = JSON.stringify([
+    accessToken, signalingWsUrl, localHostSettings.hostId, localHostSettings.ffmpegPath, localHostSettings.encoder,
+  ]);
+
+  /** 登录且本机环境就绪后自动上线，失败时等待账号、配置或环境变化。 */
+  useEffect(() => {
+    if (!localHostSettings.autoHostOnLogin) failedAutoHostStartRef.current = null;
+    if (platform.can_host_desktop && accessToken && signalingStatus === 'connected'
+      && localHostEnv?.ffmpeg_available && localHostSettings.autoHostOnLogin && !manualHostStopRef.current
+      && localHostStatus?.lifecycle === 'stopped' && !localHostBusy && !localHostStartRef.current
+      && !logoutPending.current && failedAutoHostStartRef.current !== autoHostStartKey) {
+      failedAutoHostStartRef.current = autoHostStartKey;
+      void handleStartLocalHost().then((started) => {
+        if (started && failedAutoHostStartRef.current === autoHostStartKey) failedAutoHostStartRef.current = null;
+      });
+    }
+  }, [accessToken, autoHostStartKey, handleStartLocalHost, localHostBusy, localHostEnv?.ffmpeg_available,
+    localHostSettings.autoHostOnLogin, localHostStatus?.lifecycle, platform.can_host_desktop, signalingStatus]);
+
+  /** 用户手动启动时恢复后续登录自动上线的偏好。 */
+  const handleManualStartLocalHost = async () => {
+    manualHostStopRef.current = false;
+    failedAutoHostStartRef.current = autoHostStartKey;
+    if (!localHostSettingsRef.current.autoHostOnLogin) {
+      setLocalHostSettings((current) => ({ ...current, autoHostOnLogin: true }));
+    }
+    if (await handleStartLocalHost()) failedAutoHostStartRef.current = null;
   };
 
   /** 停止服务并刷新快照，失败时保留账号以便重试。 */
-  const handleStopLocalHost = async (): Promise<boolean> => {
+  const stopLocalHostInternal = async (): Promise<boolean> => {
     setLocalHostBusy('stopping');
     setLocalHostError(null);
     const version = localHostEventVersion.current;
@@ -490,6 +565,13 @@ export const App: React.FC = () => {
     }
   };
 
+  /** 用户手动停止时保留暂停偏好，直到再次手动启动。 */
+  const handleStopLocalHost = async (): Promise<boolean> => {
+    manualHostStopRef.current = true;
+    setLocalHostSettings((current) => ({ ...current, autoHostOnLogin: false }));
+    return stopLocalHostInternal();
+  };
+
   /** 停止本机被控服务后清除会话，再尝试吊销服务器令牌。 */
   const handleLogout = async () => {
     if (logoutPending.current) return;
@@ -498,7 +580,7 @@ export const App: React.FC = () => {
       const canHost = platform.can_host_desktop || (await getRuntimePlatform()).can_host_desktop;
       const pendingStart = localHostStartRef.current;
       await pendingStart?.catch(() => undefined);
-      if (canHost && (pendingStart || localHostStatusRef.current?.lifecycle !== 'stopped') && !(await handleStopLocalHost())) {
+      if (canHost && (pendingStart || localHostStatusRef.current?.lifecycle !== 'stopped') && !(await stopLocalHostInternal())) {
         logoutPending.current = false;
         return;
       }
@@ -509,6 +591,7 @@ export const App: React.FC = () => {
     saveAuthSession(null);
     setAuthSession(null);
     setHosts([]);
+    setClientDevices([]);
     setActiveHost(null);
     setAccountActiveHostId(null);
     setPendingSwitchHostId(null);
@@ -642,9 +725,9 @@ export const App: React.FC = () => {
         signalingUrl={signalingWsUrl}
         isCustomSignalingUrl={isCustomSignalingUrl}
         clientName={settings.clientName}
+        deviceInfo={currentDeviceInfo}
         themeMode={themeState.mode}
         noticeMessage={authNotice}
-        onResetSignalingUrl={() => handleSaveSettings({ ...settings, signalingUrl: '' })}
         onToggleThemeMode={handleToggleThemeMode}
         onAuthenticated={handleAuthenticated}
       />
@@ -658,7 +741,8 @@ export const App: React.FC = () => {
       onSelectTab={setActiveTab}
       signalingStatus={signalingStatus}
       onlineHostCount={hosts.filter((h) => h.online).length}
-      hasActiveSession={sessionState === 'connected' || sessionState === 'negotiating'}
+      hasActiveSession={hasActiveSession}
+      immersiveSession={immersiveSession}
       themeMode={themeState.mode}
       onToggleThemeMode={handleToggleThemeMode}
       onLogout={handleLogout}
@@ -668,6 +752,9 @@ export const App: React.FC = () => {
           user={authSession.user}
           signalingWsUrl={signalingWsUrl}
           hosts={hosts}
+          clientDevices={clientDevices}
+          currentDeviceId={currentDeviceInfo.device_id}
+          localHostId={localHostId}
           selfControllingHostId={selfControllingHostId}
           accountActiveHostId={accountActiveHostId}
           pendingSwitchHostId={pendingSwitchHostId}
@@ -688,7 +775,7 @@ export const App: React.FC = () => {
           localHostSettings={localHostSettings}
           onChangeLocalHostSettings={setLocalHostSettings}
           onToggleMinimizeToTray={handleToggleMinimizeToTray}
-          onStartLocalHost={handleStartLocalHost}
+          onStartLocalHost={handleManualStartLocalHost}
           onStopLocalHost={handleStopLocalHost}
           onReprobeLocalHost={handleReprobeLocalHost}
         />
@@ -700,6 +787,8 @@ export const App: React.FC = () => {
           sessionState={sessionState}
           sessionController={sessionRef.current}
           mediaStream={mediaStream}
+          autoLandscape={isMobileClient}
+          slowNegotiationNotice={slowNegotiationNotice}
           stats={stats}
           remoteClipboardText={remoteClipboardText}
           remoteClipboardNotice={remoteClipboardNotice}
