@@ -17,8 +17,10 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
+use crate::accounts::{PASSWORD_RESET_COOLDOWN_SECS, PASSWORD_RESET_TTL_SECS};
 use crate::registry::SignalingState;
 use crate::ws::ws_handler;
+use tracing::{error, info};
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -26,6 +28,7 @@ struct HealthResponse {
     protocol_version: u32,
     online_hosts: usize,
     storage: &'static str,
+    password_reset_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +80,25 @@ struct OkResponse {
     ok: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct PasswordResetRequestBody {
+    email: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PasswordResetRequestResponse {
+    ok: bool,
+    cooldown_secs: u64,
+    expires_in_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasswordResetConfirmBody {
+    email: String,
+    code: String,
+    new_password: String,
+}
+
 /// 注册 REST 与 WebSocket 路由、共享状态和 CORS，并按配置启用静态目录与首页回退。
 pub fn build_router(state: SignalingState, static_dir: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
@@ -97,6 +119,8 @@ pub fn build_router(state: SignalingState, static_dir: Option<PathBuf>) -> Route
         .route("/api/health", get(health_handler))
         .route("/api/auth/register", post(register_handler))
         .route("/api/auth/login", post(login_handler))
+        .route("/api/auth/password-reset/request", post(password_reset_request_handler))
+        .route("/api/auth/password-reset/confirm", post(password_reset_confirm_handler))
         .route("/api/auth/logout", post(logout_handler))
         .route("/api/auth/me", get(me_handler))
         .route("/api/devices", get(devices_handler))
@@ -176,6 +200,7 @@ async fn health_handler(State(state): State<SignalingState>) -> Json<HealthRespo
         protocol_version: PROTOCOL_VERSION,
         online_hosts: state.total_online_hosts().await,
         storage: state.storage_backend(),
+        password_reset_enabled: state.mailer().is_some(),
     })
 }
 
@@ -212,6 +237,65 @@ async fn login_handler(
         Ok((user, access_token)) => {
             (StatusCode::OK, Json(AuthResponse { access_token, user })).into_response()
         }
+        Err((code, msg)) => error_response(code, msg),
+    }
+}
+
+/// 生成 6 位密码重置验证码并通过配置的邮件服务发送到目标邮箱。
+async fn password_reset_request_handler(
+    State(state): State<SignalingState>,
+    Json(req): Json<PasswordResetRequestBody>,
+) -> Response {
+    let Some(mailer) = state.mailer() else {
+        return error_response(
+            ErrorCode::InternalError,
+            "服务端尚未配置邮件发送服务，暂不支持邮箱找回密码".to_string(),
+        );
+    };
+
+    let prepared = match state.accounts().prepare_password_reset(&req.email).await {
+        Ok(val) => val,
+        Err((code, msg)) => return error_response(code, msg),
+    };
+
+    if let Some((normalized_email, code)) = prepared {
+        let ttl_mins = (PASSWORD_RESET_TTL_SECS / 60).max(1);
+        if let Err(err) = mailer
+            .send_password_reset_code(&normalized_email, &code, ttl_mins)
+            .await
+        {
+            state.accounts().rollback_password_reset(&normalized_email).await;
+            error!(email = %normalized_email, error = %err, "发送密码重置验证码邮件失败");
+            return error_response(
+                ErrorCode::InternalError,
+                "验证码邮件发送失败，请稍后重试或检查服务端邮件配置".to_string(),
+            );
+        }
+        info!(email = %normalized_email, "密码重置验证码邮件已发送");
+    }
+
+    (
+        StatusCode::OK,
+        Json(PasswordResetRequestResponse {
+            ok: true,
+            cooldown_secs: PASSWORD_RESET_COOLDOWN_SECS,
+            expires_in_secs: PASSWORD_RESET_TTL_SECS,
+        }),
+    )
+        .into_response()
+}
+
+/// 校验 6 位邮箱验证码并重置登录密码，成功后吊销该账号全部历史会话令牌。
+async fn password_reset_confirm_handler(
+    State(state): State<SignalingState>,
+    Json(req): Json<PasswordResetConfirmBody>,
+) -> Response {
+    match state
+        .accounts()
+        .confirm_password_reset(&req.email, &req.code, &req.new_password)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, Json(OkResponse { ok: true })).into_response(),
         Err((code, msg)) => error_response(code, msg),
     }
 }

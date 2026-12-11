@@ -32,6 +32,47 @@ pub struct SignalingCli {
     pub static_dir: Option<PathBuf>,
 }
 
+/// 可选邮件发送配置（用于登录页邮箱验证码找回密码）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MailConfig {
+    /// 发件人邮箱地址（例如 `noreply@example.com` 或 QQ 邮箱地址）。
+    #[serde(default)]
+    pub from_email: String,
+    /// 发件人展示名称（默认 `Telekin`）。
+    #[serde(default = "default_mail_from_name")]
+    pub from_name: String,
+    /// SMTP 服务器主机名（例如 `smtp.qq.com`、`smtp.163.com`、`smtp.gmail.com`）。
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    /// SMTP 端口（默认 `465` 走隐式 TLS；`587` 建议配合 `smtp_security = "starttls"`）。
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    /// SMTP 安全模式：`tls`（465 隐式 TLS，默认）、`starttls`（587 STARTTLS）或 `none`。
+    #[serde(default = "default_smtp_security")]
+    pub smtp_security: String,
+    /// SMTP 登录用户名（留空默认复用 `from_email`）。
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    /// SMTP 登录密码或邮箱授权码（严禁入库或输出至日志）。
+    #[serde(default)]
+    pub smtp_password: Option<String>,
+    /// 可选 Resend API Key（配置后若未设置 `smtp_host` 则走 Resend HTTPS 发信）。
+    #[serde(default)]
+    pub resend_api_key: Option<String>,
+}
+
+fn default_mail_from_name() -> String {
+    "Telekin".to_string()
+}
+
+fn default_smtp_port() -> u16 {
+    465
+}
+
+fn default_smtp_security() -> String {
+    "tls".to_string()
+}
+
 /// TOML 配置文件结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalingConfig {
@@ -59,6 +100,9 @@ pub struct SignalingConfig {
     /// 令牌有效期（天），默认 30 天。
     #[serde(default = "default_token_ttl_days")]
     pub token_ttl_days: u64,
+    /// 可选邮件发信配置（用于找回密码邮箱验证码）。
+    #[serde(default)]
+    pub mail: Option<MailConfig>,
 }
 
 fn default_listen_addr() -> SocketAddr {
@@ -93,6 +137,7 @@ impl Default for SignalingConfig {
             auth_max_failures: default_auth_max_failures(),
             auth_window_secs: default_auth_window_secs(),
             token_ttl_days: default_token_ttl_days(),
+            mail: None,
         }
     }
 }

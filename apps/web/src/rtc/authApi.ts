@@ -185,3 +185,51 @@ export async function unbindDevice(
     timeoutMs,
   );
 }
+
+/** 向服务端申请发送 6 位密码重置邮箱验证码。 */
+export async function requestPasswordReset(
+  baseUrl: string,
+  email: string,
+  timeoutMs = 18_000,
+): Promise<{ cooldownSecs: number; expiresInSecs: number }> {
+  const data = await fetchJsonWithTimeout<{
+    ok: boolean;
+    cooldown_secs: number;
+    expires_in_secs: number;
+  }>(
+    baseUrl,
+    '/api/auth/password-reset/request',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email.trim() }),
+    },
+    timeoutMs,
+  );
+  return {
+    cooldownSecs: data.cooldown_secs,
+    expiresInSecs: data.expires_in_secs,
+  };
+}
+
+/** 提交 6 位邮箱验证码与新密码完成账号密码重置。 */
+export async function confirmPasswordReset(
+  baseUrl: string,
+  payload: { email: string; code: string; newPassword: string },
+  timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
+): Promise<void> {
+  await fetchJsonWithTimeout<{ ok: boolean }>(
+    baseUrl,
+    '/api/auth/password-reset/confirm',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: payload.email.trim(),
+        code: payload.code.trim(),
+        new_password: payload.newPassword,
+      }),
+    },
+    timeoutMs,
+  );
+}

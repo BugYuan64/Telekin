@@ -34,3 +34,20 @@ urls = [
 # ]
 # username = "<TURN_USERNAME>"
 # credential = "<TURN_CREDENTIAL>"
+
+# 可选：邮件发送配置（启用登录页「找回密码」6 位邮箱验证码）
+# 方式 A：标准 SMTP（QQ 邮箱 / 163 / Gmail / 企业邮箱等）
+# [mail]
+# from_email = "<FROM_EMAIL>"
+# from_name = "Telekin"
+# smtp_host = "<SMTP_HOST>"        # 例如 smtp.qq.com / smtp.163.com / smtp.gmail.com
+# smtp_port = 465                  # 465 配合 tls，587 配合 starttls
+# smtp_security = "tls"            # tls / starttls / none
+# smtp_username = "<SMTP_USERNAME>" # 留空默认使用 from_email
+# smtp_password = "<SMTP_AUTH_CODE>"
+#
+# 方式 B：Resend HTTPS API（与上方 SMTP 二选一）
+# [mail]
+# from_email = "<VERIFIED_FROM_EMAIL>"
+# from_name = "Telekin"
+# resend_api_key = "<RESEND_API_KEY>"

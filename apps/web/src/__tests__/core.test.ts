@@ -62,7 +62,7 @@ import {
   type HostFeatureState,
   type RemoteInputPreferences,
 } from '../protocol/messages';
-import { AuthApiError, loginAccount } from '../rtc/authApi';
+import { AuthApiError, confirmPasswordReset, loginAccount, requestPasswordReset } from '../rtc/authApi';
 import { RemoteSessionController } from '../rtc/remoteSession';
 import {
   DEFAULT_THEMES,
@@ -185,6 +185,7 @@ describe('native signaling configuration & login/settings boundary', () => {
       }),
     );
     expect(authMarkup).not.toContain('auth-server-url');
+    expect(authMarkup).toContain('auth-forgot-password-btn');
 
     const settingsMarkup = renderToStaticMarkup(
       createElement(SettingsView, {
@@ -222,6 +223,45 @@ describe('native signaling configuration & login/settings boundary', () => {
         code: 'network',
         message: expect.stringContaining('https://remote.wsnbb.shop'),
       } satisfies Partial<AuthApiError>);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('calls password reset request and confirm endpoints with trimmed payloads', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, cooldown_secs: 60, expires_in_secs: 600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const req = await requestPasswordReset('https://remote.wsnbb.shop', '  user@example.com  ');
+      expect(req).toEqual({ cooldownSecs: 60, expiresInSecs: 600 });
+      await confirmPasswordReset('https://remote.wsnbb.shop', {
+        email: '  user@example.com ',
+        code: ' 123456 ',
+        newPassword: 'NewPassword123',
+      });
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        1,
+        'https://remote.wsnbb.shop/api/auth/password-reset/request',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        'https://remote.wsnbb.shop/api/auth/password-reset/confirm',
+        expect.objectContaining({ method: 'POST' }),
+      );
     } finally {
       vi.unstubAllGlobals();
     }

@@ -15,7 +15,9 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{Config as PgConfig, NoTls};
 use tracing::{error, info};
 
-use crate::accounts::{BoundDeviceRecord, StoreSnapshot, StoredToken, StoredUser};
+use crate::accounts::{
+    BoundDeviceRecord, PasswordResetRecord, StoreSnapshot, StoredToken, StoredUser,
+};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS telekin_users (
@@ -46,6 +48,14 @@ CREATE TABLE IF NOT EXISTS telekin_bound_devices (
     bound_at_ms   BIGINT NOT NULL,
     last_seen_ms  BIGINT NOT NULL,
     PRIMARY KEY (user_id, host_id)
+);
+
+CREATE TABLE IF NOT EXISTS telekin_password_resets (
+    email         TEXT PRIMARY KEY REFERENCES telekin_users(email) ON DELETE CASCADE,
+    code_digest   TEXT NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    created_at_ms BIGINT NOT NULL,
+    expires_at_ms BIGINT NOT NULL
 );
 "#;
 
@@ -511,6 +521,144 @@ impl PgStore {
             .await
             .map_err(|e| internal_db_error("解绑设备记录", e))?;
         Ok(affected > 0)
+    }
+
+    /// 写入或覆盖指定邮箱的密码重置验证码摘要。
+    pub(crate) async fn upsert_password_reset(
+        &self,
+        email: &str,
+        record: &PasswordResetRecord,
+    ) -> Result<(), (ErrorCode, String)> {
+        let client = self.get_client().await?;
+        client
+            .execute(
+                "INSERT INTO telekin_password_resets (email, code_digest, attempts, created_at_ms, expires_at_ms)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (email) DO UPDATE SET
+                    code_digest = EXCLUDED.code_digest,
+                    attempts = 0,
+                    created_at_ms = EXCLUDED.created_at_ms,
+                    expires_at_ms = EXCLUDED.expires_at_ms",
+                &[
+                    &email,
+                    &record.code_digest,
+                    &(record.attempts as i32),
+                    &(record.created_at_ms as i64),
+                    &(record.expires_at_ms as i64),
+                ],
+            )
+            .await
+            .map_err(|e| internal_db_error("保存密码重置验证码", e))?;
+        Ok(())
+    }
+
+    /// 读取指定邮箱的密码重置验证码记录。
+    pub(crate) async fn get_password_reset(
+        &self,
+        email: &str,
+    ) -> Result<Option<PasswordResetRecord>, (ErrorCode, String)> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "SELECT code_digest, attempts, created_at_ms, expires_at_ms
+                 FROM telekin_password_resets
+                 WHERE email = $1",
+                &[&email],
+            )
+            .await
+            .map_err(|e| internal_db_error("查询密码重置验证码", e))?;
+        Ok(row.map(|r| {
+            let attempts: i32 = r.get("attempts");
+            let created_at_ms: i64 = r.get("created_at_ms");
+            let expires_at_ms: i64 = r.get("expires_at_ms");
+            PasswordResetRecord {
+                code_digest: r.get("code_digest"),
+                attempts: attempts.max(0) as u32,
+                created_at_ms: created_at_ms.max(0) as u64,
+                expires_at_ms: expires_at_ms.max(0) as u64,
+            }
+        }))
+    }
+
+    /// 递增错误校验次数；达到上限时自动作废验证码。
+    pub(crate) async fn increment_password_reset_attempts(
+        &self,
+        email: &str,
+        max_attempts: u32,
+    ) -> Result<(), (ErrorCode, String)> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_opt(
+                "UPDATE telekin_password_resets
+                 SET attempts = attempts + 1
+                 WHERE email = $1
+                 RETURNING attempts",
+                &[&email],
+            )
+            .await
+            .map_err(|e| internal_db_error("更新验证码失败计数", e))?;
+        if let Some(r) = row {
+            let attempts: i32 = r.get("attempts");
+            if attempts >= max_attempts as i32 {
+                let _ = self.delete_password_reset(email).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// 删除指定邮箱的密码重置验证码记录。
+    pub(crate) async fn delete_password_reset(&self, email: &str) -> Result<(), (ErrorCode, String)> {
+        let client = self.get_client().await?;
+        client
+            .execute("DELETE FROM telekin_password_resets WHERE email = $1", &[&email])
+            .await
+            .map_err(|e| internal_db_error("清理密码重置验证码", e))?;
+        Ok(())
+    }
+
+    /// 在单事务内更新密码哈希、删除重置码并吊销该账号的全部旧会话令牌。
+    pub(crate) async fn update_password_and_revoke_all_tokens(
+        &self,
+        email: &str,
+        new_password_hash: &str,
+    ) -> Result<(), (ErrorCode, String)> {
+        let mut client = self.get_client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| internal_db_error("开启重置密码事务", e))?;
+
+        let row = tx
+            .query_opt(
+                "UPDATE telekin_users SET password_hash = $1 WHERE email = $2 RETURNING user_id",
+                &[&new_password_hash, &email],
+            )
+            .await
+            .map_err(|e| internal_db_error("更新账号密码哈希", e))?;
+
+        let Some(row) = row else {
+            return Err((ErrorCode::AuthFailed, "账号不存在或验证码已失效".to_string()));
+        };
+        let user_id: String = row.get("user_id");
+
+        tx.execute(
+            "DELETE FROM telekin_tokens WHERE user_id = $1",
+            &[&user_id],
+        )
+        .await
+        .map_err(|e| internal_db_error("吊销旧会话令牌", e))?;
+
+        tx.execute(
+            "DELETE FROM telekin_password_resets WHERE email = $1",
+            &[&email],
+        )
+        .await
+        .map_err(|e| internal_db_error("删除已使用的重置验证码", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| internal_db_error("提交重置密码事务", e))?;
+        Ok(())
     }
 
     async fn get_client(&self) -> Result<deadpool_postgres::Object, (ErrorCode, String)> {

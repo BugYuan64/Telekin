@@ -81,6 +81,25 @@ pub struct BoundDeviceRecord {
     pub last_seen_ms: u64,
 }
 
+/// 密码重置验证码有效期（秒）：10 分钟。
+pub const PASSWORD_RESET_TTL_SECS: u64 = 600;
+/// 同一邮箱两次发送验证码的最小冷却间隔（秒）。
+pub const PASSWORD_RESET_COOLDOWN_SECS: u64 = 60;
+/// 单个验证码允许的最大错误尝试次数。
+const PASSWORD_RESET_MAX_ATTEMPTS: u32 = 5;
+/// 同一邮箱在 15 分钟滑动窗口内最多请求的验证码次数。
+const PASSWORD_RESET_MAX_REQUESTS_PER_WINDOW: usize = 5;
+const PASSWORD_RESET_WINDOW_SECS: u64 = 900;
+
+/// 持久化密码重置验证码记录（仅存 SHA-256 摘要，不存明文验证码）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PasswordResetRecord {
+    pub(crate) code_digest: String,
+    pub(crate) attempts: u32,
+    pub(crate) created_at_ms: u64,
+    pub(crate) expires_at_ms: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct StoreSnapshot {
     pub(crate) schema_version: u32,
@@ -88,6 +107,8 @@ pub(crate) struct StoreSnapshot {
     pub(crate) email_to_user: HashMap<String, String>,
     pub(crate) tokens: HashMap<String, StoredToken>,
     pub(crate) devices: HashMap<String, BoundDeviceRecord>,
+    #[serde(default)]
+    pub(crate) password_resets: HashMap<String, PasswordResetRecord>,
 }
 
 #[derive(Clone)]
@@ -99,7 +120,7 @@ enum StorageBackend {
     Postgres(PgStore),
 }
 
-/// 共享账号、令牌摘要、失败限流计数和绑定设备状态的仓储。
+/// 共享账号、令牌摘要、失败限流计数、密码重置码和绑定设备状态的仓储。
 #[derive(Clone)]
 pub struct AccountStore {
     backend: StorageBackend,
@@ -107,6 +128,7 @@ pub struct AccountStore {
     auth_window: Duration,
     token_ttl_ms: u64,
     login_failures: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
+    reset_requests: Arc<RwLock<HashMap<String, VecDeque<Instant>>>>,
 }
 
 impl AccountStore {
@@ -128,6 +150,7 @@ impl AccountStore {
             auth_window: Duration::from_secs(auth_window_secs.max(1)),
             token_ttl_ms: token_ttl_days.max(1) * 24 * 60 * 60 * 1000,
             login_failures: Arc::new(RwLock::new(HashMap::new())),
+            reset_requests: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -160,6 +183,7 @@ impl AccountStore {
                 auth_window: Duration::from_secs(auth_window_secs.max(1)),
                 token_ttl_ms: token_ttl_days.max(1) * 24 * 60 * 60 * 1000,
                 login_failures: Arc::new(RwLock::new(HashMap::new())),
+                reset_requests: Arc::new(RwLock::new(HashMap::new())),
             });
         }
 
@@ -516,6 +540,227 @@ impl AccountStore {
             .or_default()
             .push_back(Instant::now());
     }
+
+    /// 为指定邮箱签发 6 位密码重置验证码并保存摘要。
+    /// 邮箱不存在时返回 `Ok(None)`（避免接口泄露账号是否存在）；触发冷却或窗口限流返回 `RateLimited`。
+    pub async fn prepare_password_reset(
+        &self,
+        email: &str,
+    ) -> Result<Option<(String, String)>, (ErrorCode, String)> {
+        let normalized = validate_email(email).map_err(map_validation_error)?;
+        let now = Instant::now();
+        let window = Duration::from_secs(PASSWORD_RESET_WINDOW_SECS);
+        let cooldown = Duration::from_secs(PASSWORD_RESET_COOLDOWN_SECS);
+
+        {
+            let mut req_map = self.reset_requests.write().await;
+            let history = req_map.entry(normalized.clone()).or_default();
+            while history
+                .front()
+                .is_some_and(|ts| now.duration_since(*ts) >= window)
+            {
+                history.pop_front();
+            }
+            if let Some(last) = history.back()
+                && now.duration_since(*last) < cooldown
+            {
+                let wait = cooldown
+                    .saturating_sub(now.duration_since(*last))
+                    .as_secs()
+                    .max(1);
+                return Err((
+                    ErrorCode::RateLimited,
+                    format!("验证码发送过于频繁，请 {wait} 秒后再试"),
+                ));
+            }
+            if history.len() >= PASSWORD_RESET_MAX_REQUESTS_PER_WINDOW {
+                return Err((
+                    ErrorCode::RateLimited,
+                    "请求验证码次数过多，请 15 分钟后再试".to_string(),
+                ));
+            }
+            history.push_back(now);
+        }
+
+        let exists = match &self.backend {
+            StorageBackend::Json { snapshot, .. } => {
+                snapshot.read().await.email_to_user.contains_key(&normalized)
+            }
+            StorageBackend::Postgres(pg) => pg.email_exists(&normalized).await?,
+        };
+        if !exists {
+            return Ok(None);
+        }
+
+        let code = generate_six_digit_code();
+        let now_ms = now_unix_ms();
+        let record = PasswordResetRecord {
+            code_digest: hash_reset_code(&normalized, &code),
+            attempts: 0,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + PASSWORD_RESET_TTL_SECS * 1000,
+        };
+
+        match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let mut guard = snapshot.write().await;
+                guard.password_resets.insert(normalized.clone(), record);
+                persist_json_locked(file_path.as_deref(), &guard)?;
+            }
+            StorageBackend::Postgres(pg) => {
+                pg.upsert_password_reset(&normalized, &record).await?;
+            }
+        }
+
+        Ok(Some((normalized, code)))
+    }
+
+    /// 邮件发送失败时回滚重置码和冷却计时，方便修复配置后立即重试。
+    pub async fn rollback_password_reset(&self, normalized_email: &str) {
+        {
+            let mut req_map = self.reset_requests.write().await;
+            if let Some(history) = req_map.get_mut(normalized_email) {
+                history.pop_back();
+            }
+        }
+        match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let mut guard = snapshot.write().await;
+                if guard.password_resets.remove(normalized_email).is_some() {
+                    let _ = persist_json_locked(file_path.as_deref(), &guard);
+                }
+            }
+            StorageBackend::Postgres(pg) => {
+                let _ = pg.delete_password_reset(normalized_email).await;
+            }
+        }
+    }
+
+    /// 校验 6 位邮箱验证码并重置密码，同时吊销该账号全部历史会话令牌。
+    pub async fn confirm_password_reset(
+        &self,
+        email: &str,
+        code: &str,
+        new_password: &str,
+    ) -> Result<(), (ErrorCode, String)> {
+        let normalized = validate_email(email).map_err(map_validation_error)?;
+        validate_password(new_password).map_err(map_validation_error)?;
+
+        let clean_code = code.trim();
+        if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err((
+                ErrorCode::InvalidPayload,
+                "请输入 6 位数字邮箱验证码".to_string(),
+            ));
+        }
+
+        let now_ms = now_unix_ms();
+        let existing = match &self.backend {
+            StorageBackend::Json { snapshot, .. } => {
+                snapshot.read().await.password_resets.get(&normalized).cloned()
+            }
+            StorageBackend::Postgres(pg) => pg.get_password_reset(&normalized).await?,
+        };
+
+        let Some(rec) = existing else {
+            return Err((
+                ErrorCode::AuthFailed,
+                "验证码无效或已过期，请重新获取".to_string(),
+            ));
+        };
+
+        if rec.expires_at_ms <= now_ms || rec.attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+            match &self.backend {
+                StorageBackend::Json {
+                    file_path,
+                    snapshot,
+                } => {
+                    let mut guard = snapshot.write().await;
+                    if guard.password_resets.remove(&normalized).is_some() {
+                        let _ = persist_json_locked(file_path.as_deref(), &guard);
+                    }
+                }
+                StorageBackend::Postgres(pg) => {
+                    let _ = pg.delete_password_reset(&normalized).await;
+                }
+            }
+            return Err((
+                ErrorCode::AuthFailed,
+                "验证码已过期或错误次数过多，请重新获取".to_string(),
+            ));
+        }
+
+        let expected_digest = hash_reset_code(&normalized, clean_code);
+        if !constant_time_eq_hex(&rec.code_digest, &expected_digest) {
+            match &self.backend {
+                StorageBackend::Json {
+                    file_path,
+                    snapshot,
+                } => {
+                    let mut guard = snapshot.write().await;
+                    if let Some(entry) = guard.password_resets.get_mut(&normalized) {
+                        entry.attempts += 1;
+                        if entry.attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
+                            guard.password_resets.remove(&normalized);
+                        }
+                        let _ = persist_json_locked(file_path.as_deref(), &guard);
+                    }
+                }
+                StorageBackend::Postgres(pg) => {
+                    pg.increment_password_reset_attempts(&normalized, PASSWORD_RESET_MAX_ATTEMPTS)
+                        .await?;
+                }
+            }
+            warn!(email = %normalized, "密码重置验证码校验失败");
+            return Err((
+                ErrorCode::AuthFailed,
+                "验证码不正确，请核对邮件后重试".to_string(),
+            ));
+        }
+
+        // 在释放写锁前计算 Argon2id 哈希
+        let new_hash = hash_password_argon2(new_password)?;
+
+        match &self.backend {
+            StorageBackend::Json {
+                file_path,
+                snapshot,
+            } => {
+                let mut guard = snapshot.write().await;
+                let Some(uid) = guard.email_to_user.get(&normalized).cloned() else {
+                    return Err((ErrorCode::AuthFailed, "账号不存在或验证码已失效".to_string()));
+                };
+                if let Some(user) = guard.users.get_mut(&uid) {
+                    user.password_hash = new_hash;
+                } else {
+                    return Err((ErrorCode::AuthFailed, "账号不存在或验证码已失效".to_string()));
+                }
+                guard.tokens.retain(|_, tok| tok.user_id != uid);
+                guard.password_resets.remove(&normalized);
+                persist_json_locked(file_path.as_deref(), &guard)?;
+            }
+            StorageBackend::Postgres(pg) => {
+                pg.update_password_and_revoke_all_tokens(&normalized, &new_hash)
+                    .await?;
+            }
+        }
+
+        {
+            let mut failures_map = self.login_failures.write().await;
+            if let Some(f) = failures_map.get_mut(&normalized) {
+                f.clear();
+            }
+        }
+
+        info!(email = %normalized, storage = self.backend_name(), "邮箱验证码重置密码成功");
+        Ok(())
+    }
 }
 
 fn load_json_snapshot(data_dir: Option<&Path>) -> Result<(Option<PathBuf>, StoreSnapshot), String> {
@@ -628,6 +873,38 @@ fn generate_random_token() -> String {
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
     hex::encode(raw)
+}
+
+/// 使用操作系统随机源生成 6 位数字验证码（无模偏差）。
+fn generate_six_digit_code() -> String {
+    let mut buf = [0u8; 4];
+    loop {
+        OsRng.fill_bytes(&mut buf);
+        let val = u32::from_be_bytes(buf);
+        let limit = u32::MAX - (u32::MAX % 1_000_000);
+        if val < limit {
+            return format!("{:06}", val % 1_000_000);
+        }
+    }
+}
+
+/// 绑定规范化邮箱计算重置验证码的 SHA-256 摘要。
+fn hash_reset_code(normalized_email: &str, code: &str) -> String {
+    hash_token_digest(&format!("reset:{normalized_email}:{code}"))
+}
+
+/// 常量时间比对十六进制摘要字符串，避免时序侧信道。
+fn constant_time_eq_hex(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// 删除截至指定 Unix 毫秒时间已过期的令牌摘要。

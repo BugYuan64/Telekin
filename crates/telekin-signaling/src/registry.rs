@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::accounts::{AccountStore, BoundDeviceRecord};
 use crate::config::SignalingConfig;
+use crate::mailer::Mailer;
 use crate::now_unix_ms;
 
 /// 单条 WebSocket 连接的发送队列容量，防止慢客户端造成服务端内存堆积。
@@ -99,6 +100,7 @@ struct RuntimeInner {
 pub struct SignalingState {
     config: Arc<SignalingConfig>,
     accounts: AccountStore,
+    mailer: Option<Arc<Mailer>>,
     runtime: Arc<RwLock<RuntimeInner>>,
 }
 
@@ -116,17 +118,19 @@ impl SignalingState {
                     .to_string(),
             );
         }
+        let mailer = Mailer::from_config(config.mail.as_ref())?.map(Arc::new);
         let accounts = AccountStore::open(
             config.data_dir.as_deref(),
             config.auth_max_failures,
             config.auth_window_secs,
             config.token_ttl_days,
         )?;
-        Ok(Self::from_parts(config, accounts))
+        Ok(Self::from_parts(config, accounts, mailer))
     }
 
     /// 根据配置异步初始化 PostgreSQL、本地 JSON 或内存账号仓储。
     pub async fn new_async(config: SignalingConfig) -> Result<Self, String> {
+        let mailer = Mailer::from_config(config.mail.as_ref())?.map(Arc::new);
         let accounts = AccountStore::open_with_database(
             config.data_dir.as_deref(),
             config.database_url.as_deref(),
@@ -135,13 +139,18 @@ impl SignalingState {
             config.token_ttl_days,
         )
         .await?;
-        Ok(Self::from_parts(config, accounts))
+        Ok(Self::from_parts(config, accounts, mailer))
     }
 
-    fn from_parts(config: SignalingConfig, accounts: AccountStore) -> Self {
+    fn from_parts(
+        config: SignalingConfig,
+        accounts: AccountStore,
+        mailer: Option<Arc<Mailer>>,
+    ) -> Self {
         Self {
             config: Arc::new(config),
             accounts,
+            mailer,
             runtime: Arc::new(RwLock::new(RuntimeInner {
                 hosts: HashMap::new(),
                 clients: HashMap::new(),
@@ -154,6 +163,11 @@ impl SignalingState {
     /// 返回当前生效的持久化存储后端类型（`postgres` / `json` / `memory`）。
     pub fn storage_backend(&self) -> &'static str {
         self.accounts.backend_name()
+    }
+
+    /// 返回可选的邮件发信器（未配置邮件服务时为 `None`）。
+    pub fn mailer(&self) -> Option<&Mailer> {
+        self.mailer.as_deref()
     }
 
     /// 访问持久化账号与设备绑定仓储。

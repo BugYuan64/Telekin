@@ -4,13 +4,13 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
 
 ## 客户端下载（GitHub Releases）
 
-可直接从 [Telekin Releases (v0.4.1)](https://github.com/BugYuan64/Telekin/releases/tag/v0.4.1) 单独下载各平台客户端安装包：
+可直接从 [Telekin Releases (v0.4.2)](https://github.com/BugYuan64/Telekin/releases/tag/v0.4.2) 单独下载各平台客户端安装包：
 
 | 平台 | 客户端形态 | 直接下载链接 |
 | --- | --- | --- |
-| **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [Telekin-v0.4.1-Windows-x64-setup.exe](https://github.com/BugYuan64/Telekin/releases/download/v0.4.1/Telekin-v0.4.1-Windows-x64-setup.exe) |
-| **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [Telekin-v0.4.1-Windows-x64.msi](https://github.com/BugYuan64/Telekin/releases/download/v0.4.1/Telekin-v0.4.1-Windows-x64.msi) |
-| **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [Telekin-v0.4.1-Android-universal.apk](https://github.com/BugYuan64/Telekin/releases/download/v0.4.1/Telekin-v0.4.1-Android-universal.apk) |
+| **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [Telekin-v0.4.2-Windows-x64-setup.exe](https://github.com/BugYuan64/Telekin/releases/download/v0.4.2/Telekin-v0.4.2-Windows-x64-setup.exe) |
+| **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [Telekin-v0.4.2-Windows-x64.msi](https://github.com/BugYuan64/Telekin/releases/download/v0.4.2/Telekin-v0.4.2-Windows-x64.msi) |
+| **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [Telekin-v0.4.2-Android-universal.apk](https://github.com/BugYuan64/Telekin/releases/download/v0.4.2/Telekin-v0.4.2-Android-universal.apk) |
 
 ## 功能与演进阶段
 

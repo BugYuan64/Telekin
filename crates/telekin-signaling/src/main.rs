@@ -47,6 +47,7 @@ async fn main() {
         }
     };
     let storage_backend = state.storage_backend();
+    let mail_summary = state.mailer().map(|m| m.redacted_summary());
     let app = build_router(state, static_dir.clone());
 
     let listener = match TcpListener::bind(listen_addr).await {
@@ -61,6 +62,7 @@ async fn main() {
         listen_addr = %listen_addr,
         storage = storage_backend,
         database = ?db_summary,
+        mail = ?mail_summary,
         data_dir = ?data_dir,
         static_dir = ?static_dir,
         ice_servers = ?ice_summary,

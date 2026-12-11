@@ -561,3 +561,79 @@ async fn authenticated_connections_reject_reauthentication() {
     .await
     .expect("authenticated connections respond promptly");
 }
+
+#[tokio::test]
+async fn password_reset_verifies_code_rotates_password_and_revokes_tokens() {
+    let (_, state) = spawn_test_server(5).await;
+
+    let (_, old_token) = state
+        .accounts()
+        .register("reset@example.com", "OldPass123", Some("ResetUser"), "test")
+        .await
+        .expect("register");
+    assert!(state.accounts().verify_token(&old_token).await.is_some());
+
+    // 未注册邮箱返回 None 且不报错
+    let missing = state
+        .accounts()
+        .prepare_password_reset("nobody@example.com")
+        .await
+        .expect("prepare missing");
+    assert!(missing.is_none());
+
+    // 已注册邮箱签发 6 位验证码，冷却期内禁止重复发送
+    let (_, code) = state
+        .accounts()
+        .prepare_password_reset("reset@example.com")
+        .await
+        .expect("prepare reset")
+        .expect("user exists");
+    assert_eq!(code.len(), 6);
+    assert!(code.bytes().all(|b| b.is_ascii_digit()));
+
+    let cooldown_err = state
+        .accounts()
+        .prepare_password_reset("reset@example.com")
+        .await
+        .expect_err("cooldown enforced");
+    assert_eq!(cooldown_err.0, ErrorCode::RateLimited);
+
+    // 错误验证码被拒
+    let wrong_code = if code == "000000" { "111111" } else { "000000" };
+    let wrong_err = state
+        .accounts()
+        .confirm_password_reset("reset@example.com", wrong_code, "NewPass456")
+        .await
+        .expect_err("wrong code rejected");
+    assert_eq!(wrong_err.0, ErrorCode::AuthFailed);
+
+    // 正确验证码重置密码并吊销全部旧会话令牌
+    state
+        .accounts()
+        .confirm_password_reset("reset@example.com", &code, "NewPass456")
+        .await
+        .expect("confirm reset");
+    assert!(state.accounts().verify_token(&old_token).await.is_none());
+
+    // 旧密码失效，新密码可正常登录，验证码不可复用
+    let old_login = state
+        .accounts()
+        .login("reset@example.com", "OldPass123", "test")
+        .await
+        .expect_err("old password rejected");
+    assert_eq!(old_login.0, ErrorCode::AuthFailed);
+
+    let (_, new_token) = state
+        .accounts()
+        .login("reset@example.com", "NewPass456", "test")
+        .await
+        .expect("new password login");
+    assert!(state.accounts().verify_token(&new_token).await.is_some());
+
+    let replay = state
+        .accounts()
+        .confirm_password_reset("reset@example.com", &code, "Another789")
+        .await
+        .expect_err("code cannot be replayed");
+    assert_eq!(replay.0, ErrorCode::AuthFailed);
+}
