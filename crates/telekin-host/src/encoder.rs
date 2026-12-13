@@ -15,7 +15,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use telekin_protocol::{ChromaSubsampling, ColorDepth, VideoCodec};
@@ -136,7 +136,7 @@ fn test_encoder_available(ffmpeg_path: &str, enc: ResolvedEncoder) -> bool {
 
 /// 为探测与实际编码设置相同的后端参数，根据帧率和码率配置 GOP 与低延迟选项。
 fn h264_encoder_args(enc: ResolvedEncoder, fps: u32, bitrate_kbps: u32) -> Vec<String> {
-    let gop = fps.saturating_mul(2).max(15).to_string();
+    let gop = fps.clamp(15, 60).to_string();
     let bitrate = format!("{bitrate_kbps}k");
     let maxrate = format!("{}k", (bitrate_kbps as f32 * 1.25) as u32);
     let bufsize = format!("{}k", (bitrate_kbps / 2).max(300));
@@ -289,17 +289,14 @@ impl H264EncoderPipe {
         encoder: ResolvedEncoder,
         params: EncoderParams,
     ) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
-        let mut splitter = AnnexBSplitter::default();
         let args = h264_encoder_args(encoder, params.fps, params.bitrate_kbps);
         Self::spawn_pipe(
             ffmpeg_path,
             encoder,
             params,
-            (encoder.label().into(), args, "h264"),
-            move |chunk| match chunk {
-                Some(chunk) => splitter.push_bytes(chunk),
-                None => splitter.flush(),
-            },
+            (encoder.label().into(), args, "avi"),
+            avi_h264_splitter(),
+            |data| h264_is_keyframe(data),
         )
     }
 
@@ -309,7 +306,8 @@ impl H264EncoderPipe {
         encoder: ResolvedEncoder,
         params: EncoderParams,
         (label, args, muxer): (String, Vec<String>, &'static str),
-        mut split: impl FnMut(Option<&[u8]>) -> Vec<T> + Send + 'static,
+        mut split: impl FnMut(&[u8]) -> Vec<T> + Send + 'static,
+        is_keyframe: impl Fn(&T) -> bool + Send + 'static,
     ) -> Result<(Self, mpsc::Receiver<T>), String> {
         let mut cmd = Command::new(resolve_ffmpeg_binary(ffmpeg_path));
         let input_size = format!("{}x{}", params.src_width, params.src_height);
@@ -321,6 +319,14 @@ impl H264EncoderPipe {
             "error",
             "-flags",
             "low_delay",
+            // 原始输入格式已知，跳过流探测，避免 nobuffer 丢弃首帧。
+            "-nofind_stream_info",
+            "-fflags",
+            "nobuffer",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -342,7 +348,15 @@ impl H264EncoderPipe {
         }
 
         cmd.args(args)
-            .args(["-flush_packets", "1", "-f", muxer, "pipe:1"])
+            .args([
+                "-max_interleave_delta",
+                "0",
+                "-flush_packets",
+                "1",
+                "-f",
+                muxer,
+                "pipe:1",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -357,35 +371,38 @@ impl H264EncoderPipe {
         };
         let reader_stop = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&reader_stop);
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(2);
         let reader_handle = thread::spawn(move || {
-            let mut read_buf = [0; 64 * 1024];
+            let mut read_buf = vec![0u8; 256 * 1024];
             while !stop.load(Ordering::Relaxed) {
                 let chunk = match stdout.read(&mut read_buf) {
-                    Ok(0) => None,
-                    Ok(n) => Some(&read_buf[..n]),
+                    Ok(0) => break,
+                    Ok(n) => &read_buf[..n],
                     Err(err) => {
                         debug!(error = %err, "FFmpeg 输出管道读取结束");
-                        None
+                        break;
                     }
                 };
                 for mut unit in split(chunk) {
-                    // 接收端仍持有满队列时，析构也必须能终止读线程。
+                    // 满队列直接丢弃增量帧。关键帧短暂重试，停机时立即退出。
+                    let mut retries = 0;
                     loop {
                         match tx.try_send(unit) {
                             Ok(()) => break,
-                            Err(mpsc::error::TrySendError::Full(pending))
-                                if !stop.load(Ordering::Relaxed) =>
-                            {
+                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                            Err(mpsc::error::TrySendError::Full(pending)) => {
+                                if stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if retries == 50 || (retries == 0 && !is_keyframe(&pending)) {
+                                    break;
+                                }
+                                retries += 1;
                                 unit = pending;
                                 thread::sleep(Duration::from_millis(1));
                             }
-                            Err(_) => return,
                         }
                     }
-                }
-                if chunk.is_none() {
-                    break;
                 }
             }
         });
@@ -629,7 +646,7 @@ pub fn build_profile_ffmpeg_args(
         return (
             fallback_h264.label().into(),
             h264_encoder_args(fallback_h264, fps, bitrate_kbps),
-            "h264",
+            "avi",
         );
     }
     let hardware = caps.supported_codecs.contains(&profile.codec)
@@ -638,7 +655,7 @@ pub fn build_profile_ffmpeg_args(
     let (name, muxer, pixel_format, tuning): (_, _, _, &[&str]) = match profile.codec {
         VideoCodec::H264 if yuv444 && !hdr10 && fallback_h264 == Nvenc => (
             "h264_nvenc",
-            "h264",
+            "avi",
             "yuv444p",
             &[
                 "-profile:v",
@@ -653,7 +670,7 @@ pub fn build_profile_ffmpeg_args(
         ),
         VideoCodec::H264 => (
             "libx264",
-            "h264",
+            "avi",
             match (yuv444, hdr10) {
                 (true, true) => "yuv444p10le",
                 (true, false) => "yuv444p",
@@ -682,7 +699,7 @@ pub fn build_profile_ffmpeg_args(
             match name {
                 "libx265" => (
                     name,
-                    "hevc",
+                    "avi",
                     match (yuv444, hdr10) {
                         (true, true) => "yuv444p10le",
                         (true, false) => "yuv444p",
@@ -700,7 +717,7 @@ pub fn build_profile_ffmpeg_args(
                 ),
                 "hevc_nvenc" => (
                     name,
-                    "hevc",
+                    "avi",
                     match (yuv444, hdr10) {
                         (true, true) => "yuv444p16le",
                         (true, false) => "yuv444p",
@@ -726,7 +743,7 @@ pub fn build_profile_ffmpeg_args(
                 ),
                 "hevc_amf" => (
                     name,
-                    "hevc",
+                    "avi",
                     if hdr10 { "p010le" } else { "nv12" },
                     &[
                         "-usage",
@@ -737,7 +754,7 @@ pub fn build_profile_ffmpeg_args(
                 ),
                 "hevc_qsv" => (
                     name,
-                    "hevc",
+                    "avi",
                     if hdr10 { "p010le" } else { "nv12" },
                     &[
                         "-async_depth",
@@ -746,7 +763,7 @@ pub fn build_profile_ffmpeg_args(
                         if hdr10 { "main10" } else { "main" },
                     ],
                 ),
-                _ => (name, "hevc", "nv12", &[]),
+                _ => (name, "avi", "nv12", &[]),
             }
         }
         VideoCodec::Av1 => {
@@ -794,7 +811,7 @@ pub fn build_profile_ffmpeg_args(
         }
     };
     let bitrate = format!("{bitrate_kbps}k");
-    let gop = fps.saturating_mul(2).max(15).to_string();
+    let gop = fps.clamp(15, 60).to_string();
     let mut args = [
         "-c:v",
         name,
@@ -838,6 +855,84 @@ pub fn build_profile_ffmpeg_args(
 pub struct EncodedAccessUnit {
     pub data: Bytes,
     pub is_keyframe: bool,
+    pub produced_at: Instant,
+}
+
+/// 流式解析 FFmpeg 的 AVI 输出，按块长度交付帧，无需等待下一帧的起始码。
+#[derive(Default)]
+pub struct AviFrameSplitter {
+    buf: BytesMut,
+    skip_remaining: usize,
+    invalid: bool,
+}
+
+impl AviFrameSplitter {
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Bytes> {
+        let mut frames = Vec::new();
+        if self.invalid {
+            return frames;
+        }
+        self.buf.extend_from_slice(chunk);
+        loop {
+            let skip = self.skip_remaining.min(self.buf.len());
+            self.buf.advance(skip);
+            self.skip_remaining -= skip;
+            if self.buf.len() < 8 {
+                break;
+            }
+            let id = &self.buf[..4];
+            let size = u32::from_le_bytes(self.buf[4..8].try_into().unwrap()) as usize;
+            if matches!(id, b"LIST" | b"RIFF") {
+                if self.buf.len() < 12 {
+                    break;
+                }
+                // 非可寻址管道的外层长度通常为 0xffffffff，直接解析子块。
+                if matches!(&self.buf[8..12], b"AVI " | b"AVIX" | b"movi") {
+                    self.buf.advance(12);
+                    continue;
+                }
+            }
+            if matches!(id, b"00dc" | b"00db") {
+                if size > 64 * 1024 * 1024 {
+                    self.invalid = true;
+                    self.buf.clear();
+                    break;
+                }
+                if self.buf.len() < 8 + size {
+                    break;
+                }
+                self.buf.advance(8);
+                if size != 0 {
+                    frames.push(self.buf.split_to(size).freeze());
+                }
+                self.skip_remaining = size & 1;
+            } else {
+                self.buf.advance(8);
+                self.skip_remaining = size.saturating_add(size & 1);
+            }
+        }
+        frames
+    }
+}
+
+fn h264_is_keyframe(data: &[u8]) -> bool {
+    data.windows(5)
+        .any(|nal| nal[..4] == [0, 0, 0, 1] && nal[4] & 0x1f == 5)
+}
+
+fn avi_h264_splitter() -> impl FnMut(&[u8]) -> Vec<Bytes> {
+    let mut avi = AviFrameSplitter::default();
+    let mut splitter = AnnexBSplitter::default();
+    move |chunk| {
+        avi.push_bytes(chunk)
+            .into_iter()
+            .flat_map(|payload| {
+                let mut units = splitter.push_bytes(&payload);
+                units.extend(splitter.flush());
+                units
+            })
+            .collect()
+    }
 }
 
 /// 基础 H.264 Annex-B 切分器的简称。
@@ -879,39 +974,59 @@ impl VideoEncoder {
         }
         let args =
             build_profile_ffmpeg_args(profile, encoder, caps, params.fps, params.bitrate_kbps);
+        let keyframe = |unit: &EncodedAccessUnit| unit.is_keyframe;
         let (pipe, units) = match profile.codec {
             VideoCodec::H264 => {
-                let mut splitter = AnnexBSplitter::default();
-                H264EncoderPipe::spawn_pipe(ffmpeg_path, encoder, params, args, move |chunk| {
-                    let units = match chunk {
-                        Some(chunk) => splitter.push_bytes(chunk),
-                        None => splitter.flush(),
-                    };
-                    units
-                        .into_iter()
-                        .map(|data| EncodedAccessUnit {
-                            is_keyframe: data
-                                .windows(5)
-                                .any(|nal| nal[..4] == [0, 0, 0, 1] && nal[4] & 0x1f == 5),
-                            data,
-                        })
-                        .collect()
-                })?
+                let mut split = avi_h264_splitter();
+                H264EncoderPipe::spawn_pipe(
+                    ffmpeg_path,
+                    encoder,
+                    params,
+                    args,
+                    move |chunk| {
+                        split(chunk)
+                            .into_iter()
+                            .map(|data| EncodedAccessUnit {
+                                is_keyframe: h264_is_keyframe(&data),
+                                data,
+                                produced_at: Instant::now(),
+                            })
+                            .collect()
+                    },
+                    keyframe,
+                )?
             }
             VideoCodec::H265 => {
+                let mut avi = AviFrameSplitter::default();
                 let mut splitter = HevcAnnexBSplitter::default();
-                H264EncoderPipe::spawn_pipe(ffmpeg_path, encoder, params, args, move |chunk| {
-                    match chunk {
-                        Some(chunk) => splitter.push_bytes(chunk),
-                        None => splitter.flush(),
-                    }
-                })?
+                H264EncoderPipe::spawn_pipe(
+                    ffmpeg_path,
+                    encoder,
+                    params,
+                    args,
+                    move |chunk| {
+                        avi.push_bytes(chunk)
+                            .into_iter()
+                            .flat_map(|payload| {
+                                let mut units = splitter.push_bytes(&payload);
+                                units.extend(splitter.flush());
+                                units
+                            })
+                            .collect()
+                    },
+                    keyframe,
+                )?
             }
             VideoCodec::Av1 => {
                 let mut splitter = IvfFrameSplitter::default();
-                H264EncoderPipe::spawn_pipe(ffmpeg_path, encoder, params, args, move |chunk| {
-                    chunk.map_or_else(Vec::new, |chunk| splitter.push_bytes(chunk))
-                })?
+                H264EncoderPipe::spawn_pipe(
+                    ffmpeg_path,
+                    encoder,
+                    params,
+                    args,
+                    move |chunk| splitter.push_bytes(chunk),
+                    keyframe,
+                )?
             }
         };
         Ok((Self(pipe), units))
@@ -1008,7 +1123,11 @@ impl HevcAnnexBSplitter {
         } else {
             self.pending.split().freeze()
         };
-        Some(EncodedAccessUnit { data, is_keyframe })
+        Some(EncodedAccessUnit {
+            data,
+            is_keyframe,
+            produced_at: Instant::now(),
+        })
     }
 }
 
@@ -1055,7 +1174,11 @@ impl IvfFrameSplitter {
             self.buf.advance(12);
             let data = self.buf.split_to(size).freeze();
             let is_keyframe = self.is_keyframe(&data);
-            units.push(EncodedAccessUnit { data, is_keyframe });
+            units.push(EncodedAccessUnit {
+                data,
+                is_keyframe,
+                produced_at: Instant::now(),
+            });
         }
         units
     }
@@ -1110,6 +1233,74 @@ fn read_obu_size(data: &[u8]) -> Option<(usize, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn avi_chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = id.to_vec();
+        chunk.extend((data.len() as u32).to_le_bytes());
+        chunk.extend(data);
+        if data.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    #[test]
+    fn avi_emits_before_pad_or_next_header() {
+        let mut avi = AviFrameSplitter::default();
+        let frame = avi_chunk(b"00dc", b"abc");
+        assert!(avi.push_bytes(&frame[..10]).is_empty());
+        assert_eq!(avi.push_bytes(&frame[10..11]), [Bytes::from_static(b"abc")]);
+        assert!(avi.push_bytes(&frame[11..]).is_empty());
+    }
+
+    #[test]
+    fn avi_skips_metadata_padding_and_empty_frames_across_reads() {
+        let mut stream = b"RIFF\xff\xff\xff\xffAVI ".to_vec();
+        stream.extend(avi_chunk(b"LIST", b"hdrl00dc\x01\0\0\0x"));
+        stream.extend(avi_chunk(b"JUNK", b"12345"));
+        stream.extend(avi_chunk(b"LIST", b"INFOfoo"));
+        stream.extend(b"LIST\xff\xff\xff\xffmovi");
+        stream.extend(avi_chunk(b"00dc", b""));
+        stream.extend(avi_chunk(b"00dc", b"abc"));
+        stream.extend(avi_chunk(b"idx1", b"index"));
+        stream.extend(b"RIFF\xff\xff\xff\xffAVIXLIST\xff\xff\xff\xffmovi");
+        stream.extend(avi_chunk(b"00db", b"abcd"));
+        for n in [1, 3, stream.len()] {
+            let mut avi = AviFrameSplitter::default();
+            let frames: Vec<_> = stream
+                .chunks(n)
+                .flat_map(|chunk| avi.push_bytes(chunk))
+                .collect();
+            assert_eq!(
+                frames,
+                [Bytes::from_static(b"abc"), Bytes::from_static(b"abcd")]
+            );
+        }
+    }
+
+    #[test]
+    fn avi_rejects_oversized_frames() {
+        let mut avi = AviFrameSplitter::default();
+        assert!(avi.push_bytes(b"00dc\x01\0\0\x04").is_empty());
+        assert!(avi.invalid && avi.buf.is_empty());
+        assert!(avi.push_bytes(&avi_chunk(b"00dc", b"data")).is_empty());
+    }
+
+    #[test]
+    fn avi_flush_preserves_parameter_sets_for_next_idr() {
+        let mut split = avi_h264_splitter();
+        let headers = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\xce";
+        for tail in [1, 2] {
+            let mut expected = headers.to_vec();
+            expected.extend([0, 0, 0, 1, 0x65, 0x88, tail]);
+            let payload = if tail == 1 {
+                &expected[..]
+            } else {
+                &expected[headers.len()..]
+            };
+            assert_eq!(split(&avi_chunk(b"00dc", payload)), [Bytes::from(expected)]);
+        }
+    }
 
     #[test]
     fn computes_even_scaled_dimensions() {
@@ -1173,7 +1364,7 @@ mod tests {
             4000,
         );
         assert_eq!(label, ResolvedEncoder::Qsv.label());
-        assert_eq!(muxer, "h264");
+        assert_eq!(muxer, "avi");
         assert_eq!(args, h264_encoder_args(ResolvedEncoder::Qsv, 30, 4000));
     }
 
@@ -1189,7 +1380,7 @@ mod tests {
         ] {
             let (_, args, muxer) =
                 build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
-            assert_eq!(muxer, "h264");
+            assert_eq!(muxer, "avi");
             assert_eq!(option(&args, "-c:v"), name);
             assert_eq!(option(&args, "-pix_fmt"), "yuv444p");
             assert_eq!(option(&args, "-profile:v"), h264_profile);
@@ -1209,7 +1400,7 @@ mod tests {
         ] {
             let (_, args, muxer) =
                 build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
-            assert_eq!(muxer, "hevc");
+            assert_eq!(muxer, "avi");
             assert_eq!(option(&args, "-c:v"), name);
             assert_eq!(option(&args, "-pix_fmt"), pix_fmt);
             assert_eq!(option(&args, "-color_primaries"), "bt2020");

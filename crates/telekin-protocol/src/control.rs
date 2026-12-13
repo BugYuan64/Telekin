@@ -19,6 +19,8 @@ pub const CONTROL_CHANNEL_LABEL: &str = "control";
 
 /// 高精度媒体裸流 DataChannel 名称（用于 H.264 4:4:4 / H.265 10-bit HDR10 / AV1 二进制分片帧）。
 pub const MEDIA_CHANNEL_LABEL: &str = "media_raw";
+/// 可靠传输视频关键帧的独立通道。
+pub const MEDIA_KEYFRAME_CHANNEL_LABEL: &str = "media_key";
 
 /// 视频编解码器类型。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -179,6 +181,13 @@ pub struct StreamConfig {
     /// 媒体传输模式（4:4:4 / HEVC / AV1 / HDR10 时切换至 `webcodecs_dc`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_mode: Option<MediaTransportMode>,
+    /// 是否将 Windows 光标画入视频。false 由客户端绘制，避免每帧复制约 8MB 的全高清画面。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embed_cursor: Option<bool>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// 高频无序 `pointer` DataChannel 消息。
@@ -186,9 +195,28 @@ pub struct StreamConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PointerMessage {
     /// 鼠标移动到屏幕归一化坐标 `(x, y)`，范围 `0.0..=1.0`。
-    MouseMove { x: f64, y: f64 },
+    MouseMove {
+        x: f64,
+        y: f64,
+        /// 单调递增的移动序号，旧客户端未提供时为零。
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        seq: u32,
+    },
     /// 指针锁定模式下的鼠标相对像素位移增量 `(dx, dy)`（用于 3D/FPS 视角与无限拖动）。
-    MouseMoveRelative { dx: f64, dy: f64 },
+    MouseMoveRelative {
+        dx: f64,
+        dy: f64,
+        /// 单调递增的移动序号，旧客户端未提供时为零。
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        seq: u32,
+    },
+    /// 独立于视频帧同步归一化光标位置、形态和可见性。
+    CursorState {
+        x: f64,
+        y: f64,
+        shape: CursorShapeKind,
+        visible: bool,
+    },
     /// 滚轮滚动增量（正值向下/向右，遵循标准像素增量并在被控端映射为 Win32 方向）。
     MouseWheel { delta_x: f64, delta_y: f64 },
 }
@@ -205,6 +233,8 @@ pub enum ControlMessage {
         x: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         y: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u32>,
     },
     /// 单个键盘按键按下或抬起（使用 Web 标准 `KeyboardEvent.code` 物理键码）。
     KeyEvent { code: String, pressed: bool },
@@ -297,6 +327,59 @@ pub fn clamp_normalized_coord(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn pointer_sequences_and_cursor_round_trip() {
+        for mut value in [
+            json!({"type":"mouse_move","x":0.2,"y":0.4}),
+            json!({"type":"mouse_move_relative","dx":1.0,"dy":-2.0}),
+        ] {
+            for seq in [0, 42] {
+                if seq != 0 {
+                    value["seq"] = json!(seq);
+                }
+                let msg: PointerMessage = from_value(value.clone()).unwrap();
+                match msg {
+                    PointerMessage::MouseMove { seq: n, .. }
+                    | PointerMessage::MouseMoveRelative { seq: n, .. } => assert_eq!(n, seq),
+                    _ => panic!("expected movement"),
+                }
+                assert_eq!(to_value(msg).unwrap(), value);
+            }
+        }
+        let cursor = json!({"type":"cursor_state","x":0.0,"y":1.0,"shape":"text","visible":true});
+        assert_eq!(
+            to_value(from_value::<PointerMessage>(cursor.clone()).unwrap()).unwrap(),
+            cursor
+        );
+    }
+
+    #[test]
+    fn optional_button_sequence_and_cursor_config_round_trip() {
+        assert_eq!(crate::MEDIA_KEYFRAME_CHANNEL_LABEL, "media_key");
+        for seq in [None, Some(0), Some(7)] {
+            let msg = ControlMessage::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+                x: None,
+                y: None,
+                seq,
+            };
+            let value = to_value(&msg).unwrap();
+            assert_eq!(value.get("seq").cloned(), seq.map(|n| json!(n)));
+            assert_eq!(from_value::<ControlMessage>(value).unwrap(), msg);
+        }
+        for embed in [None, Some(false), Some(true)] {
+            let mut value = json!({"fps":60,"bitrate_kbps":5000});
+            if let Some(b) = embed {
+                value["embed_cursor"] = json!(b);
+            }
+            let cfg: StreamConfig = from_value(value.clone()).unwrap();
+            assert_eq!(cfg.embed_cursor, embed);
+            assert_eq!(to_value(cfg).unwrap(), value);
+        }
+    }
 
     #[test]
     fn control_messages_serialize_and_clamp_coords() {
@@ -314,7 +397,11 @@ mod tests {
         let decoded: ControlMessage = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(clip, decoded);
 
-        let rel = PointerMessage::MouseMoveRelative { dx: -12.5, dy: 7.25 };
+        let rel = PointerMessage::MouseMoveRelative {
+            dx: -12.5,
+            dy: 7.25,
+            seq: 0,
+        };
         let rel_decoded: PointerMessage =
             serde_json::from_str(&serde_json::to_string(&rel).expect("serialize rel"))
                 .expect("deserialize rel");

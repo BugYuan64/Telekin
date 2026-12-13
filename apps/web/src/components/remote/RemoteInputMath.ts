@@ -181,10 +181,15 @@ export interface AdaptiveQualitySample {
   videoFps: number;
 }
 
+export const ADAPTIVE_QUALITY_COOLDOWN_MS = 10_000;
+export const ADAPTIVE_QUALITY_MAX_DOWNSHIFTS = 3;
+
 export interface AdaptiveQualityState {
   level: number;
   badStreak: number;
   goodStreak: number;
+  lastChangeAtMs: number;
+  downshiftCount: number;
 }
 
 export interface AdaptiveQualityDecision {
@@ -202,7 +207,7 @@ export function cursorShapeToCss(shape: CursorShapeKind): string {
 
 /** Starts each session and manual quality selection at the user's full target. */
 export function createAdaptiveQualityState(): AdaptiveQualityState {
-  return { level: 0, badStreak: 0, goodStreak: 0 };
+  return { level: 0, badStreak: 0, goodStreak: 0, lastChangeAtMs: -Infinity, downshiftCount: 0 };
 }
 
 /** Derives a temporary stream target from the user's selected quality. */
@@ -222,7 +227,10 @@ export function evaluateAdaptiveQuality(
   state: AdaptiveQualityState,
   sample: AdaptiveQualitySample,
   userTarget: AdaptiveQualityTarget,
+  nowMs = Date.now(),
 ): AdaptiveQualityDecision {
+  const inCooldown = Number.isFinite(state.lastChangeAtMs)
+    && nowMs - state.lastChangeAtMs < ADAPTIVE_QUALITY_COOLDOWN_MS;
   const isBad = sample.packetsLostDelta >= 15 || (
     sample.rttMs != null && sample.rttMs >= 180 && sample.videoFps > 0
     && sample.videoFps < Math.max(12, userTarget.fps * 0.65)
@@ -230,24 +238,28 @@ export function evaluateAdaptiveQuality(
   // A quiet stream with no delivered frames supplies no recovery evidence.
   const noData = sample.videoFps === 0 && sample.packetsLostDelta === 0;
   const isGood = !noData && sample.packetsLostDelta <= 2 && (sample.rttMs == null || sample.rttMs < 110);
-  const nextState = { level: state.level, badStreak: 0, goodStreak: noData ? state.goodStreak : 0 };
+  const nextState = { ...state, badStreak: 0, goodStreak: noData ? state.goodStreak : 0 };
   let direction: AdaptiveQualityDecision['direction'] = 'none';
 
   if (isBad) {
     const nextBad = state.badStreak + 1;
-    if (nextBad >= 2 && state.level < 2) {
+    if (nextBad >= 3 && state.level < 2 && !inCooldown
+      && state.downshiftCount < ADAPTIVE_QUALITY_MAX_DOWNSHIFTS) {
       nextState.level += 1;
+      nextState.lastChangeAtMs = nowMs;
+      nextState.downshiftCount += 1;
       direction = 'down';
     } else {
-      nextState.badStreak = Math.min(nextBad, 2);
+      nextState.badStreak = Math.min(nextBad, 3);
     }
   } else if (isGood && state.level > 0) {
     const nextGood = state.goodStreak + 1;
-    if (nextGood >= 12) {
+    if (nextGood >= 10 && !inCooldown) {
       nextState.level -= 1;
+      nextState.lastChangeAtMs = nowMs;
       direction = 'up';
     } else {
-      nextState.goodStreak = nextGood;
+      nextState.goodStreak = Math.min(nextGood, 10);
     }
   }
 

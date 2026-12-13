@@ -13,6 +13,7 @@ import { MediaFrameAssembler, type AssembledMediaFrame } from '../media/MediaFra
 import {
   CONTROL_CHANNEL_LABEL,
   MEDIA_CHANNEL_LABEL,
+  MEDIA_KEYFRAME_CHANNEL_LABEL,
   POINTER_CHANNEL_LABEL,
   clampNormalized,
   type AgentActionOutcome,
@@ -29,6 +30,7 @@ import {
   type IceServerConfig,
   type MouseButtonKind,
   type PointerMessage,
+  type RemoteCursorState,
   type StreamConfig,
   type VirtualDisplayCommand,
 } from '../protocol/messages';
@@ -71,6 +73,10 @@ export class RemoteSessionController {
   private readonly pc: RTCPeerConnection;
   private readonly pointerChannel: RTCDataChannel;
   private readonly controlChannel: RTCDataChannel;
+  private inputSeq = 0;
+  private lastCursorState: RemoteCursorState | null = null;
+  private cursorStateListener: ((state: RemoteCursorState) => void) | null = null;
+  private readonly mediaKeyChannel: RTCDataChannel;
   private readonly mediaChannel: RTCDataChannel;
   private readonly mediaAssembler = new MediaFrameAssembler();
   private readonly remoteStream: MediaStream;
@@ -135,9 +141,13 @@ export class RemoteSessionController {
     // 原始媒体分片允许乱序到达，避免重传阻塞后续视频帧。
     this.mediaChannel = this.pc.createDataChannel(MEDIA_CHANNEL_LABEL, {
       ordered: false,
-      maxRetransmits: 0,
+      maxRetransmits: 2,
     });
     this.mediaChannel.binaryType = 'arraybuffer';
+    this.mediaKeyChannel = this.pc.createDataChannel(MEDIA_KEYFRAME_CHANNEL_LABEL, {
+      ordered: true,
+    });
+    this.mediaKeyChannel.binaryType = 'arraybuffer';
 
     this.bindPeerEvents();
     this.bindChannelEvents();
@@ -207,6 +217,7 @@ export class RemoteSessionController {
   public sendMouseMove(x: number, y: number): void {
     this.sendPointer({
       type: 'mouse_move',
+      seq: this.nextInputSeq(),
       x: clampNormalized(x),
       y: clampNormalized(y),
     });
@@ -218,6 +229,7 @@ export class RemoteSessionController {
     if (dx === 0 && dy === 0) return;
     this.sendPointer({
       type: 'mouse_move_relative',
+      seq: this.nextInputSeq(),
       dx,
       dy,
     });
@@ -241,6 +253,7 @@ export class RemoteSessionController {
   ): void {
     this.sendControl({
       type: 'mouse_button',
+      seq: this.nextInputSeq(),
       button,
       pressed,
       ...(typeof x === 'number' && typeof y === 'number'
@@ -286,6 +299,16 @@ export class RemoteSessionController {
   public setCursorShapeListener(listener: ((shape: CursorShapeKind) => void) | null): void {
     this.cursorShapeListener = listener;
     listener?.(this.lastCursorShape);
+  }
+
+  private nextInputSeq(): number {
+    this.inputSeq = this.inputSeq >= 0xffff_ffff ? 1 : this.inputSeq + 1;
+    return this.inputSeq;
+  }
+
+  public setCursorStateListener(listener: ((state: RemoteCursorState) => void) | null): void {
+    this.cursorStateListener = listener;
+    if (this.lastCursorState) listener?.(this.lastCursorState);
   }
 
   /** 推送文本至被控端 Windows 剪贴板。 */
@@ -412,7 +435,11 @@ export class RemoteSessionController {
     this.pc.oniceconnectionstatechange = null;
     this.controlChannel.onopen = null;
     this.controlChannel.onmessage = null;
+    this.pointerChannel.onmessage = null;
+    this.cursorStateListener = null;
+    this.lastCursorState = null;
     this.mediaChannel.onmessage = null;
+    this.mediaKeyChannel.onmessage = null;
     this.mediaAssembler.reset();
     this.clearNegotiationTimer();
     if (this.statsTimer !== null) {
@@ -423,6 +450,7 @@ export class RemoteSessionController {
       this.pointerChannel.close();
       this.controlChannel.close();
       this.mediaChannel.close();
+      this.mediaKeyChannel.close();
       this.pc.close();
     } catch {
       // 忽略已关闭资源的清理异常
@@ -470,6 +498,18 @@ export class RemoteSessionController {
 
     this.pc.ontrack = (event) => {
       if (this.disposed) return;
+      const receiver = event.receiver as (RTCRtpReceiver & {
+        jitterBufferTarget?: number | null;
+        playoutDelayHint?: number;
+      }) | undefined;
+      if (receiver) {
+        try {
+          if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
+          if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
+        } catch {
+          // Ignore unsupported browser implementations.
+        }
+      }
       if (event.streams && event.streams[0]) {
         event.streams[0].getTracks().forEach((track) => {
           if (!this.remoteStream.getTrackById(track.id)) {
@@ -515,11 +555,33 @@ export class RemoteSessionController {
       this.requestAgentSnapshot();
     };
 
-    this.mediaChannel.onmessage = ({ data }) => {
+    this.pointerChannel.onmessage = ({ data }) => {
+      if (this.disposed || typeof data !== 'string') return;
+      let msg: PointerMessage;
+      try {
+        msg = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (msg?.type !== 'cursor_state' || !Number.isFinite(msg.x) || !Number.isFinite(msg.y)
+        || typeof msg.shape !== 'string' || typeof msg.visible !== 'boolean') return;
+      const { x, y, shape, visible } = msg;
+      this.lastCursorState = { x, y, shape, visible };
+      this.cursorStateListener?.(this.lastCursorState);
+      if (shape !== this.lastCursorShape) {
+        this.lastCursorShape = shape;
+        this.cursorShapeListener?.(shape);
+      }
+    };
+
+    const handleMediaChunk = ({ data }: MessageEvent) => {
       if (this.disposed || !(data instanceof ArrayBuffer || data instanceof Uint8Array)) return;
       const frame = this.mediaAssembler.pushChunk(data);
       if (frame) this.rawMediaFrameListener?.(frame);
     };
+
+    this.mediaChannel.onmessage = handleMediaChunk;
+    this.mediaKeyChannel.onmessage = handleMediaChunk;
 
     this.controlChannel.onmessage = (event) => {
       if (this.disposed || typeof event.data !== 'string') return;

@@ -41,9 +41,9 @@ pub use auth::{
 };
 pub use control::{
     CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth, ControlMessage,
-    CursorShapeKind, HostFeatureState, MEDIA_CHANNEL_LABEL, MediaTransportMode, MouseButtonKind,
-    POINTER_CHANNEL_LABEL, PointerMessage, PrivacyScreenMode, PrivilegeLevel, StreamConfig,
-    VideoCodec, VirtualDisplayCommand, clamp_normalized_coord,
+    CursorShapeKind, HostFeatureState, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL,
+    MediaTransportMode, MouseButtonKind, POINTER_CHANNEL_LABEL, PointerMessage, PrivacyScreenMode,
+    PrivilegeLevel, StreamConfig, VideoCodec, VirtualDisplayCommand, clamp_normalized_coord,
 };
 pub use ice::{IceServerConfig, default_ice_servers};
 pub use ipc::{DEFAULT_WINDOWS_IPC_PIPE, HostIpcRequest, HostIpcResponse, MAX_IPC_LINE_BYTES};

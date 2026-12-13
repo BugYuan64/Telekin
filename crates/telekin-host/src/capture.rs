@@ -29,15 +29,39 @@ pub fn classify_cursor_handle(
         .unwrap_or(CursorShapeKind::Default)
 }
 
-/// 查询当前 Windows 光标形状，系统查询失败时使用默认形状。
+/// 独立于视频帧的光标快照，坐标相对于选中的显示器。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostCursorState {
+    pub x: f64,
+    pub y: f64,
+    pub shape: CursorShapeKind,
+    pub visible: bool,
+}
+
+pub fn normalize_cursor_position(
+    screen_x: i32,
+    screen_y: i32,
+    monitor: &MonitorInfo,
+) -> (f64, f64) {
+    let axis = |pos: i32, origin: i32, size: u32| {
+        ((f64::from(pos) - f64::from(origin)) / f64::from(size.saturating_sub(1).max(1)))
+            .clamp(0.0, 1.0)
+    };
+    (
+        axis(screen_x, monitor.left, monitor.width),
+        axis(screen_y, monitor.top, monitor.height),
+    )
+}
+
+/// 用一次系统查询同时读取位置、可见性和形状。
 #[cfg(windows)]
-pub fn detect_windows_cursor_shape() -> CursorShapeKind {
+fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool)> {
     use std::sync::OnceLock;
 
     use windows::Win32::UI::WindowsAndMessaging::{
         CURSOR_SHOWING, CURSORINFO, GetCursorInfo, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
-        IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
-        LoadCursorW,
+        IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+        IDC_WAIT, LoadCursorW,
     };
 
     static CURSOR_HANDLES: OnceLock<Vec<(isize, CursorShapeKind)>> = OnceLock::new();
@@ -70,18 +94,53 @@ pub fn detect_windows_cursor_shape() -> CursorShapeKind {
         cbSize: std::mem::size_of::<CURSORINFO>() as u32,
         ..Default::default()
     };
-    if unsafe { GetCursorInfo(&mut info) }.is_err() {
-        return CursorShapeKind::Default;
-    }
+    unsafe { GetCursorInfo(&mut info) }.ok()?;
     let showing = (info.flags.0 & CURSOR_SHOWING.0) != 0;
-    classify_cursor_handle(info.hCursor.0 as isize, showing, table)
+    let shape = classify_cursor_handle(info.hCursor.0 as isize, showing, table);
+    Some((info.ptScreenPos.x, info.ptScreenPos.y, shape, showing))
 }
 
-/// 在非 Windows 平台使用默认光标形状。
 #[cfg(not(windows))]
-pub fn detect_windows_cursor_shape() -> CursorShapeKind {
-    CursorShapeKind::Default
+fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool)> {
+    None
 }
+
+/// 查询当前 Windows 光标形状，系统查询失败时使用默认形状。
+pub fn detect_windows_cursor_shape() -> CursorShapeKind {
+    cursor_snapshot().map_or(CursorShapeKind::Default, |(_, _, shape, _)| shape)
+}
+
+pub fn detect_windows_cursor_state(monitor: &MonitorInfo) -> HostCursorState {
+    if let Some((x, y, shape, visible)) = cursor_snapshot() {
+        let (x, y) = normalize_cursor_position(x, y, monitor);
+        HostCursorState {
+            x,
+            y,
+            shape,
+            visible,
+        }
+    } else {
+        HostCursorState {
+            x: 0.5,
+            y: 0.5,
+            shape: CursorShapeKind::Default,
+            visible: true,
+        }
+    }
+}
+
+/// 借用采集器持有的 BGRA 缓冲，避免复制整帧（全高清约 8MB）。
+pub enum CapturedFrameRef<'a> {
+    Frame {
+        width: u32,
+        height: u32,
+        bgra: &'a [u8],
+    },
+    /// 本次等待期间没有画面变更。
+    Unchanged,
+}
+
+pub type FramePixels<'a> = (u32, u32, &'a [u8]);
 
 /// 单帧捕获图像（32 位 BGRA 紧密排列，步长 = `width * 4`）。
 #[derive(Debug, Clone)]
@@ -194,7 +253,32 @@ fn cursor_rows(
 /// 供视频管线独占使用的采集接口，各实现返回同一 BGRA 帧格式。
 pub trait FrameSource: Send {
     /// 采集一帧 BGRA 画面。DXGI 等待超时时复用缓存帧，采集失败时返回错误。
-    fn capture_frame(&mut self) -> Result<CapturedFrame, String>;
+    fn capture_frame(&mut self) -> Result<CapturedFrame, String> {
+        let (width, height, bgra) = match self.capture_frame_ref(true, 8)? {
+            CapturedFrameRef::Frame {
+                width,
+                height,
+                bgra,
+            } => (width, height, bgra),
+            CapturedFrameRef::Unchanged => {
+                self.repeat_last_frame_ref(true)?.ok_or("暂无可用桌面帧")?
+            }
+        };
+        Ok(CapturedFrame {
+            width,
+            height,
+            bgra: bgra.to_vec(),
+        })
+    }
+    fn capture_frame_ref(
+        &mut self,
+        embed_cursor: bool,
+        wait_timeout_ms: u32,
+    ) -> Result<CapturedFrameRef<'_>, String>;
+    fn repeat_last_frame_ref(
+        &mut self,
+        embed_cursor: bool,
+    ) -> Result<Option<FramePixels<'_>>, String>;
     /// 当前采集器输出的画面尺寸 `(width, height)`。
     fn dimensions(&self) -> (u32, u32);
     /// 当前采集后端名称（用于日志与遥测）。
@@ -321,8 +405,12 @@ impl SyntheticCapturer {
 }
 
 impl FrameSource for SyntheticCapturer {
-    /// 按帧序号更新测试图案，并返回独立的 BGRA 帧缓冲。
-    fn capture_frame(&mut self) -> Result<CapturedFrame, String> {
+    /// 按帧序号原地更新测试图案，借出 BGRA 帧缓冲。
+    fn capture_frame_ref(
+        &mut self,
+        _embed_cursor: bool,
+        _wait_timeout_ms: u32,
+    ) -> Result<CapturedFrameRef<'_>, String> {
         let w = self.width as usize;
         let h = self.height as usize;
         let t = self.frame_index as usize;
@@ -373,11 +461,17 @@ impl FrameSource for SyntheticCapturer {
             }
         }
 
-        Ok(CapturedFrame {
+        Ok(CapturedFrameRef::Frame {
             width: self.width,
             height: self.height,
-            bgra: self.buffer.clone(),
+            bgra: &self.buffer,
         })
+    }
+    fn repeat_last_frame_ref(
+        &mut self,
+        _embed_cursor: bool,
+    ) -> Result<Option<FramePixels<'_>>, String> {
+        Ok(Some((self.width, self.height, &self.buffer)))
     }
 
     fn dimensions(&self) -> (u32, u32) {
@@ -397,8 +491,9 @@ mod win_capture {
     use std::ptr::{NonNull, copy_nonoverlapping, null_mut};
     use std::slice;
 
+    use std::time::{Duration, Instant};
     use telekin_protocol::MonitorInfo;
-    use tracing::warn;
+    use tracing::{info, warn};
     use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
@@ -425,7 +520,8 @@ mod win_capture {
     use windows::core::Interface;
 
     use super::{
-        CapturedFrame, FrameSource, bgra_len, blend_cursor_bgra, cursor_rows, validate_copy_bounds,
+        CapturedFrameRef, FramePixels, FrameSource, bgra_len, blend_cursor_bgra, cursor_rows,
+        validate_copy_bounds,
     };
 
     /// 独占设备上下文及其选入的 32 位 BGRA 位图。绘制后先刷新 GDI，再访问像素。
@@ -813,6 +909,9 @@ mod win_capture {
         width: u32,
         height: u32,
         last_frame: Vec<u8>,
+        cursor_frame: Vec<u8>,
+        has_frame: bool,
+        last_dxgi_retry: Option<Instant>,
         fallback_gdi: Option<GdiCapturer>,
     }
 
@@ -901,38 +1000,46 @@ mod win_capture {
                     width,
                     height,
                     last_frame: vec![0u8; frame_len],
+                    cursor_frame: Vec::new(),
+                    has_frame: false,
+                    last_dxgi_retry: None,
                     fallback_gdi: None,
                 })
             }
         }
 
         /// 放弃当前桌面复制接口，按需创建并复用 GDI 采集器，返回首帧或 GDI 错误。
-        fn activate_gdi_fallback(&mut self) -> Result<CapturedFrame, String> {
+        fn activate_gdi_fallback(
+            &mut self,
+            embed_cursor: bool,
+            wait_timeout_ms: u32,
+        ) -> Result<CapturedFrameRef<'_>, String> {
             self.duplication = None;
-            if self.fallback_gdi.is_none() {
-                self.fallback_gdi = Some(GdiCapturer::new(&self.monitor)?);
-            }
-            self.fallback_gdi
-                .as_mut()
-                .expect("fallback initialized")
-                .capture_frame()
+            let gdi = match &mut self.fallback_gdi {
+                Some(gdi) => gdi,
+                slot @ None => {
+                    self.last_dxgi_retry = Some(Instant::now());
+                    slot.insert(GdiCapturer::new(&self.monitor)?)
+                }
+            };
+            gdi.capture_frame_ref(embed_cursor, wait_timeout_ms)
         }
 
-        /// 在独立输出帧上绘制实时光标，静止桌面仍可复用干净的缓存。
-        fn frame_with_cursor(&self) -> CapturedFrame {
-            let mut bgra = self.last_frame.clone();
+        /// 仅在嵌入光标时写入复用的临时缓冲，保持缓存桌面干净。
+        fn pixels(&mut self, embed_cursor: bool) -> &[u8] {
+            if !embed_cursor {
+                return &self.last_frame;
+            }
+            self.cursor_frame.resize(self.last_frame.len(), 0);
+            self.cursor_frame.copy_from_slice(&self.last_frame);
             overlay_windows_cursor(
-                &mut bgra,
+                &mut self.cursor_frame,
                 self.width,
                 self.height,
                 self.monitor.left,
                 self.monitor.top,
             );
-            CapturedFrame {
-                width: self.width,
-                height: self.height,
-                bgra,
-            }
+            &self.cursor_frame
         }
     }
 
@@ -975,22 +1082,47 @@ mod win_capture {
 
     impl FrameSource for DxgiCapturer {
         /// 逐行移除 GPU 纹理的行填充，取得桌面帧后即使复制失败也会尝试归还帧。
-        /// 等待超时复用缓存，取得桌面帧的其他错误触发 GDI 回退。
-        fn capture_frame(&mut self) -> Result<CapturedFrame, String> {
-            if let Some(gdi) = &mut self.fallback_gdi {
-                return gdi.capture_frame();
+        /// 等待超时返回 Unchanged，其他错误触发 GDI 回退并定时重试 DXGI。
+        fn capture_frame_ref(
+            &mut self,
+            embed_cursor: bool,
+            wait_timeout_ms: u32,
+        ) -> Result<CapturedFrameRef<'_>, String> {
+            if self.fallback_gdi.is_some()
+                && self
+                    .last_dxgi_retry
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+            {
+                self.last_dxgi_retry = Some(Instant::now());
+                if let Ok(recovered) = Self::new(&self.monitor) {
+                    *self = recovered;
+                    info!(
+                        monitor = self.monitor.index,
+                        "DXGI Desktop Duplication 已恢复，退出 GDI 回退模式"
+                    );
+                }
             }
-
             let Some(duplication) = &self.duplication else {
-                return self.activate_gdi_fallback();
+                return self.activate_gdi_fallback(embed_cursor, wait_timeout_ms);
             };
 
             unsafe {
                 let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
-                match duplication.AcquireNextFrame(8, &mut frame_info, &mut resource) {
+                match duplication.AcquireNextFrame(
+                    wait_timeout_ms.clamp(1, 100),
+                    &mut frame_info,
+                    &mut resource,
+                ) {
                     Ok(()) => {
+                        if self.has_frame && frame_info.LastPresentTime == 0 && !embed_cursor {
+                            let _ = duplication.ReleaseFrame();
+                            return Ok(CapturedFrameRef::Unchanged);
+                        }
                         let copy_result = (|| -> Result<(), String> {
+                            if self.has_frame && frame_info.LastPresentTime == 0 {
+                                return Ok(());
+                            }
                             let res = resource.ok_or_else(|| "DXGI 帧资源为空".to_string())?;
                             let tex: ID3D11Texture2D =
                                 res.cast().map_err(|e| format!("转换桌面纹理失败: {e}"))?;
@@ -1046,24 +1178,61 @@ mod win_capture {
                         })();
 
                         let _ = duplication.ReleaseFrame();
-                        copy_result?;
-
-                        Ok(self.frame_with_cursor())
+                        if let Err(err) = copy_result {
+                            warn!(error=%err,"DXGI 复制失败，切换至 GDI");
+                            return self.activate_gdi_fallback(embed_cursor, wait_timeout_ms);
+                        }
                     }
                     Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        // 画面静止未刷新时复用上一帧，保持恒定帧率节拍
-                        Ok(self.frame_with_cursor())
+                        if self.has_frame {
+                            return Ok(CapturedFrameRef::Unchanged);
+                        }
+                        // 静止桌面首次连接时先抓取一张无光标底图，不进入长期回退。
+                        let mut initial = GdiCapturer::new(&self.monitor)?;
+                        let CapturedFrameRef::Frame {
+                            width,
+                            height,
+                            bgra,
+                        } = initial.capture_frame_ref(false, 0)?
+                        else {
+                            return Ok(CapturedFrameRef::Unchanged);
+                        };
+                        if (width, height) != (self.width, self.height) {
+                            return self.activate_gdi_fallback(embed_cursor, wait_timeout_ms);
+                        }
+                        self.last_frame.copy_from_slice(bgra);
                     }
                     Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                         warn!("DXGI 捕获会话失效（桌面切换/锁屏），切换至 GDI BitBlt 兜底");
-                        self.activate_gdi_fallback()
+                        return self.activate_gdi_fallback(embed_cursor, wait_timeout_ms);
                     }
                     Err(err) => {
                         warn!(error = %err, "DXGI AcquireNextFrame 异常，切换至 GDI 兜底");
-                        self.activate_gdi_fallback()
+                        return self.activate_gdi_fallback(embed_cursor, wait_timeout_ms);
                     }
                 }
             }
+            self.has_frame = true;
+            Ok(CapturedFrameRef::Frame {
+                width: self.width,
+                height: self.height,
+                bgra: self.pixels(embed_cursor),
+            })
+        }
+        fn repeat_last_frame_ref(
+            &mut self,
+            embed_cursor: bool,
+        ) -> Result<Option<FramePixels<'_>>, String> {
+            if self.duplication.is_none() {
+                return match &mut self.fallback_gdi {
+                    Some(gdi) => gdi.repeat_last_frame_ref(embed_cursor),
+                    None => Ok(None),
+                };
+            }
+            if !self.has_frame {
+                return Ok(None);
+            }
+            Ok(Some((self.width, self.height, self.pixels(embed_cursor))))
         }
 
         fn dimensions(&self) -> (u32, u32) {
@@ -1119,8 +1288,12 @@ mod win_capture {
     }
 
     impl FrameSource for GdiCapturer {
-        /// 在复用的 DIB 中捕获桌面并绘制光标，再复制到独立输出帧。GDI 复制失败时返回错误。
-        fn capture_frame(&mut self) -> Result<CapturedFrame, String> {
+        /// 在复用的 DIB 中捕获桌面并按需绘制光标。GDI 复制失败时返回错误。
+        fn capture_frame_ref(
+            &mut self,
+            embed_cursor: bool,
+            _wait_timeout_ms: u32,
+        ) -> Result<CapturedFrameRef<'_>, String> {
             unsafe {
                 BitBlt(
                     self.dib.dc,
@@ -1134,16 +1307,24 @@ mod win_capture {
                     SRCCOPY | CAPTUREBLT,
                 )
                 .map_err(|e| format!("GDI BitBlt 截屏失败: {e}"))?;
-                draw_cursor_on_dc(self.dib.dc, self.left, self.top);
+                if embed_cursor {
+                    draw_cursor_on_dc(self.dib.dc, self.left, self.top);
+                }
                 if !GdiFlush().as_bool() {
                     return Err("GDI 刷新采集位图失败".to_string());
                 }
             }
-            Ok(CapturedFrame {
+            Ok(CapturedFrameRef::Frame {
                 width: self.width,
                 height: self.height,
-                bgra: self.dib.pixels().to_vec(),
+                bgra: self.dib.pixels(),
             })
+        }
+        fn repeat_last_frame_ref(
+            &mut self,
+            _embed_cursor: bool,
+        ) -> Result<Option<FramePixels<'_>>, String> {
+            Ok(Some((self.width, self.height, self.dib.pixels())))
         }
 
         fn dimensions(&self) -> (u32, u32) {
@@ -1168,6 +1349,44 @@ mod win_capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_normalizes_negative_offsets_and_clamps() {
+        let mut m = enumerate_monitors(true).remove(0);
+        m.left = -1920;
+        m.top = -100;
+        m.width = 101;
+        m.height = 51;
+        assert_eq!(normalize_cursor_position(-1870, -75, &m), (0.5, 0.5));
+        assert_eq!(normalize_cursor_position(-1820, -50, &m), (1.0, 1.0));
+        assert_eq!(
+            normalize_cursor_position(i32::MIN, i32::MAX, &m),
+            (0.0, 1.0)
+        );
+        m.width = 1;
+        m.height = 1;
+        assert_eq!(normalize_cursor_position(m.left, m.top, &m), (0.0, 0.0));
+    }
+
+    #[test]
+    fn synthetic_repeats_borrowed_buffer_without_advancing() {
+        let mut source: Box<dyn FrameSource> = Box::new(SyntheticCapturer::new(320, 240));
+        let CapturedFrameRef::Frame {
+            width,
+            height,
+            bgra,
+        } = source.capture_frame_ref(false, 8).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((width, height, bgra.len()), (320, 240, 320 * 240 * 4));
+        let ptr = bgra.as_ptr();
+        let original = bgra.to_vec();
+        let (w, h, again) = source.repeat_last_frame_ref(false).unwrap().unwrap();
+        assert_eq!((w, h, again.as_ptr()), (320, 240, ptr));
+        assert_eq!(again, original);
+        assert_ne!(source.capture_frame().unwrap().bgra, original);
+    }
 
     #[test]
     fn validates_dxgi_copy_bounds() {

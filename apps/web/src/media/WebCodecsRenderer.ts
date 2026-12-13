@@ -11,17 +11,22 @@ export interface WebCodecsRendererCallbacks {
 
 const MAX_RECOVERY_ATTEMPTS = 3;
 const RECOVERY_WINDOW_MS = 10_000;
-const KEYFRAME_REQUEST_INTERVAL_MS = 1_500;
+const MAX_DECODE_QUEUE_SIZE = 3;
+const KEYFRAME_REQUEST_COOLDOWN_MS = 1_500;
 const FPS_WINDOW_MS = 1_000;
 const FPS_IDLE_MS = 1_500;
 
 /** 优先使用广色域画布，旧实现不支持该选项时回退。 */
-function getDrawingContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
-  try {
-    const context = canvas.getContext('2d', { colorSpace: 'display-p3' });
-    if (context) return context;
-  } catch {
-    // 旧实现可能直接拒绝 colorSpace 参数。
+function getDrawingContext(canvas: HTMLCanvasElement, hdr10: boolean): CanvasRenderingContext2D | null {
+  const options: CanvasRenderingContext2DSettings = { desynchronized: true, alpha: false };
+  if (hdr10) options.colorSpace = 'display-p3';
+  for (const settings of [options, { alpha: false }]) {
+    try {
+      const context = canvas.getContext('2d', settings);
+      if (context) return context;
+    } catch {
+      // Some WebViews throw instead of returning null for unsupported settings.
+    }
   }
   return canvas.getContext('2d');
 }
@@ -33,9 +38,12 @@ export class WebCodecsRenderer {
   private signature: string | null = null;
   private waitingForKeyframe = true;
   private lastSubmittedFrameId: number | null = null;
-  private lastKeyframeRequestAt = -Infinity;
+  private lastKeyframeRequestAtMs = 0;
+  private activeConfig: VideoDecoderConfig | null = null;
+  private pendingFrame: VideoFrame | null = null;
+  private rafId: number | null = null;
   private readonly recoveryAttempts: number[] = [];
-  private readonly decodedFrameTimes: number[] = [];
+  private readonly renderedFrameTimes: number[] = [];
   private hasDrawnToCanvas = false;
   private disposed = false;
 
@@ -58,18 +66,32 @@ export class WebCodecsRenderer {
     const frameDistance = this.lastSubmittedFrameId === null ? 1 : (frame.frameId - this.lastSubmittedFrameId) | 0;
     if (decoder && frameDistance <= 0) return;
 
-    if (!frame.keyframe) {
-      if (this.waitingForKeyframe) {
-        this.requestKeyframe(performance.now());
+    if (!frame.keyframe && this.waitingForKeyframe) {
+      this.requestKeyframeThrottled();
+      return;
+    }
+
+    if (decoder && decoder.decodeQueueSize > MAX_DECODE_QUEUE_SIZE && this.activeConfig) {
+      try {
+        decoder.reset();
+        decoder.configure(this.activeConfig);
+      } catch (error) {
+        this.handleDecoderError(error instanceof Error ? error.message : String(error));
         return;
       }
-      if (!decoder || frameDistance > 1 || decoder.decodeQueueSize > 3) {
-        this.recover('Encoded video frame missing or dropped');
+      if (!frame.keyframe) {
+        this.waitingForKeyframe = true;
+        this.requestKeyframeThrottled();
         return;
       }
     }
 
-    if (!decoder || (frame.keyframe && decoder.decodeQueueSize > 3)) {
+    if (!frame.keyframe && (!decoder || frameDistance > 1)) {
+      this.handleDecoderError('Encoded video frame missing or dropped');
+      return;
+    }
+
+    if (!decoder) {
       try {
         decoder = this.configureDecoder(frame, signature);
       } catch (error) {
@@ -88,24 +110,25 @@ export class WebCodecsRenderer {
       this.lastSubmittedFrameId = frame.frameId;
       this.waitingForKeyframe = false;
     } catch (error) {
-      this.recover(error instanceof Error ? error.message : String(error));
+      this.handleDecoderError(error instanceof Error ? error.message : String(error));
     }
   }
 
-  /** Counts delivered decoder outputs during the last second. */
+  /** Counts successful canvas draws during the last second. */
   public getRenderedFps(): number {
     const now = performance.now();
-    const lastFrameAt = this.decodedFrameTimes.at(-1);
+    const lastFrameAt = this.renderedFrameTimes.at(-1);
     if (lastFrameAt === undefined || now - lastFrameAt > FPS_IDLE_MS) return 0;
-    this.pruneDecodedFrameTimes(now);
-    return this.decodedFrameTimes.length;
+    this.pruneRenderedFrameTimes(now);
+    return this.renderedFrameTimes.length;
   }
 
   /** Clears stream-specific recovery and timing state for the next stream. */
   public reset(): void {
     this.closeDecoder();
+    this.lastKeyframeRequestAtMs = 0;
     this.recoveryAttempts.length = 0;
-    this.decodedFrameTimes.length = 0;
+    this.renderedFrameTimes.length = 0;
     this.hasDrawnToCanvas = false;
   }
 
@@ -119,6 +142,11 @@ export class WebCodecsRenderer {
   /** Discards queued frames so a replacement decoder starts at a clean keyframe. */
   private closeDecoder(): void {
     const decoder = this.decoder;
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.rafId);
+    this.rafId = null;
+    this.pendingFrame?.close();
+    this.pendingFrame = null;
+    this.activeConfig = null;
     this.decoder = null;
     this.signature = null;
     this.lastSubmittedFrameId = null;
@@ -136,37 +164,54 @@ export class WebCodecsRenderer {
       optimizeForLatency: true,
     };
 
+    const hdr10 = frame.colorDepth === 'bit10_hdr10';
     const decoder = new VideoDecoder({
       output: (videoFrame) => {
-        try {
-          if (this.decoder !== decoder) return;
-          const now = performance.now();
-          this.decodedFrameTimes.push(now);
-          this.pruneDecodedFrameTimes(now);
-          this.drawFrame(videoFrame);
-        } finally {
+        if (this.decoder !== decoder) {
           videoFrame.close();
+          return;
+        }
+        this.pendingFrame?.close();
+        this.pendingFrame = videoFrame;
+        if (this.rafId !== null) return;
+        const render = () => {
+          if (this.decoder !== decoder) return;
+          const latest = this.pendingFrame;
+          this.pendingFrame = null;
+          this.rafId = null;
+          if (!latest) return;
+          try {
+            this.drawFrame(latest, hdr10);
+          } finally {
+            latest.close();
+          }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+          this.rafId = requestAnimationFrame(render);
+        } else {
+          render();
         }
       },
       error: (error) => {
-        if (this.decoder === decoder) this.recover(error.message);
+        if (this.decoder === decoder) this.handleDecoderError(error.message);
       },
     });
     this.decoder = decoder;
     decoder.configure(config);
+    this.activeConfig = config;
     this.signature = signature;
     return decoder;
   }
 
   /** Retains output timestamps inside the rolling FPS window. */
-  private pruneDecodedFrameTimes(now: number): void {
-    while (this.decodedFrameTimes.length > 0 && now - this.decodedFrameTimes[0] >= FPS_WINDOW_MS) {
-      this.decodedFrameTimes.shift();
+  private pruneRenderedFrameTimes(now: number): void {
+    while (this.renderedFrameTimes.length > 0 && now - this.renderedFrameTimes[0] >= FPS_WINDOW_MS) {
+      this.renderedFrameTimes.shift();
     }
   }
 
   /** 绘制解码帧，并在首次输出或画布尺寸变化时报告尺寸。 */
-  private drawFrame(frame: VideoFrame): void {
+  private drawFrame(frame: VideoFrame, hdr10: boolean): void {
     const canvas = this.canvas;
     if (!canvas) return;
     const width = frame.displayWidth;
@@ -176,13 +221,16 @@ export class WebCodecsRenderer {
     if (canvas.height !== height) canvas.height = height;
 
     try {
-      const context = getDrawingContext(canvas);
+      const context = getDrawingContext(canvas, hdr10);
       if (!context) return;
       context.drawImage(frame, 0, 0);
     } catch (error) {
       this.callbacks.onError?.(error instanceof Error ? error.message : String(error));
       return;
     }
+    const now = performance.now();
+    this.renderedFrameTimes.push(now);
+    this.pruneRenderedFrameTimes(now);
     const notifyDimensions = !this.hasDrawnToCanvas || sizeChanged;
     this.hasDrawnToCanvas = true;
     if (notifyDimensions) this.callbacks.onDimensions?.(width, height);
@@ -190,7 +238,7 @@ export class WebCodecsRenderer {
   }
 
   /** Limits both encoder rebuild requests and the number of recoveries after distinct decoder failures. */
-  private recover(reason: string): void {
+  private handleDecoderError(reason: string): void {
     this.closeDecoder();
     const now = performance.now();
     while (this.recoveryAttempts.length > 0 && now - this.recoveryAttempts[0] >= RECOVERY_WINDOW_MS) {
@@ -201,13 +249,14 @@ export class WebCodecsRenderer {
       this.callbacks.onError?.(reason);
       return;
     }
-    this.requestKeyframe(now);
+    this.requestKeyframeThrottled();
   }
 
   /** Requests a keyframe at most once per interval, including while waiting for one. */
-  private requestKeyframe(now: number): void {
-    if (now - this.lastKeyframeRequestAt < KEYFRAME_REQUEST_INTERVAL_MS) return;
-    this.lastKeyframeRequestAt = now;
+  private requestKeyframeThrottled(): void {
+    const now = Date.now();
+    if (this.lastKeyframeRequestAtMs && now - this.lastKeyframeRequestAtMs < KEYFRAME_REQUEST_COOLDOWN_MS) return;
+    this.lastKeyframeRequestAtMs = now;
     this.callbacks.onNeedKeyframe?.();
   }
 }

@@ -13,6 +13,7 @@ export const DEFAULT_SIGNALING_WS_URL = 'wss://remote.wsnbb.shop/ws';
 export const POINTER_CHANNEL_LABEL = 'pointer';
 export const CONTROL_CHANNEL_LABEL = 'control';
 export const MEDIA_CHANNEL_LABEL = 'media_raw';
+export const MEDIA_KEYFRAME_CHANNEL_LABEL = 'media_key';
 
 export interface UserProfile {
   user_id: string;
@@ -422,6 +423,7 @@ export interface FeatureActionResult {
 }
 
 export interface StreamConfig {
+  embed_cursor?: boolean;
   fps: number;
   bitrate_kbps: number;
   monitor_index?: number;
@@ -433,9 +435,17 @@ export interface StreamConfig {
   transport_mode?: MediaTransportMode;
 }
 
+export interface RemoteCursorState {
+  x: number;
+  y: number;
+  shape: CursorShapeKind;
+  visible: boolean;
+}
+
 export type PointerMessage =
-  | { type: 'mouse_move'; x: number; y: number }
-  | { type: 'mouse_move_relative'; dx: number; dy: number }
+  | ({ type: 'cursor_state' } & RemoteCursorState)
+  | { type: 'mouse_move'; seq?: number; x: number; y: number }
+  | { type: 'mouse_move_relative'; seq?: number; dx: number; dy: number }
   | { type: 'mouse_wheel'; delta_x: number; delta_y: number };
 
 export interface HostTelemetry {
@@ -452,6 +462,7 @@ export interface HostTelemetry {
 export type ControlMessage =
   | {
       type: 'mouse_button';
+      seq?: number;
       button: MouseButtonKind;
       pressed: boolean;
       x?: number;

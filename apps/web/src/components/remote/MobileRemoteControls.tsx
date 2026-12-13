@@ -193,9 +193,9 @@ export const MobileMouseOverlay: React.FC<MobileMouseOverlayProps> = ({
     if (!drag) return;
     const dy = clientY - drag.lastY;
     if (Math.abs(clientY - drag.startY) > 3) drag.moved = true;
-    drag.lastY = clientY;
     setThumbOffset(clampThumb(clientY - drag.startY));
-    if (dy !== 0) {
+    if (Math.abs(dy) >= 0.5) {
+      drag.lastY = clientY;
       onScrollWheel(dy * 3.2);
     }
   };
@@ -494,6 +494,7 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
               <div className="mobile-panel-subtitle mono">
                 {COPY.sessionState[sessionState]} · {stats?.rttMs != null ? `${stats.rttMs}ms` : '--'} ·{' '}
                 {stats?.videoFps ?? 0} FPS · {COPY.icePath[icePath]}
+                {touchMode === 'trackpad' && <span className="mobile-cursor-badge">{COPY.remote.decoupledCursorBadge}</span>}
               </div>
             )}
           </div>

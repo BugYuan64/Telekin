@@ -8,7 +8,7 @@ import { enterRemoteLandscapeMode, exitRemoteLandscapeMode } from '../../desktop
 import { probeClientMediaCapabilities, isProfileSupportedByClient, type ClientMediaCapabilities } from '../../media/MediaCodecProbe';
 import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
-  loadRemoteInputPreferences, saveRemoteInputPreferences,
+  isAgentOwnershipMode, loadRemoteInputPreferences, saveRemoteInputPreferences,
   type AgentTaskReport, type ChromaSubsampling, type ColorDepth, type ControlOwnershipState, type CursorShapeKind, type FeatureActionResult,
   type HostFeatureState, type HostSummary, type MediaTransportMode, type MouseButtonKind,
   type PrivacyScreenMode, type RemoteInputPreferences, type StreamConfig, type VideoCodec, type VirtualDisplayCommand,
@@ -98,6 +98,40 @@ function measureStage(stage: HTMLDivElement): VideoBox {
     width: stage.clientWidth,
     height: stage.clientHeight,
   };
+}
+
+/** The 22 x 26 viewport matches the CSS hotspot offsets in device-independent pixels. */
+function MobileVirtualCursorSvg({ shape }: { shape: CursorShapeKind }) {
+  let glyph: React.ReactNode;
+  switch (shape) {
+    case 'text':
+      glyph = <path d="M5 2H17V5H12.5V21H17V24H5V21H9.5V5H5Z" />;
+      break;
+    case 'pointer':
+      glyph = <path d="M5 14V4a2 2 0 0 1 4 0v7V9a2 2 0 0 1 4 0v3v-2a2 2 0 0 1 4 0v3v-1a2 2 0 0 1 4 0v5l-3 7H8L1.5 16Q0 12 5 14Z" />;
+      break;
+    case 'crosshair':
+      glyph = <path d="M9.5 3h3v7h-3zM9.5 16h3v7h-3zM1 11.5h7v3H1zM14 11.5h7v3h-7z" />;
+      break;
+    case 'move':
+      glyph = <path d="M11 3l4 5h-2.5v3.5H16V9l5 4-5 4v-2.5h-3.5V18H15l-4 5-4-5h2.5v-3.5H6V17l-5-4 5-4v2.5h3.5V8H7Z" />;
+      break;
+    case 'ew_resize':
+    case 'ns_resize':
+    case 'nwse_resize':
+    case 'nesw_resize': {
+      const angle = { ew_resize: 0, ns_resize: 90, nwse_resize: 45, nesw_resize: -45 }[shape];
+      glyph = <path transform={`rotate(${angle} 11 13)`} d="M1 13l6-5v3.5h8V8l6 5-6 5v-3.5H7V18Z" />;
+      break;
+    }
+    default:
+      glyph = <path d="M2.5 2.5L2.5 22.8L7.6 17.8L11.2 25.2L14.4 23.6L10.8 16.3L17.9 16.3L2.5 2.5Z" />;
+  }
+  return (
+    <svg viewBox="0 0 22 26" width="22" height="26" fill="#d8ff2e" stroke="#111827" strokeWidth="1.8" strokeLinejoin="round">
+      {glyph}
+    </svg>
+  );
 }
 
 interface RemoteViewportProps {
@@ -208,7 +242,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const reportedMonitor = stats?.hostTelemetry?.monitor_index
     ?? defaultStreamConfig.monitor_index ?? host?.monitors[0]?.index ?? 0;
   const monitorIndex = monitorDraft ?? reportedMonitor;
-  const streamConfigRef = useRef<StreamConfig>({ fps, bitrate_kbps: bitrateKbps, max_width: maxWidth });
+  const hideLocalCursor = isPointerLocked || inputPrefs.hideLocalCursor;
+  const desiredEmbedCursor = isMobileRemote ? touchMode === 'direct' : hideLocalCursor;
+  const streamConfigRef = useRef<StreamConfig>({
+    fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, embed_cursor: desiredEmbedCursor,
+  });
 
   const fallbackConfigRef = useRef<StreamConfig>(streamConfigRef.current);
   const userTargetRef = useRef<AdaptiveQualityTarget>({ fps, bitrateKbps, maxWidth });
@@ -226,7 +264,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const isCompactViewport = viewportSize.width <= 960 || viewportSize.height <= 520;
   const isShortLandscape = viewportSize.height > 0 && viewportSize.height <= 520
     && viewportSize.width > viewportSize.height;
-  const hideLocalCursor = isPointerLocked || inputPrefs.hideLocalCursor;
 
   /** 退出横屏锁定与沉浸模式，避免多次重复调用原生接口。 */
   const exitLandscape = useCallback(() => {
@@ -283,6 +320,20 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   }, [sessionController]);
 
   useEffect(() => {
+    if (!sessionController) return;
+    const followAgent = isMobileRemote && touchMode === 'trackpad' && isAgentOwnershipMode(ownershipState?.mode);
+    sessionController.setCursorStateListener((state) => {
+      setRemoteCursorShape(state.shape);
+      // A delayed host position must never override a local gesture or drag.
+      if (!followAgent || touchTrackRef.current || dragLockedRef.current || pressedMouseButtonsRef.current.size) return;
+      const point = { x: state.x, y: state.y };
+      virtualCursorRef.current = point;
+      setVirtualCursor(point);
+    });
+    return () => sessionController.setCursorStateListener(null);
+  }, [isMobileRemote, ownershipState?.mode, sessionController, touchMode]);
+
+  useEffect(() => {
     if (!sessionNotice) return;
     const timer = window.setTimeout(() => setSessionNotice(null), 3000);
     return () => window.clearTimeout(timer);
@@ -319,10 +370,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   useEffect(() => {
     fallbackConfigRef.current = {
       fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, monitor_index: monitorIndex,
-      audio_enabled: !audioMuted,
+      audio_enabled: !audioMuted, embed_cursor: desiredEmbedCursor,
       ...WEBRTC_PROFILE,
     };
-  }, [fps, bitrateKbps, maxWidth, monitorIndex, audioMuted]);
+  }, [fps, bitrateKbps, maxWidth, monitorIndex, audioMuted, desiredEmbedCursor]);
 
   // Bind decoding and feature listeners to the session lifetime, including negotiation.
   useEffect(() => {
@@ -1052,11 +1103,18 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   /** Sends the selected values and carries forward the last accepted stream configuration. */
   const applyStreamConfig = useCallback((config: StreamConfig) => {
-    const next = { ...config, audio_enabled: !audioMuted };
+    const next = { ...config, audio_enabled: !audioMuted, embed_cursor: desiredEmbedCursor };
     if (!sessionController?.updateStreamConfig(next)) return false;
     streamConfigRef.current = next;
     return true;
-  }, [audioMuted, sessionController]);
+  }, [audioMuted, desiredEmbedCursor, sessionController]);
+
+  // The initial channel config omits embed_cursor. Retry on stats ticks until the channel accepts it.
+  useEffect(() => {
+    if (sessionState === 'connected' && sessionController && streamConfigRef.current.embed_cursor !== desiredEmbedCursor) {
+      applyStreamConfig(streamConfigRef.current);
+    }
+  }, [applyStreamConfig, desiredEmbedCursor, sessionController, sessionState, stats]);
 
   /** Samples delivered canvas FPS and evaluates each stats tick against the actual transport. */
   useEffect(() => {
@@ -1077,7 +1135,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     if (!stats || adaptiveSampleRef.current === stats) return;
     adaptiveSampleRef.current = stats;
     const sample = transportMode === 'webcodecs_dc' ? { ...stats, videoFps: renderedFps } : stats;
-    const decision = evaluateAdaptiveQuality(current, sample, userTargetRef.current);
+    const decision = evaluateAdaptiveQuality(current, sample, userTargetRef.current, Date.now());
     if (decision.changed && !applyTarget(decision.target)) return;
     adaptiveStateRef.current = decision.nextState;
     if (decision.changed) {
@@ -1327,17 +1385,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             className="mobile-virtual-cursor"
             style={cursorStyle}
             aria-hidden="true"
+            data-cursor-shape={remoteCursorShape}
             data-testid="mobile-virtual-cursor"
           >
-            <svg viewBox="0 0 24 28" width="22" height="26" fill="none">
-              <path
-                d="M2.5 2.5L2.5 22.8L7.6 17.8L11.2 25.2L14.4 23.6L10.8 16.3L17.9 16.3L2.5 2.5Z"
-                fill="#d8ff2e"
-                stroke="#111827"
-                strokeWidth="1.9"
-                strokeLinejoin="round"
-              />
-            </svg>
+            <MobileVirtualCursorSvg shape={remoteCursorShape} />
           </div>
         ) : sessionState === 'connected' ? (
           <div className="virtual-cursor" style={cursorStyle} />

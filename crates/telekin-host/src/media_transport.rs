@@ -13,6 +13,9 @@ use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 use crate::config::resolve_ffmpeg_binary;
 
+pub const MEDIA_DC_MAX_BUFFERED_BYTES: usize = 64 * 1024;
+pub const MAX_DELTA_FRAME_AGE: std::time::Duration = std::time::Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 pub struct EncodedVideoFrame {
     pub data: Bytes,
@@ -99,7 +102,7 @@ pub async fn send_frame_over_data_channel(
     if dc.ready_state() != RTCDataChannelState::Open {
         return Err("视频数据通道未打开".into());
     }
-    if !frame.keyframe && dc.buffered_amount().await > 256 * 1024 {
+    if !frame.keyframe && dc.buffered_amount().await > MEDIA_DC_MAX_BUFFERED_BYTES {
         return Ok(0);
     }
     let chunks = encode_media_frame_chunks(

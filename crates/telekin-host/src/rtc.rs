@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use telekin_protocol::{
     CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth, ControlMessage,
-    CursorShapeKind, HostFeatureState, IceServerConfig, MEDIA_CHANNEL_LABEL, MediaTransportMode,
-    MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, PrivilegeLevel, SignalingMessage,
-    StreamConfig, VideoCodec, VirtualDisplayCommand,
+    CursorShapeKind, HostFeatureState, IceServerConfig, MEDIA_CHANNEL_LABEL,
+    MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode, MonitorInfo, POINTER_CHANNEL_LABEL,
+    PointerMessage, PrivilegeLevel, SignalingMessage, StreamConfig, VideoCodec,
+    VirtualDisplayCommand,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -41,6 +42,7 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
@@ -51,7 +53,9 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use crate::agent_hub::{AgentControlHub, HostAgentEvent};
 use crate::audio::SystemAudioPipeline;
 use crate::builtin_agent::start_builtin_agent_task;
-use crate::capture::{create_frame_source, enumerate_monitors};
+use crate::capture::{
+    CapturedFrameRef, FrameSource, HostCursorState, create_frame_source, enumerate_monitors,
+};
 use crate::config::{HostConfig, MAX_STREAM_BITRATE_KBPS, MAX_STREAM_FPS};
 use crate::desktop_controller::DesktopController;
 use crate::display::{DisplayTopologyManager, DwmPrivacyScreen, PrivacyScreenController};
@@ -60,7 +64,7 @@ use crate::encoder::{
     compute_output_dimensions,
 };
 use crate::media_transport::{
-    EncodedVideoFrame, HostCodecCapabilities, probe_codec_capabilities,
+    EncodedVideoFrame, HostCodecCapabilities, MAX_DELTA_FRAME_AGE, probe_codec_capabilities,
     send_frame_over_data_channel,
 };
 use crate::service::{
@@ -71,11 +75,208 @@ const DISABLED_FEATURE_MESSAGE: &str = "主机已禁用输入（--disable-input�
 
 type DataChannelSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyframeRequestAction {
+    IgnoreRecentIdr,
+    WakeCaptureOnly,
+    RebuildEncoder,
+}
+
+fn decide_keyframe_action(
+    last_idr_elapsed: Duration,
+    last_rebuild_elapsed: Duration,
+    force_initial: bool,
+) -> KeyframeRequestAction {
+    use KeyframeRequestAction::*;
+    if force_initial && last_idr_elapsed >= Duration::from_millis(600) {
+        RebuildEncoder
+    } else if last_idr_elapsed < Duration::from_millis(900) {
+        IgnoreRecentIdr
+    } else if last_rebuild_elapsed < Duration::from_secs(4)
+        || last_idr_elapsed < Duration::from_millis(1600)
+    {
+        WakeCaptureOnly
+    } else {
+        RebuildEncoder
+    }
+}
+
+#[derive(Clone)]
+struct CaptureControl {
+    last_idr_at: Arc<SyncMutex<Instant>>,
+    last_keyframe_rebuild_at: Arc<SyncMutex<Instant>>,
+    force_capture_wake: Arc<AtomicBool>,
+    live_fps: Arc<AtomicU32>,
+    live_embed_cursor: Arc<AtomicBool>,
+}
+
+impl CaptureControl {
+    fn new(fps: u32) -> Self {
+        let old = Instant::now() - Duration::from_secs(10);
+        Self {
+            last_idr_at: Arc::new(SyncMutex::new(old)),
+            last_keyframe_rebuild_at: Arc::new(SyncMutex::new(old)),
+            force_capture_wake: Arc::new(AtomicBool::new(false)),
+            live_fps: Arc::new(AtomicU32::new(fps)),
+            live_embed_cursor: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    // 统一串行化 RTCP 和控制通道的重建决定，避免并发请求穿透冷却期。
+    fn request_keyframe(&self, tx: &watch::Sender<LiveStreamState>, force_initial: bool) {
+        let mut last = self.last_keyframe_rebuild_at.lock().unwrap();
+        let age = self.last_idr_at.lock().unwrap().elapsed();
+        match decide_keyframe_action(age, last.elapsed(), force_initial) {
+            KeyframeRequestAction::IgnoreRecentIdr => (),
+            KeyframeRequestAction::WakeCaptureOnly => {
+                self.force_capture_wake.store(true, Ordering::Relaxed)
+            }
+            KeyframeRequestAction::RebuildEncoder => {
+                *last = Instant::now();
+                tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
+            }
+        }
+    }
+}
+
+fn smooth_remb_kbps(prev_kbps: u32, sample_kbps: u32) -> u32 {
+    if prev_kbps == 0 {
+        sample_kbps
+    } else {
+        ((3 * u64::from(prev_kbps) + u64::from(sample_kbps) + 2) / 4) as u32
+    }
+}
+
+#[derive(Default)]
+struct RembTracker {
+    smoothed: u32,
+    low_since: Option<Instant>,
+    last_adjustment: Option<Instant>,
+}
+
+impl RembTracker {
+    fn observe(&mut self, sample: u32, tx: &watch::Sender<LiveStreamState>) {
+        let prev = self.smoothed;
+        self.smoothed = smooth_remb_kbps(prev, sample);
+        if prev.abs_diff(self.smoothed) * 100 >= prev * 15 {
+            debug!(sample, smoothed = self.smoothed, "RTCP REMB 带宽估计变化");
+        }
+        let now = Instant::now();
+        tx.send_if_modified(|s| {
+            let current = s.bitrate_kbps;
+            if current <= 800 || self.smoothed >= current * 65 / 100 {
+                self.low_since = None;
+                return false;
+            }
+            if now.duration_since(*self.low_since.get_or_insert(now)) < Duration::from_secs(5)
+                || self
+                    .last_adjustment
+                    .is_some_and(|last| now.duration_since(last) < Duration::from_secs(12))
+            {
+                return false;
+            }
+            let target = (self.smoothed * 85 / 100).clamp(800, current);
+            if target * 100 > current * 85 {
+                return false;
+            }
+            s.bitrate_kbps = target;
+            s.last_bitrate_rebuild_at = now;
+            s.generation = s.generation.wrapping_add(1);
+            self.last_adjustment = Some(now);
+            self.low_since = None;
+            debug!(current, target, "持续低带宽，降低视频码率");
+            true
+        });
+    }
+}
+
+fn seq_is_newer(candidate: u32, current: u32) -> bool {
+    candidate == 0 || current == 0 || (candidate.wrapping_sub(current) as i32) > 0
+}
+
+#[derive(Default)]
+struct PointerSlot {
+    latest_abs: Option<(u32, f64, f64)>,
+    accum_rel: (f64, f64),
+    accum_rel_seq: u32,
+    accum_wheel: (f64, f64),
+    last_applied_seq: u32,
+}
+
+struct CoalescedPointerBatch {
+    abs: Option<(f64, f64)>,
+    rel: (f64, f64),
+    wheel: (f64, f64),
+}
+
+impl PointerSlot {
+    fn push_abs(&mut self, x: f64, y: f64, seq: u32) {
+        if !seq_is_newer(seq, self.last_applied_seq)
+            || self
+                .latest_abs
+                .is_some_and(|(pending, _, _)| !seq_is_newer(seq, pending))
+        {
+            return;
+        }
+        self.latest_abs = Some((seq, x, y));
+    }
+    fn push_rel(&mut self, dx: f64, dy: f64, seq: u32) {
+        if !seq_is_newer(seq, self.last_applied_seq) {
+            return;
+        }
+        self.accum_rel.0 += dx;
+        self.accum_rel.1 += dy;
+        if seq != 0 && seq_is_newer(seq, self.accum_rel_seq) {
+            self.accum_rel_seq = seq;
+        }
+    }
+    fn push_wheel(&mut self, dx: f64, dy: f64) {
+        self.accum_wheel.0 += dx;
+        self.accum_wheel.1 += dy;
+    }
+    fn advance(&mut self, seq: u32) {
+        if seq != 0 && seq_is_newer(seq, self.last_applied_seq) {
+            self.last_applied_seq = seq;
+        }
+    }
+    fn take_rel(&mut self) -> (f64, f64) {
+        let seq = std::mem::take(&mut self.accum_rel_seq);
+        self.advance(seq);
+        std::mem::take(&mut self.accum_rel)
+    }
+    fn drain(&mut self) -> Option<CoalescedPointerBatch> {
+        if self.latest_abs.is_none() && self.accum_rel == (0., 0.) && self.accum_wheel == (0., 0.) {
+            return None;
+        }
+        let abs = self.latest_abs.take().map(|(seq, x, y)| {
+            self.advance(seq);
+            (x, y)
+        });
+        Some(CoalescedPointerBatch {
+            abs,
+            rel: self.take_rel(),
+            wheel: std::mem::take(&mut self.accum_wheel),
+        })
+    }
+    fn accept_button(&mut self, seq: Option<u32>, has_abs_coords: bool) -> (f64, f64) {
+        self.advance(seq.unwrap_or_default());
+        if has_abs_coords
+            && self.latest_abs.is_some_and(|(pending, _, _)| {
+                pending == 0 || !seq_is_newer(pending, self.last_applied_seq)
+            })
+        {
+            self.latest_abs = None;
+        }
+        self.take_rel()
+    }
+}
+
 /// 运行期可热更新的串流参数。
 #[derive(Debug, Clone)]
 struct LiveStreamState {
     fps: u32,
     bitrate_kbps: u32,
+    last_bitrate_rebuild_at: Instant,
     max_width: u32,
     monitor_index: u32,
     audio_enabled: bool,
@@ -84,7 +285,7 @@ struct LiveStreamState {
     color_depth: ColorDepth,
     transport_mode: MediaTransportMode,
     monitors: Arc<Vec<MonitorInfo>>,
-    /// 视频参数发生变化或显式请求关键帧时递增，供视频管线判断是否重建。
+    /// 编码结构变化、码率调整或关键帧恢复需要重启时递增，供视频管线判断是否重建。
     generation: u64,
 }
 
@@ -121,6 +322,10 @@ struct SessionFeatures {
     privacy_screen: Arc<DwmPrivacyScreen>,
     display_manager: Arc<SyncMutex<DisplayTopologyManager>>,
     media_dc_slot: DataChannelSlot,
+    media_key_dc_slot: DataChannelSlot,
+    pointer_dc_slot: DataChannelSlot,
+    pointer_slot: Arc<SyncMutex<PointerSlot>>,
+    capture: CaptureControl,
     codec_caps: HostCodecCapabilities,
     peer_available: AtomicBool,
     disable_input: bool,
@@ -509,6 +714,10 @@ impl HostRtcSession {
             privacy_screen: Arc::new(DwmPrivacyScreen::new()),
             display_manager: Arc::new(SyncMutex::new(DisplayTopologyManager::new())),
             media_dc_slot: Arc::new(Mutex::new(None)),
+            media_key_dc_slot: Arc::new(Mutex::new(None)),
+            pointer_dc_slot: Arc::new(Mutex::new(None)),
+            pointer_slot: Arc::new(SyncMutex::new(PointerSlot::default())),
+            capture: CaptureControl::new(config.fps),
             codec_caps,
             peer_available: AtomicBool::new(true),
             disable_input: config.disable_input,
@@ -517,6 +726,7 @@ impl HostRtcSession {
         let (stream_cfg_tx, stream_cfg_rx) = watch::channel(LiveStreamState {
             fps: config.fps,
             bitrate_kbps: config.bitrate_kbps,
+            last_bitrate_rebuild_at: Instant::now() - Duration::from_secs(4),
             max_width: config.max_width,
             monitor_index: config.monitor_index,
             audio_enabled: config.audio_enabled,
@@ -571,7 +781,7 @@ impl HostRtcSession {
                     match state {
                         RTCPeerConnectionState::Connected => {
                             features.reconnect(&sd_tx);
-                            cfg_tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
+                            features.capture.request_keyframe(&cfg_tx, true);
                         }
                         RTCPeerConnectionState::Disconnected => {
                             input_ref.lock().await.human_release_all();
@@ -608,11 +818,13 @@ impl HostRtcSession {
             }));
         }
 
-        // 3. 对 RTCP PLI/FIR 限频，触发管线重建以生成新关键帧
+        // 3. 对 RTCP PLI/FIR 限频，优先等待自然关键帧，同时处理 REMB
         {
+            let capture = features.capture.clone();
             let mut rtcp_shutdown = shutdown_rx.clone();
             let cfg_tx = stream_cfg_tx.clone();
             tokio::spawn(async move {
+                let mut tracker = RembTracker::default();
                 let mut last_pli = Instant::now() - Duration::from_secs(5);
                 loop {
                     tokio::select! {
@@ -621,6 +833,10 @@ impl HostRtcSession {
                         }
                         res = video_sender.read_rtcp() => {
                             let Ok((packets, _)) = res else { break; };
+                            for remb in packets.iter().filter_map(|p| p.as_any().downcast_ref::<ReceiverEstimatedMaximumBitrate>()) {
+                                let sample=(remb.bitrate/1000.0).round().clamp(300.0,MAX_STREAM_BITRATE_KBPS as f32) as u32;
+                                tracker.observe(sample,&cfg_tx);
+                            }
                             let needs_idr = packets.iter().any(|p| {
                                 p.as_any().downcast_ref::<PictureLossIndication>().is_some()
                                     || p.as_any().downcast_ref::<FullIntraRequest>().is_some()
@@ -628,7 +844,7 @@ impl HostRtcSession {
                             if needs_idr && last_pli.elapsed() >= Duration::from_millis(800) {
                                 last_pli = Instant::now();
                                 debug!("收到控制端 RTCP PLI/FIR，触发关键帧刷新");
-                                cfg_tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
+                                capture.request_keyframe(&cfg_tx,false);
                             }
                         }
                     }
@@ -653,7 +869,31 @@ impl HostRtcSession {
             });
         }
 
-        // 4. 绑定控制端创建的 `pointer` 与 `control` 双 DataChannel
+        // 网络回调只写指针槽，每个时钟周期最多注入一次各类运动。
+        {
+            let input = Arc::clone(&input);
+            let slot = Arc::clone(&features.pointer_slot);
+            let mut sd_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(8));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = sd_rx.changed()=>break,
+                        _ = ticker.tick()=>{
+                            let batch=slot.lock().unwrap().drain();
+                            let Some(batch)=batch else {continue;};
+                            let mut controller=input.lock().await;
+                            if let Some((x,y))=batch.abs {controller.human_move_mouse(x,y);}
+                            if batch.rel!=(0.,0.) {controller.human_move_mouse_relative(batch.rel.0,batch.rel.1);}
+                            if batch.wheel!=(0.,0.) {controller.human_mouse_wheel(batch.wheel.0,batch.wheel.1);}
+                        }
+                    }
+                }
+            });
+        }
+
+        // 4. 绑定控制端创建的 输入与媒体 DataChannel
         {
             let input_ref = Arc::clone(&input);
             let agent_hub_ref = Arc::clone(&agent_hub);
@@ -678,36 +918,41 @@ impl HostRtcSession {
                     info!(channel = %label, "已接入控制端 DataChannel");
                     if label == MEDIA_CHANNEL_LABEL {
                         *features.media_dc_slot.lock().await = Some(Arc::clone(&dc));
-                        // 已运行的基础管线也需要在通道打开后从关键帧开始。
-                        let cfg_tx_for_open = cfg_tx.clone();
+                        // 仅二进制视频路由需要在媒体通道打开时检查首帧。
+                        let capture = features.capture.clone();
                         dc.on_open(Box::new(move || {
                             Box::pin(async move {
-                                cfg_tx_for_open
-                                    .send_modify(|s| s.generation = s.generation.wrapping_add(1));
+                                if cfg_tx.borrow().transport_mode
+                                    == MediaTransportMode::WebCodecsDataChannel
+                                {
+                                    capture.request_keyframe(&cfg_tx, true);
+                                }
                             })
                         }));
+                    } else if label == MEDIA_KEYFRAME_CHANNEL_LABEL {
+                        *features.media_key_dc_slot.lock().await = Some(dc);
                     } else if label == POINTER_CHANNEL_LABEL {
-                        let input_for_msg = Arc::clone(&input_ref);
+                        *features.pointer_dc_slot.lock().await = Some(Arc::clone(&dc));
+                        let slot = Arc::clone(&features.pointer_slot);
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                            let input_for_msg = Arc::clone(&input_for_msg);
+                            let slot = Arc::clone(&slot);
                             Box::pin(async move {
-                                let Ok(text) = std::str::from_utf8(&msg.data) else {
-                                    return;
-                                };
-                                let Ok(parsed) = serde_json::from_str::<PointerMessage>(text)
+                                let Ok(parsed) =
+                                    serde_json::from_slice::<PointerMessage>(&msg.data)
                                 else {
                                     return;
                                 };
-                                let mut guard = input_for_msg.lock().await;
+                                let mut slot = slot.lock().unwrap();
                                 match parsed {
-                                    PointerMessage::MouseMove { x, y } => {
-                                        guard.human_move_mouse(x, y)
+                                    PointerMessage::CursorState { .. } => {}
+                                    PointerMessage::MouseMove { x, y, seq } => {
+                                        slot.push_abs(x, y, seq)
                                     }
-                                    PointerMessage::MouseMoveRelative { dx, dy } => {
-                                        guard.human_move_mouse_relative(dx, dy);
+                                    PointerMessage::MouseMoveRelative { dx, dy, seq } => {
+                                        slot.push_rel(dx, dy, seq)
                                     }
                                     PointerMessage::MouseWheel { delta_x, delta_y } => {
-                                        guard.human_mouse_wheel(delta_x, delta_y);
+                                        slot.push_wheel(delta_x, delta_y)
                                     }
                                 }
                             })
@@ -768,11 +1013,18 @@ impl HostRtcSession {
                                         pressed,
                                         x,
                                         y,
+                                        seq,
                                     } => {
-                                        input_for_msg
+                                        let rel = features
+                                            .pointer_slot
                                             .lock()
-                                            .await
-                                            .human_mouse_button(button, pressed, x, y);
+                                            .unwrap()
+                                            .accept_button(seq, x.is_some() && y.is_some());
+                                        let mut input = input_for_msg.lock().await;
+                                        if x.is_none() && rel != (0., 0.) {
+                                            input.human_move_mouse_relative(rel.0, rel.1);
+                                        }
+                                        input.human_mouse_button(button, pressed, x, y);
                                     }
                                     ControlMessage::KeyEvent { code, pressed } => {
                                         input_for_msg.lock().await.human_key_event(&code, pressed);
@@ -942,8 +1194,24 @@ impl HostRtcSession {
                                         chroma,
                                         color_depth,
                                         transport_mode,
+                                        embed_cursor,
+                                        ..
                                     }) => {
                                         let next_fps = fps.clamp(5, MAX_STREAM_FPS);
+                                        features
+                                            .capture
+                                            .live_fps
+                                            .store(next_fps, Ordering::Relaxed);
+                                        if let Some(embed) = embed_cursor {
+                                            features
+                                                .capture
+                                                .live_embed_cursor
+                                                .store(embed, Ordering::Relaxed);
+                                            features
+                                                .capture
+                                                .force_capture_wake
+                                                .store(true, Ordering::Relaxed);
+                                        }
                                         let next_bitrate =
                                             bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS);
                                         let mut input = input_for_msg.lock().await;
@@ -973,21 +1241,30 @@ impl HostRtcSession {
                                             );
                                             profile_changed = old_profile != s.profile()
                                                 || old_transport != s.transport_mode;
+                                            // 以实际编码码率为基准，避免连续小幅更新掩盖累计变化。
+                                            let diff = s.bitrate_kbps.abs_diff(next_bitrate) * 100;
+                                            let bitrate_changed = diff >= s.bitrate_kbps * 25
+                                                || (diff >= s.bitrate_kbps * 15
+                                                    && s.last_bitrate_rebuild_at.elapsed()
+                                                        >= Duration::from_secs(4));
                                             let video_changed = profile_changed
-                                                || s.fps != next_fps
-                                                || s.bitrate_kbps != next_bitrate
+                                                || bitrate_changed
                                                 || s.max_width != next_width
                                                 || s.monitor_index != next_monitor;
                                             let audio_changed = s.audio_enabled != next_audio;
+                                            let fps_changed = s.fps != next_fps;
                                             s.fps = next_fps;
-                                            s.bitrate_kbps = next_bitrate;
                                             s.max_width = next_width;
                                             s.monitor_index = next_monitor;
                                             s.audio_enabled = next_audio;
                                             if video_changed {
+                                                if s.bitrate_kbps != next_bitrate {
+                                                    s.bitrate_kbps = next_bitrate;
+                                                    s.last_bitrate_rebuild_at = Instant::now();
+                                                }
                                                 s.generation = s.generation.wrapping_add(1);
                                             }
-                                            video_changed || audio_changed
+                                            video_changed || audio_changed || fps_changed
                                         });
                                         drop(input);
                                         if profile_changed {
@@ -997,9 +1274,7 @@ impl HostRtcSession {
                                         }
                                     }
                                     ControlMessage::RequestKeyframe => {
-                                        cfg_tx_for_msg.send_modify(|s| {
-                                            s.generation = s.generation.wrapping_add(1);
-                                        });
+                                        features.capture.request_keyframe(&cfg_tx_for_msg, false);
                                     }
                                     ControlMessage::PingControl { ts_ms } => {
                                         if let Ok(raw) =
@@ -1138,42 +1413,73 @@ impl HostRtcSession {
             });
         }
 
-        // 9. 光标形状变化或控制通道更换时推送，发送失败则在下次轮询重试。
+        // 9. 独立推送光标位置与形状，失败或背压时保留上次成功发送的基准。
         {
             let test_pattern = config.test_pattern;
             let dc_slot = Arc::clone(&control_dc_slot);
+            let pointer_dc_slot = Arc::clone(&features.pointer_dc_slot);
+            let live_rx = stream_cfg_rx.clone();
             let mut sd_rx = shutdown_rx.clone();
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_millis(120));
+                let mut ticker = tokio::time::interval(Duration::from_millis(16));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut last_sent: Option<(CursorShapeKind, Weak<RTCDataChannel>)> = None;
+                let mut last_shape: Option<(CursorShapeKind, Weak<RTCDataChannel>)> = None;
+                let mut last_pointer: Option<(HostCursorState, Weak<RTCDataChannel>)> = None;
                 loop {
                     tokio::select! {
-                        changed = sd_rx.changed() => {
-                            if changed.is_err() || *sd_rx.borrow() { break; }
+                        _=sd_rx.changed()=>break,
+                        _=ticker.tick()=>{}
+                    }
+                    let cursor = if test_pattern {
+                        HostCursorState {
+                            x: 0.,
+                            y: 0.,
+                            shape: CursorShapeKind::Default,
+                            visible: false,
                         }
-                        _ = ticker.tick() => {
-                            let dc = dc_slot.lock().await.clone();
-                            let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) else {
-                                continue;
-                            };
-                            let shape = if test_pattern {
-                                CursorShapeKind::Default
-                            } else {
-                                crate::capture::detect_windows_cursor_shape()
-                            };
-                            if last_sent.as_ref().is_some_and(|(previous_shape, previous_dc)| {
-                                *previous_shape == shape
-                                    && previous_dc.upgrade().is_some_and(|previous_dc| Arc::ptr_eq(&previous_dc, &dc))
-                            }) {
-                                continue;
-                            }
-                            if let Ok(raw) = serde_json::to_string(&ControlMessage::CursorShape { shape })
-                                && dc.send_text(raw).await.is_ok()
-                            {
-                                last_sent = Some((shape, Arc::downgrade(&dc)));
-                            }
-                        }
+                    } else {
+                        let state = live_rx.borrow();
+                        let monitor = select_monitor(&state.monitors, state.monitor_index);
+                        crate::capture::detect_windows_cursor_state(&monitor)
+                    };
+                    let HostCursorState {
+                        x,
+                        y,
+                        shape,
+                        visible,
+                    } = cursor;
+                    let control = dc_slot.lock().await.clone();
+                    if let Some(dc) =
+                        control.filter(|dc| dc.ready_state() == RTCDataChannelState::Open)
+                        && last_shape.as_ref().is_none_or(|(old, prev)| {
+                            *old != shape || prev.as_ptr() != Arc::as_ptr(&dc)
+                        })
+                        && let Ok(raw) =
+                            serde_json::to_string(&ControlMessage::CursorShape { shape })
+                        && dc.send_text(raw).await.is_ok()
+                    {
+                        last_shape = Some((shape, Arc::downgrade(&dc)));
+                    }
+                    let pointer = pointer_dc_slot.lock().await.clone();
+                    if let Some(dc) =
+                        pointer.filter(|dc| dc.ready_state() == RTCDataChannelState::Open)
+                        && last_pointer.as_ref().is_none_or(|(old, prev)| {
+                            old.shape != shape
+                                || old.visible != visible
+                                || (old.x - x).abs() > 0.0005
+                                || (old.y - y).abs() > 0.0005
+                                || prev.as_ptr() != Arc::as_ptr(&dc)
+                        })
+                        && dc.buffered_amount().await < 4096
+                        && let Ok(raw) = serde_json::to_string(&PointerMessage::CursorState {
+                            x,
+                            y,
+                            shape,
+                            visible,
+                        })
+                        && dc.send_text(raw).await.is_ok()
+                    {
+                        last_pointer = Some((cursor, Arc::downgrade(&dc)));
                     }
                 }
             });
@@ -1358,8 +1664,176 @@ impl VideoRouting {
     }
 }
 
-/// 在独占阻塞线程采集 BGRA 并写入 FFmpeg，异步分发完整视频访问单元。
-/// 参数变化或关键帧请求触发编码链路重建。启动编码器失败时等待一秒再试，关闭时等待采集线程退出。
+enum CaptureCommand {
+    AttachEncoder {
+        monitor: MonitorInfo,
+        src_width: u32,
+        src_height: u32,
+        pipe: VideoEncoder,
+    },
+    DetachEncoder,
+    Shutdown,
+}
+
+/// 在固定 OS 线程维护 COM/D3D11/GDI 句柄，编码器换代时只替换写入管道。
+fn run_capture_thread(
+    commands: std::sync::mpsc::Receiver<CaptureCommand>,
+    control: CaptureControl,
+    test_pattern: bool,
+    counters: Arc<TelemetryCounters>,
+    capture_failed: Arc<AtomicBool>,
+    shutdown: watch::Receiver<bool>,
+) {
+    use std::sync::mpsc::TryRecvError;
+    let follow_input_desktop =
+        !test_pattern && detect_privilege_level() != PrivilegeLevel::StandardUser;
+    let mut capturer: Option<(MonitorInfo, Box<dyn FrameSource>)> = None;
+    let mut active_pipe: Option<(u32, u32, VideoEncoder)> = None;
+    let mut window_start = Instant::now();
+    let mut frames_in_window = 0u32;
+    let mut desktop_check = 0u32;
+    let mut last_frame_written_at = Instant::now();
+    let mut warmup_frames = 0u8;
+    let mut wake_burst_until: Option<Instant> = None;
+    while !*shutdown.borrow() {
+        let command = if active_pipe.is_none() {
+            let Ok(command) = commands.recv() else {
+                break;
+            };
+            Some(command)
+        } else {
+            match commands.try_recv() {
+                Ok(command) => Some(command),
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => None,
+            }
+        };
+        match command {
+            Some(CaptureCommand::Shutdown) => break,
+            Some(CaptureCommand::DetachEncoder) => {
+                active_pipe = None;
+                continue;
+            }
+            Some(CaptureCommand::AttachEncoder {
+                monitor,
+                src_width,
+                src_height,
+                pipe,
+            }) => {
+                capture_failed.store(false, Ordering::Relaxed);
+                if capturer
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != monitor)
+                {
+                    capturer = None;
+                    if follow_input_desktop {
+                        let _ = ensure_thread_on_input_desktop();
+                    }
+                    match create_frame_source(&monitor, test_pattern) {
+                        Ok(source) => capturer = Some((monitor, source)),
+                        Err(err) => {
+                            capture_failed.store(true, Ordering::Relaxed);
+                            warn!(error=%err,"初始化屏幕采集器失败");
+                            continue;
+                        }
+                    }
+                }
+                active_pipe = Some((src_width, src_height, pipe));
+                // 硬件编码器（如 AMF/NVENC）首帧常需 2-4 帧流水线预热，静止桌面也连续补帧加速首屏出图。
+                warmup_frames = 4;
+                wake_burst_until = None;
+                control.force_capture_wake.store(true, Ordering::Relaxed);
+                continue;
+            }
+            None => {}
+        }
+        let (Some((_, source)), Some((src_w, src_h, pipe))) = (&mut capturer, &mut active_pipe)
+        else {
+            continue;
+        };
+        let tick_start = Instant::now();
+        let fps = control
+            .live_fps
+            .load(Ordering::Relaxed)
+            .clamp(5, MAX_STREAM_FPS);
+        let embed = control.live_embed_cursor.load(Ordering::Relaxed);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let wait_ms = (interval.as_millis() as u32).clamp(4, 33);
+        desktop_check = desktop_check.wrapping_add(1);
+        if follow_input_desktop && desktop_check.is_multiple_of(30) {
+            let _ = ensure_thread_on_input_desktop();
+        }
+        let frame = source.capture_frame_ref(embed, wait_ms);
+        let (pixels, fresh) = match frame {
+            Ok(CapturedFrameRef::Frame {
+                width,
+                height,
+                bgra,
+            }) => (Ok(Some((width, height, bgra))), true),
+            Ok(CapturedFrameRef::Unchanged) => {
+                let now = Instant::now();
+                let wake_requested = control.force_capture_wake.load(Ordering::Relaxed);
+                if wake_requested {
+                    let deadline = *wake_burst_until
+                        .get_or_insert_with(|| now + Duration::from_millis(1200));
+                    if now >= deadline {
+                        control.force_capture_wake.store(false, Ordering::Relaxed);
+                        wake_burst_until = None;
+                    }
+                } else {
+                    wake_burst_until = None;
+                }
+                let need_repeat = warmup_frames > 0
+                    || wake_burst_until.is_some()
+                    || last_frame_written_at.elapsed() >= Duration::from_millis(500);
+                if !need_repeat {
+                    continue;
+                }
+                (source.repeat_last_frame_ref(embed), false)
+            }
+            Err(err) => (Err(err), false),
+        };
+        match pixels {
+            Ok(Some((w, h, bgra))) if (w, h) == (*src_w, *src_h) => {
+                if let Err(err) = pipe.write_frame(bgra) {
+                    debug!(error=%err,"编码器输入写入结束");
+                    active_pipe = None;
+                    continue;
+                }
+                last_frame_written_at = Instant::now();
+                warmup_frames = warmup_frames.saturating_sub(1);
+                frames_in_window += 1;
+            }
+            Ok(None) => continue,
+            failure => {
+                if let Err(err) = failure {
+                    warn!(error=%err,"捕获桌面帧失败");
+                } else {
+                    warn!("检测到显示器分辨率变化，重建编码器");
+                }
+                capture_failed.store(true, Ordering::Relaxed);
+                capturer = None;
+                active_pipe = None;
+                continue;
+            }
+        }
+        let elapsed = window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            counters.capture_fps_x10.store(
+                (f64::from(frames_in_window) * 10. / elapsed.as_secs_f64()) as u32,
+                Ordering::Relaxed,
+            );
+            frames_in_window = 0;
+            window_start = Instant::now();
+        }
+        if fresh || warmup_frames > 0 || wake_burst_until.is_some() {
+            std::thread::sleep(interval.saturating_sub(tick_start.elapsed()));
+        }
+    }
+}
+
+/// 独占阻塞线程采集 BGRA 并写入 FFmpeg，异步分发完整视频访问单元。
+/// 结构变化或关键帧恢复超时才重建编码器。启动失败等待一秒再试，关闭时等待采集线程退出。
 async fn run_video_pipeline(
     config: HostConfig,
     resolved_encoder: ResolvedEncoder,
@@ -1371,6 +1845,24 @@ async fn run_video_pipeline(
 ) {
     let start = Instant::now();
     let mut frame_id = 0u32;
+    let (commands, receiver) = std::sync::mpsc::channel::<CaptureCommand>();
+    let capture_failed = Arc::new(AtomicBool::new(false));
+    let capture_handle = {
+        let control = routing.features.capture.clone();
+        let counters = Arc::clone(&counters);
+        let failed = Arc::clone(&capture_failed);
+        let shutdown = shutdown_rx.clone();
+        tokio::task::spawn_blocking(move || {
+            run_capture_thread(
+                receiver,
+                control,
+                config.test_pattern,
+                counters,
+                failed,
+                shutdown,
+            )
+        })
+    };
     while !*shutdown_rx.borrow() {
         let state = live_rx.borrow_and_update().clone();
         let monitor = select_monitor(&state.monitors, state.monitor_index);
@@ -1426,85 +1918,17 @@ async fn run_video_pipeline(
         );
         counters.set_encoder(label);
 
-        let gen_stop = Arc::new(AtomicBool::new(false));
-        let capture_stop = Arc::clone(&gen_stop);
-        let capture_counters = Arc::clone(&counters);
-        let test_pattern = config.test_pattern;
-        let fps = state.fps;
-        let monitor_for_thread = monitor;
-        let capture_failed = Arc::new(AtomicBool::new(false));
-        let source_stopped = Arc::clone(&capture_failed);
-
-        // 桌面采集 + 喂帧在独立阻塞 OS 线程执行，确保 COM/D3D11/GDI 句柄线程亲和
-        let capture_handle = tokio::task::spawn_blocking(move || {
-            let mut pipe = encoder_pipe;
-            let follow_input_desktop =
-                !test_pattern && detect_privilege_level() != PrivilegeLevel::StandardUser;
-            if follow_input_desktop {
-                ensure_thread_on_input_desktop();
-            }
-            let mut capturer = match create_frame_source(&monitor_for_thread, test_pattern) {
-                Ok(c) => c,
-                Err(err) => {
-                    source_stopped.store(true, Ordering::Relaxed);
-                    warn!(error = %err, "初始化屏幕采集器失败");
-                    return;
-                }
-            };
-            let interval = Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
-            let mut window_start = Instant::now();
-            let mut frames_in_window = 0u32;
-            let mut desktop_check = 0u32;
-
-            while !capture_stop.load(Ordering::Relaxed) {
-                let tick_start = Instant::now();
-                if follow_input_desktop && desktop_check.is_multiple_of(30) {
-                    ensure_thread_on_input_desktop();
-                }
-                desktop_check = desktop_check.wrapping_add(1);
-                match capturer.capture_frame() {
-                    Ok(frame) => {
-                        if frame.width != params.src_width || frame.height != params.src_height {
-                            source_stopped.store(true, Ordering::Relaxed);
-                            warn!("检测到显示器分辨率变化，重建编码器");
-                            break;
-                        }
-                        if let Err(err) = pipe.write_frame(&frame.bgra) {
-                            debug!(error = %err, "编码器输入写入结束");
-                            break;
-                        }
-                        frames_in_window += 1;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "捕获桌面帧失败");
-                        if follow_input_desktop {
-                            // 先释放旧桌面的采集句柄，再在下一轮绑定当前输入桌面。
-                            source_stopped.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-
-                let elapsed_win = window_start.elapsed();
-                if elapsed_win >= Duration::from_secs(1) {
-                    let measured =
-                        ((frames_in_window as f64 / elapsed_win.as_secs_f64()) * 10.0) as u32;
-                    capture_counters
-                        .capture_fps_x10
-                        .store(measured, Ordering::Relaxed);
-                    frames_in_window = 0;
-                    window_start = Instant::now();
-                }
-
-                let spent = tick_start.elapsed();
-                if spent < interval {
-                    std::thread::sleep(interval - spent);
-                }
-            }
-        });
-
-        let frame_duration = Duration::from_secs_f64(1.0 / (state.fps.max(1) as f64));
+        if commands
+            .send(CaptureCommand::AttachEncoder {
+                monitor,
+                src_width: src_w,
+                src_height: src_h,
+                pipe: encoder_pipe,
+            })
+            .is_err()
+        {
+            break;
+        }
         let mut enc_win_start = Instant::now();
         let mut enc_frames = 0u32;
         let mut encoder_ended = false;
@@ -1528,8 +1952,24 @@ async fn run_video_pipeline(
                         encoder_ended = true;
                         break;
                     };
+                    if unit.is_keyframe {
+                        *routing.features.capture.last_idr_at.lock().unwrap() = Instant::now();
+                        routing
+                            .features
+                            .capture
+                            .force_capture_wake
+                            .store(false, Ordering::Relaxed);
+                    } else if unit.produced_at.elapsed() > MAX_DELTA_FRAME_AGE {
+                        continue;
+                    }
                     let use_raw = state.transport_mode == MediaTransportMode::WebCodecsDataChannel;
-                    let dc = if use_raw { routing.features.media_dc_slot.lock().await.clone() } else { None };
+                    let mut dc=None;
+                    if use_raw {
+                        if unit.is_keyframe {
+                            dc=routing.features.media_key_dc_slot.lock().await.clone().filter(|dc|dc.ready_state()==RTCDataChannelState::Open);
+                        }
+                        if dc.is_none() {dc=routing.features.media_dc_slot.lock().await.clone();}
+                    }
                     if let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) {
                         if !raw_needs_keyframe || unit.is_keyframe {
                             let frame = EncodedVideoFrame {
@@ -1548,6 +1988,8 @@ async fn run_video_pipeline(
                         }
                     } else {
                         raw_needs_keyframe = true;
+                        let fps=routing.features.capture.live_fps.load(Ordering::Relaxed).clamp(5,MAX_STREAM_FPS);
+                        let frame_duration=Duration::from_secs_f64(1./f64::from(fps));
                         if profile == VideoEncodeProfile::default()
                             && let Err(err) = video_track.write_sample(&Sample {
                                 data: unit.data, duration: frame_duration, ..Default::default()
@@ -1569,12 +2011,28 @@ async fn run_video_pipeline(
             }
         }
 
-        gen_stop.store(true, Ordering::SeqCst);
+        let _ = commands.send(CaptureCommand::DetachEncoder);
         drop(au_rx);
-        let _ = capture_handle.await;
+
         counters.set_encoder(String::new());
         if encoder_ended && !*shutdown_rx.borrow() {
-            if profile != VideoEncodeProfile::default() && !capture_failed.load(Ordering::Relaxed) {
+            let failed = capture_failed.load(Ordering::Relaxed);
+            if failed {
+                let monitors = enumerate_monitors(config.test_pattern);
+                routing.cfg_tx.send_if_modified(|current| {
+                    if current.generation != state.generation
+                        || *current.monitors == monitors
+                        || monitors.is_empty()
+                    {
+                        return false;
+                    }
+                    current.monitor_index = select_monitor(&monitors, current.monitor_index).index;
+                    current.monitors = Arc::new(monitors);
+                    current.generation = current.generation.wrapping_add(1);
+                    true
+                });
+            }
+            if profile != VideoEncodeProfile::default() && !failed {
                 warn!(?profile, "高级编码进程提前退出，回退到 H.264");
                 routing.fallback(&state).await;
             } else {
@@ -1582,6 +2040,8 @@ async fn run_video_pipeline(
             }
         }
     }
+    let _ = commands.send(CaptureCommand::Shutdown);
+    let _ = capture_handle.await;
 }
 
 /// 根据运行期音频开关维护 WASAPI/Opus 管线，将 20 毫秒裸包写入 WebRTC 音轨并更新遥测。
@@ -1664,4 +2124,87 @@ pub(crate) fn select_monitor(monitors: &[MonitorInfo], index: u32) -> MonitorInf
             top: 0,
             primary: true,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_coalesces_moves_and_wheel() {
+        let mut slot = PointerSlot::default();
+        slot.push_abs(0.2, 0.3, 1);
+        slot.push_abs(0.4, 0.8, 2);
+        slot.push_rel(1.5, -2., 3);
+        slot.push_rel(2., 0.5, 4);
+        slot.push_wheel(-1., 2.);
+        slot.push_wheel(0.25, 3.);
+        let batch = slot.drain().unwrap();
+        assert_eq!(batch.abs, Some((0.4, 0.8)));
+        assert_eq!(batch.rel, (3.5, -1.5));
+        assert_eq!(batch.wheel, (-0.75, 5.));
+        assert_eq!(slot.last_applied_seq, 4);
+        assert!(slot.drain().is_none());
+    }
+
+    #[test]
+    fn pointer_rejects_stale_moves_across_wrap() {
+        let mut slot = PointerSlot::default();
+        slot.push_abs(0.5, 0.5, u32::MAX);
+        slot.push_abs(0., 0., u32::MAX - 1);
+        assert_eq!(slot.drain().unwrap().abs, Some((0.5, 0.5)));
+        slot.push_abs(1., 1., 1);
+        assert_eq!(slot.drain().unwrap().abs, Some((1., 1.)));
+        slot.push_abs(0., 0., u32::MAX);
+        slot.push_rel(2., 2., 1);
+        assert!(slot.drain().is_none());
+    }
+
+    #[test]
+    fn click_discards_old_absolute_and_flushes_relative_once() {
+        let mut slot = PointerSlot::default();
+        slot.push_abs(0.1, 0.2, 10);
+        slot.accept_button(Some(11), true);
+        slot.push_abs(0.3, 0.4, 10);
+        assert!(slot.drain().is_none());
+        slot.push_abs(1., 1., 13);
+        slot.accept_button(Some(12), true);
+        assert_eq!(slot.drain().unwrap().abs, Some((1., 1.)));
+        slot.push_abs(0., 0., 0);
+        slot.accept_button(None, true);
+        slot.push_rel(2., 3., 14);
+        slot.push_rel(-1., 4., 15);
+        assert_eq!(slot.accept_button(Some(16), false), (1., 7.));
+        assert!(slot.drain().is_none());
+    }
+
+    #[test]
+    fn keyframe_request_thresholds() {
+        use KeyframeRequestAction::*;
+        for (age, cooldown, initial, expected) in [
+            (899, 4000, false, IgnoreRecentIdr),
+            (900, 4000, false, WakeCaptureOnly),
+            (1599, 4000, false, WakeCaptureOnly),
+            (1600, 3999, false, WakeCaptureOnly),
+            (1600, 4000, false, RebuildEncoder),
+            (599, 0, true, IgnoreRecentIdr),
+            (600, 0, true, RebuildEncoder),
+        ] {
+            assert_eq!(
+                decide_keyframe_action(
+                    Duration::from_millis(age),
+                    Duration::from_millis(cooldown),
+                    initial
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn remb_ema_initializes_and_smooths_spikes() {
+        assert_eq!(smooth_remb_kbps(0, 4000), 4000);
+        assert_eq!(smooth_remb_kbps(4000, 12000), 6000);
+        assert_eq!(smooth_remb_kbps(6000, 2000), 5000);
+    }
 }

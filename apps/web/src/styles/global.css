@@ -1618,6 +1618,20 @@ button.device-row-main:focus-visible {
   will-change: left, top;
 }
 
+.mobile-virtual-cursor[data-cursor-shape='pointer'] {
+  transform: translate(-7px, -2px);
+}
+
+.mobile-virtual-cursor[data-cursor-shape='text'],
+.mobile-virtual-cursor[data-cursor-shape='crosshair'],
+.mobile-virtual-cursor[data-cursor-shape='move'],
+.mobile-virtual-cursor[data-cursor-shape='ew_resize'],
+.mobile-virtual-cursor[data-cursor-shape='ns_resize'],
+.mobile-virtual-cursor[data-cursor-shape='nwse_resize'],
+.mobile-virtual-cursor[data-cursor-shape='nesw_resize'] {
+  transform: translate(-50%, -50%);
+}
+
 /* 悬浮鼠标圆钮与右侧竖向滚轮条容器，非控件区完全穿透到触控舞台。 */
 .mobile-mouse-overlay {
   position: absolute;
@@ -1832,6 +1846,11 @@ button.device-row-main:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mobile-cursor-badge {
+  margin-left: 6px;
+  color: #93c5fd;
 }
 
 .mobile-panel-body {

@@ -2,9 +2,11 @@
 
 import { createElement, useState, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  ADAPTIVE_QUALITY_COOLDOWN_MS,
+  ADAPTIVE_QUALITY_MAX_DOWNSHIFTS,
   QUALITY_PRESETS,
   clampPanOffset,
   computeAdaptiveTarget,
@@ -28,6 +30,7 @@ import {
   type ClientMediaCapabilities,
 } from '../media/MediaCodecProbe';
 import {
+  PENDING_FRAME_TIMEOUT_MS,
   MAX_PENDING_MEDIA_BYTES,
   MEDIA_FRAME_HEADER_LEN,
   MEDIA_FLAG_KEYFRAME,
@@ -36,6 +39,7 @@ import {
   MediaFrameAssembler,
   parseMediaChunkHeader,
 } from '../media/MediaFrameAssembler';
+import { WebCodecsRenderer } from '../media/WebCodecsRenderer';
 import { AuthView } from '../components/auth/AuthView';
 import { DevicesView, type DevicesViewProps } from '../components/devices/DevicesView';
 import { LocalHostPanel } from '../components/devices/LocalHostPanel';
@@ -658,48 +662,59 @@ describe('weak-network adaptive quality', () => {
   const slowTick = { packetsLostDelta: 0, rttMs: 220, videoFps: 18 };
   const cleanTick = { packetsLostDelta: 0, rttMs: 40, videoFps: 60 };
 
-  it('waits for two consecutive bad ticks before reducing the stream target', () => {
-    const first = evaluateAdaptiveQuality(createAdaptiveQualityState(), lossyTick, userTarget);
-    expect(first).toMatchObject({ changed: false, nextState: { level: 0 }, isDegraded: false });
-    expect(first.target).toEqual(userTarget);
-
-    const second = evaluateAdaptiveQuality(first.nextState, lossyTick, userTarget);
-    expect(second).toMatchObject({ changed: true, direction: 'down', nextState: { level: 1 }, isDegraded: true });
-    expect(second.target.fps).toBeLessThan(userTarget.fps);
-    expect(second.target.bitrateKbps).toBeLessThan(userTarget.bitrateKbps);
-    expect(second.target.maxWidth).toBeLessThanOrEqual(1920);
+  it('requires three consecutive bad ticks before reducing the stream target', () => {
+    let state = createAdaptiveQualityState();
+    const samples = [lossyTick, lossyTick, cleanTick, lossyTick, lossyTick];
+    for (const [index, sample] of samples.entries()) {
+      const decision = evaluateAdaptiveQuality(state, sample, userTarget, index * 1000);
+      expect(decision).toMatchObject({ changed: false, nextState: { level: 0 }, isDegraded: false });
+      expect(decision.target).toEqual(userTarget);
+      state = decision.nextState;
+    }
+    const decision = evaluateAdaptiveQuality(state, lossyTick, userTarget, 5000);
+    expect(decision).toMatchObject({
+      changed: true, direction: 'down', isDegraded: true,
+      nextState: { level: 1, lastChangeAtMs: 5000, downshiftCount: 1 },
+    });
+    expect(decision.target.fps).toBeLessThan(userTarget.fps);
+    expect(decision.target.bitrateKbps).toBeLessThan(userTarget.bitrateKbps);
+    expect(decision.target.maxWidth).toBeLessThanOrEqual(1920);
   });
 
-  it('caps degradation at level two after sustained high latency and low video FPS', () => {
-    let decision = evaluateAdaptiveQuality(createAdaptiveQualityState(), lossyTick, userTarget);
-    decision = evaluateAdaptiveQuality(decision.nextState, lossyTick, userTarget);
-    decision = evaluateAdaptiveQuality(decision.nextState, slowTick, userTarget);
-    expect(decision).toMatchObject({ changed: false, nextState: { level: 1 } });
-
-    decision = evaluateAdaptiveQuality(decision.nextState, slowTick, userTarget);
+  it('blocks a second downshift until the cooldown expires and caps degradation at level two', () => {
+    expect(ADAPTIVE_QUALITY_COOLDOWN_MS).toBe(10_000);
+    let state = createAdaptiveQualityState();
+    for (const nowMs of [0, 1000, 2000]) {
+      state = evaluateAdaptiveQuality(state, slowTick, userTarget, nowMs).nextState;
+    }
+    for (const elapsed of [1000, 2000, 3000, 9999]) {
+      const decision = evaluateAdaptiveQuality(state, slowTick, userTarget, 2000 + elapsed);
+      expect(decision).toMatchObject({ changed: false, nextState: { level: 1 } });
+      state = decision.nextState;
+    }
+    let decision = evaluateAdaptiveQuality(state, slowTick, userTarget, 12_000);
     expect(decision).toMatchObject({ changed: true, direction: 'down', nextState: { level: 2 }, isDegraded: true });
     expect(decision.target.maxWidth).toBeLessThanOrEqual(1280);
     expect(decision.target.fps).toBeLessThanOrEqual(24);
     const cappedTarget = decision.target;
-
-    for (const sample of [slowTick, lossyTick, slowTick]) {
-      decision = evaluateAdaptiveQuality(decision.nextState, sample, userTarget);
+    for (const nowMs of [22_000, 23_000, 24_000]) {
+      decision = evaluateAdaptiveQuality(decision.nextState, lossyTick, userTarget, nowMs);
       expect(decision).toMatchObject({ changed: false, nextState: { level: 2 }, isDegraded: true });
       expect(decision.target).toEqual(cappedTarget);
     }
   });
 
-  it('recovers one level for each run of twelve clean ticks', () => {
-    let state = { ...createAdaptiveQualityState(), level: 2 };
+  it('recovers one level per ten consecutive clean ticks after cooldown', () => {
+    let state = { ...createAdaptiveQualityState(), level: 2, lastChangeAtMs: 0 };
     for (const level of [2, 1]) {
-      for (let tick = 1; tick <= 11; tick += 1) {
-        const decision = evaluateAdaptiveQuality(state, cleanTick, userTarget);
+      const start = state.lastChangeAtMs + ADAPTIVE_QUALITY_COOLDOWN_MS;
+      for (let tick = 0; tick < 9; tick += 1) {
+        const decision = evaluateAdaptiveQuality(state, cleanTick, userTarget, start + tick * 1000);
         expect(decision).toMatchObject({ changed: false, nextState: { level }, isDegraded: true });
         state = decision.nextState;
       }
-
       const recoveredLevel = level - 1;
-      const decision = evaluateAdaptiveQuality(state, cleanTick, userTarget);
+      const decision = evaluateAdaptiveQuality(state, cleanTick, userTarget, start + 9000);
       expect(decision).toMatchObject({
         changed: true,
         direction: 'up',
@@ -710,6 +725,27 @@ describe('weak-network adaptive quality', () => {
       if (recoveredLevel === 0) expect(decision.target).toEqual(userTarget);
       state = decision.nextState;
     }
+  });
+
+  it('suppresses a fourth downshift even after recovering between each reduction', () => {
+    expect(ADAPTIVE_QUALITY_MAX_DOWNSHIFTS).toBe(3);
+    let state = createAdaptiveQualityState();
+    let nowMs = 0;
+    function advance(sample: typeof cleanTick, ticks: number) {
+      nowMs += ADAPTIVE_QUALITY_COOLDOWN_MS;
+      for (let i = 0; i < ticks; i += 1) {
+        state = evaluateAdaptiveQuality(state, sample, userTarget, nowMs).nextState;
+        nowMs += 1000;
+      }
+    }
+    for (let count = 1; count <= 3; count += 1) {
+      advance(lossyTick, 3);
+      expect(state).toMatchObject({ level: 1, downshiftCount: count });
+      advance(cleanTick, 10);
+      expect(state).toMatchObject({ level: 0, downshiftCount: count });
+    }
+    advance(lossyTick, 4);
+    expect(state).toMatchObject({ level: 0, downshiftCount: 3 });
   });
 
   it('stays degraded for fifteen ticks while video is stalled on a healthy connection', () => {
@@ -888,6 +924,18 @@ describe('stage 3 binary media frame assembler', () => {
       .toMatchObject({ frameId: 8, data: payload });
   });
 
+  it('accepts the final chunk at 150ms but evicts incomplete frames after that boundary', () => {
+    expect(PENDING_FRAME_TIMEOUT_MS).toBe(150);
+    const head = buildMediaChunk(Uint8Array.of(1), { chunkCount: 2 });
+    const tail = buildMediaChunk(Uint8Array.of(2), { chunkCount: 2, chunkIndex: 1 });
+    const onTime = new MediaFrameAssembler();
+    expect(onTime.pushChunk(head, 1000)).toBeNull();
+    expect(onTime.pushChunk(tail, 1150)?.data).toEqual(Uint8Array.of(1, 2));
+    const late = new MediaFrameAssembler();
+    expect(late.pushChunk(head, 1000)).toBeNull();
+    expect(late.pushChunk(tail, 1151)).toBeNull();
+  });
+
   it('evicts the oldest incomplete frame when pending payloads exceed the byte cap', () => {
     const assembler = new MediaFrameAssembler();
     const oldest = { frameId: 20, chunkCount: 2 };
@@ -1003,13 +1051,15 @@ function withRemoteSession(
     controller: RemoteSessionController,
     channels: Map<string, ReturnType<typeof createDataChannel>>,
     closePeer: ReturnType<typeof vi.fn>,
+    peer: { ontrack: ((event: RTCTrackEvent) => void) | null },
   ) => void,
 ): void {
-  function createDataChannel() {
+  function createDataChannel(options?: RTCDataChannelInit) {
     const channel = {
+      options,
       readyState: 'open' as RTCDataChannelState,
       onopen: null as (() => void) | null,
-      onmessage: null as ((event: Pick<MessageEvent<string>, 'data'>) => void) | null,
+      onmessage: null as ((event: Pick<MessageEvent<string | ArrayBuffer>, 'data'>) => void) | null,
       send: vi.fn<(data: string) => void>(),
       close: vi.fn(() => { channel.readyState = 'closed'; }),
     };
@@ -1018,19 +1068,24 @@ function withRemoteSession(
 
   const channels = new Map<string, ReturnType<typeof createDataChannel>>();
   const closePeer = vi.fn();
+  let peer!: PeerConnectionStub;
   class PeerConnectionStub {
+    constructor() { peer = this; }
+    ontrack: ((event: RTCTrackEvent) => void) | null = null;
     addTransceiver = vi.fn();
     close = closePeer;
 
-    createDataChannel(label: string) {
-      const channel = createDataChannel();
+    createDataChannel(label: string, options?: RTCDataChannelInit) {
+      const channel = createDataChannel(options);
       channels.set(label, channel);
       return channel;
     }
   }
 
   try {
-    vi.stubGlobal('MediaStream', class MediaStreamStub {});
+    vi.stubGlobal('MediaStream', class MediaStreamStub {
+      getTracks() { return []; }
+    });
     vi.stubGlobal('RTCPeerConnection', PeerConnectionStub);
     const controller = new RemoteSessionController('test-session', [], {
       onSendOffer: vi.fn(),
@@ -1042,7 +1097,7 @@ function withRemoteSession(
       onConnectionClosed: vi.fn(),
     });
     try {
-      run(controller, channels, closePeer);
+      run(controller, channels, closePeer, peer);
     } finally {
       controller.dispose();
     }
@@ -1050,6 +1105,144 @@ function withRemoteSession(
     vi.unstubAllGlobals();
   }
 }
+
+describe('low-latency WebRTC input and media channels', () => {
+  it('shares one sequence across pointer moves and reliable control clicks', () => {
+    withRemoteSession((controller, channels) => {
+      const pointer = channels.get('pointer')!;
+      const control = channels.get('control')!;
+      expect(control.options).toEqual({ ordered: true });
+      controller.sendMouseMove(0.2, 0.4);
+      controller.sendMouseMoveRelative(-5, 8);
+      controller.sendMouseButton('left', true);
+      controller.sendMouseMove(0.5, 0.5);
+      expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+        { type: 'mouse_move', seq: 1, x: 0.2, y: 0.4 },
+        { type: 'mouse_move_relative', seq: 2, dx: -5, dy: 8 },
+        { type: 'mouse_move', seq: 4, x: 0.5, y: 0.5 },
+      ]);
+      expect(control.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+        { type: 'mouse_button', seq: 3, button: 'left', pressed: true },
+      ]);
+    });
+  });
+
+  it('forwards pointer cursor_state to both position and shape listeners', () => {
+    withRemoteSession((controller, channels) => {
+      const onState = vi.fn();
+      const onShape = vi.fn();
+      controller.setCursorStateListener(onState);
+      controller.setCursorShapeListener(onShape);
+      const state = { x: 0.4, y: 0.7, shape: 'text', visible: true };
+      channels.get('pointer')!.onmessage!({ data: JSON.stringify({ type: 'cursor_state', ...state }) });
+      expect(onState).toHaveBeenLastCalledWith(state);
+      expect(onShape).toHaveBeenLastCalledWith('text');
+    });
+  });
+
+  it('requests zero jitter buffer and playout delay when a track arrives', () => {
+    withRemoteSession((_controller, _channels, _close, peer) => {
+      const receiver = { jitterBufferTarget: 100, playoutDelayHint: 0.1 };
+      peer.ontrack!({ receiver, streams: [new MediaStream()] } as unknown as RTCTrackEvent);
+      expect(receiver).toEqual({ jitterBufferTarget: 0, playoutDelayHint: 0 });
+    });
+  });
+
+  it('limits raw retransmits and delivers complete keyframes on an ordered reliable channel', () => {
+    withRemoteSession((controller, channels) => {
+      expect(channels.get('media_raw')!.options).toEqual({ ordered: false, maxRetransmits: 2 });
+      const key = channels.get('media_key')!;
+      expect(key.options).toEqual({ ordered: true });
+      const onFrame = vi.fn();
+      controller.setRawMediaFrameListener(onFrame);
+      const header = { flags: MEDIA_FLAG_KEYFRAME, chunkCount: 2 };
+      key.onmessage!({ data: buildMediaChunk(Uint8Array.of(0, 0), header) });
+      expect(onFrame).not.toHaveBeenCalled();
+      key.onmessage!({ data: buildMediaChunk(Uint8Array.of(1, 0x65), { ...header, chunkIndex: 1 }) });
+      expect(onFrame).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        keyframe: true, data: Uint8Array.of(0, 0, 1, 0x65),
+      }));
+    });
+  });
+});
+
+describe('low-latency WebCodecs rendering', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function setupRenderer() {
+    const drawImage = vi.fn();
+    const getContext = vi.fn(() => ({ drawImage }));
+    const raf = vi.fn((_callback: FrameRequestCallback) => 42);
+    const cancel = vi.fn();
+    const onError = vi.fn();
+    const onNeedKeyframe = vi.fn();
+    let decoder!: DecoderStub;
+    class DecoderStub {
+      constructor(readonly init: VideoDecoderInit) { decoder = this; }
+      state = 'configured';
+      decodeQueueSize = 0;
+      configure = vi.fn<(config: VideoDecoderConfig) => void>();
+      decode = vi.fn();
+      reset = vi.fn(() => { this.decodeQueueSize = 0; });
+      close = vi.fn();
+    }
+    vi.stubGlobal('VideoDecoder', DecoderStub);
+    vi.stubGlobal('EncodedVideoChunk', class {});
+    vi.stubGlobal('requestAnimationFrame', raf);
+    vi.stubGlobal('cancelAnimationFrame', cancel);
+    const renderer = new WebCodecsRenderer({ onError, onNeedKeyframe });
+    renderer.attachCanvas({ getContext } as unknown as HTMLCanvasElement);
+    const frame = new MediaFrameAssembler().pushChunk(buildMediaChunk(
+      Uint8Array.of(0, 0, 1, 0x65), { flags: MEDIA_FLAG_KEYFRAME, frameId: 1 },
+    ))!;
+    renderer.pushFrame(frame);
+    function emitFrame() {
+      const output = { displayWidth: 1920, displayHeight: 1080, close: vi.fn() };
+      decoder.init.output(output as unknown as VideoFrame);
+      return output;
+    }
+    return { renderer, decoder, frame, emitFrame, drawImage, getContext, raf, cancel, onError, onNeedKeyframe };
+  }
+
+  it('closes superseded outputs immediately and paints only the latest on a desynchronized canvas', () => {
+    const { renderer, emitFrame, drawImage, getContext, raf, cancel, onError } = setupRenderer();
+    const first = emitFrame();
+    const latest = emitFrame();
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(latest.close).not.toHaveBeenCalled();
+    expect(raf).toHaveBeenCalledOnce();
+    expect(drawImage).not.toHaveBeenCalled();
+    raf.mock.calls[0][0](16);
+    expect(getContext).toHaveBeenCalledWith('2d', { desynchronized: true, alpha: false });
+    expect(drawImage).toHaveBeenCalledExactlyOnceWith(latest, 0, 0);
+    expect(latest.close).toHaveBeenCalledOnce();
+    expect(onError).not.toHaveBeenCalled();
+    const pending = emitFrame();
+    renderer.dispose();
+    expect(cancel).toHaveBeenCalledWith(42);
+    expect(pending.close).toHaveBeenCalledOnce();
+  });
+
+  it('reconfigures the same decoder above three queued frames and resumes at a keyframe', () => {
+    const { renderer, decoder, frame, onError, onNeedKeyframe } = setupRenderer();
+    decoder.decodeQueueSize = 3;
+    renderer.pushFrame({ ...frame, frameId: 2, keyframe: false });
+    expect(decoder.reset).not.toHaveBeenCalled();
+    decoder.decodeQueueSize = 4;
+    renderer.pushFrame({ ...frame, frameId: 3, keyframe: false });
+    expect(decoder.reset).toHaveBeenCalledOnce();
+    expect(decoder.configure).toHaveBeenCalledTimes(2);
+    expect(decoder.configure).toHaveBeenLastCalledWith(decoder.configure.mock.calls[0][0]);
+    expect(decoder.reset.mock.invocationCallOrder[0]).toBeLessThan(decoder.configure.mock.invocationCallOrder[1]);
+    expect(onNeedKeyframe).toHaveBeenCalledOnce();
+    expect(decoder.decode).toHaveBeenCalledTimes(2);
+    renderer.pushFrame({ ...frame, frameId: 4 });
+    expect(decoder.decode).toHaveBeenCalledTimes(3);
+    expect(decoder.close).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    renderer.dispose();
+  });
+});
 
 describe('remote session controller lifecycle', () => {
   it('sends the key release on the open control channel before closing the connection', () => {
@@ -1465,7 +1658,8 @@ describe('mobile landscape remote layout & 1:1 relative cursor', () => {
     expect(mobileHtml).toContain('data-testid="mobile-mouse-right"');
     expect(mobileHtml).toContain('data-testid="mobile-mouse-middle"');
     expect(mobileHtml).toContain('data-testid="mobile-scroll-track"');
-    expect(mobileHtml).toContain('data-testid="mobile-virtual-cursor"');
+    const cursorTag = mobileHtml.match(/<[^>]*data-testid="mobile-virtual-cursor"[^>]*>/)?.[0];
+    expect(cursorTag).toContain('data-cursor-shape="default"');
     expect(mobileHtml).not.toContain('data-testid="right-click-mode-btn"');
 
     const desktopHtml = renderToStaticMarkup(

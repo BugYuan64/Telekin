@@ -8,7 +8,12 @@ export const MEDIA_FLAG_YUV444 = 0x02;
 export const MEDIA_FLAG_HDR10 = 0x04;
 
 const MEDIA_CODECS: readonly VideoCodec[] = ['h264', 'h265', 'av1'];
-const MAX_PENDING_FRAMES = 4;
+const MAX_PENDING_FRAMES = 6;
+export const PENDING_FRAME_TIMEOUT_MS = 150;
+
+function nowTimestampMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
 
 export interface DecodedMediaChunkHeader {
   codec: VideoCodec;
@@ -36,6 +41,7 @@ export interface AssembledMediaFrame {
 }
 
 interface PendingFrame {
+  createdAtMs: number;
   header: DecodedMediaChunkHeader;
   chunks: Map<number, Uint8Array>;
   byteLength: number;
@@ -90,7 +96,10 @@ export class MediaFrameAssembler {
   private latestCompletedFrameId: number | null = null;
 
   /** 接收单个分片，仅在帧完整时返回编码数据。 */
-  public pushChunk(input: ArrayBuffer | Uint8Array): AssembledMediaFrame | null {
+  public pushChunk(input: ArrayBuffer | Uint8Array, nowMs = nowTimestampMs()): AssembledMediaFrame | null {
+    for (const [id, entry] of this.pendingFrames) {
+      if (nowMs - entry.createdAtMs > PENDING_FRAME_TIMEOUT_MS) this.removePendingFrame(id);
+    }
     const parsed = parseMediaChunkHeader(input);
     if (!parsed) return null;
     const { header, payload } = parsed;
@@ -107,7 +116,7 @@ export class MediaFrameAssembler {
     }
     if (!pending) {
       if (this.pendingFrames.size >= MAX_PENDING_FRAMES) this.evictOldestFrame();
-      pending = { header, chunks: new Map(), byteLength: 0 };
+      pending = { createdAtMs: nowMs, header, chunks: new Map(), byteLength: 0 };
       this.pendingFrames.set(frameId, pending);
     }
 
