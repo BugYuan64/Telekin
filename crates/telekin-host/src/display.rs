@@ -11,6 +11,9 @@ use std::sync::{
 use serde::Serialize;
 use telekin_protocol::{MonitorInfo, PrivacyScreenMode};
 
+/// 单台主机允许挂载的虚拟显示器上限。
+pub const MAX_VIRTUAL_MONITORS: u32 = telekin_protocol::MAX_VIRTUAL_MONITORS;
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct VirtualDisplaySummary {
     pub driver_name: Option<String>,
@@ -93,6 +96,8 @@ impl Drop for DwmPrivacyScreen {
 pub struct DisplayTopologyManager {
     #[cfg(windows)]
     originals: BTreeMap<String, win::DisplayMode>,
+    #[cfg(windows)]
+    created_virtual_outputs: Vec<String>,
 }
 
 impl Default for DisplayTopologyManager {
@@ -106,6 +111,8 @@ impl DisplayTopologyManager {
         Self {
             #[cfg(windows)]
             originals: BTreeMap::new(),
+            #[cfg(windows)]
+            created_virtual_outputs: Vec::new(),
         }
     }
 
@@ -115,6 +122,104 @@ impl DisplayTopologyManager {
         return win::probe_virtual_display();
         #[cfg(not(windows))]
         VirtualDisplaySummary::default()
+    }
+
+    /// 创建并挂载新的虚拟显示器，在会话断开时由 `restore_all` 自动卸载恢复。
+    pub fn create_virtual_display(
+        &mut self,
+        monitors: &[MonitorInfo],
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> Result<String, String> {
+        validate_display_mode(width, height, refresh_hz)?;
+        let summary = Self::probe_virtual_display();
+        if summary.driver_name.is_none() {
+            return Err(
+                "未检测到 IddCx 虚拟屏驱动（如 Telekin Virtual Display / Parsec VDD），安装后即可创建虚拟屏；当前仍支持物理屏分辨率切换与断开自动恢复"
+                    .into(),
+            );
+        }
+        validate_virtual_monitor_limit(summary.virtual_monitor_count)?;
+
+        #[cfg(windows)]
+        {
+            let Some(device_name) = win::find_unattached_virtual_output() else {
+                return Ok(
+                    "已检测到的虚拟显示器输出均已启用，可直接通过分辨率/刷新率模式切换调整当前虚拟屏"
+                        .into(),
+                );
+            };
+            let pos_x = monitors
+                .iter()
+                .map(|m| m.left.saturating_add(m.width as i32))
+                .max()
+                .unwrap_or(0);
+            let pos_y = monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| monitors.first())
+                .map(|m| m.top)
+                .unwrap_or(0);
+            win::attach_virtual_output(
+                &device_name,
+                pos_x,
+                pos_y,
+                win::DisplayMode {
+                    width,
+                    height,
+                    refresh_hz,
+                },
+            )?;
+            if !self
+                .created_virtual_outputs
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&device_name))
+            {
+                self.created_virtual_outputs.push(device_name.clone());
+            }
+            Ok(format!(
+                "已创建虚拟显示器 {device_name}（{width}×{height} @ {refresh_hz} Hz）"
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = monitors;
+            Err("虚拟显示器管理仅在 Windows 上可用".into())
+        }
+    }
+
+    /// 移除并卸载指定的虚拟显示器（保护唯一屏幕与物理屏幕不被误删）。
+    pub fn remove_virtual_display(
+        &mut self,
+        monitors: &[MonitorInfo],
+        monitor_index: u32,
+    ) -> Result<String, String> {
+        if monitors.len() <= 1 {
+            return Err("当前远程连接仅有该虚拟屏，无法删除".into());
+        }
+        let target = monitors
+            .iter()
+            .find(|monitor| monitor.index == monitor_index)
+            .ok_or_else(|| "找不到指定的显示器".to_string())?;
+
+        #[cfg(windows)]
+        {
+            let Some(device_name) = win::resolve_virtual_monitor_device(&target.name) else {
+                return Err("该显示器为物理屏幕，仅支持删除虚拟显示器".into());
+            };
+            win::detach_display(&device_name)?;
+            self.created_virtual_outputs
+                .retain(|existing| !existing.eq_ignore_ascii_case(&device_name));
+            self.originals
+                .retain(|existing, _| !existing.eq_ignore_ascii_case(&device_name));
+            Ok(format!("已移除虚拟显示器 {device_name}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            Err("虚拟显示器管理仅在 Windows 上可用".into())
+        }
     }
 
     /// 通过采集枚举使用的 GDI 设备名定位显示器，首次成功切换时记录原始模式。
@@ -151,11 +256,26 @@ impl DisplayTopologyManager {
         }
     }
 
-    /// 尝试恢复全部显示器，保留失败项供显式重试或 Drop 重试。
+    /// 尝试卸载本会话创建的虚拟屏并恢复全部显示器原始模式，保留失败项供显式重试或 Drop 重试。
     pub fn restore_all(&mut self) -> Result<String, String> {
         #[cfg(windows)]
         {
             let mut failures = Vec::new();
+            let mut remaining_created = Vec::new();
+            for output in self.created_virtual_outputs.drain(..) {
+                match win::detach_display(&output) {
+                    Ok(()) => {
+                        self.originals
+                            .retain(|existing, _| !existing.eq_ignore_ascii_case(&output));
+                    }
+                    Err(error) => {
+                        failures.push(error);
+                        remaining_created.push(output);
+                    }
+                }
+            }
+            self.created_virtual_outputs = remaining_created;
+
             self.originals
                 .retain(|name, mode| match win::apply_mode(name, *mode) {
                     Ok(()) => false,
@@ -199,6 +319,34 @@ pub fn is_virtual_adapter_description(desc: &str) -> bool {
     .any(|name| desc.contains(name))
 }
 
+/// 校验当前虚拟显示器数量是否已达上限。
+pub fn validate_virtual_monitor_limit(virtual_monitor_count: u32) -> Result<(), String> {
+    if virtual_monitor_count >= MAX_VIRTUAL_MONITORS {
+        return Err(format!(
+            "屏幕数量已达上限（最多 {MAX_VIRTUAL_MONITORS} 块虚拟屏）"
+        ));
+    }
+    Ok(())
+}
+
+/// 调整 Windows 原生窗口透明度（用于 Tauri 悬浮小窗，自动裁剪至 `0.35..=1.0`）。
+pub fn set_window_opacity(hwnd: isize, opacity: f64) -> Result<(), String> {
+    let clamped = if opacity.is_finite() {
+        opacity.clamp(0.35, 1.0)
+    } else {
+        1.0
+    };
+    #[cfg(windows)]
+    {
+        win::set_window_opacity(hwnd, clamped)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, clamped);
+        Ok(())
+    }
+}
+
 /// 校验分辨率范围、像素对齐和刷新率范围。
 fn validate_display_mode(width: u32, height: u32, refresh_hz: u32) -> Result<(), String> {
     if !(640..=7680).contains(&width) || !(480..=4320).contains(&height) {
@@ -215,16 +363,18 @@ fn validate_display_mode(width: u32, height: u32, refresh_hz: u32) -> Result<(),
 
 #[cfg(windows)]
 mod win {
+    use std::ffi::c_void;
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{SyncSender, sync_channel};
     use std::thread::{self, JoinHandle};
 
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINTL, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BLACK_BRUSH, CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
+        BLACK_BRUSH, CDS_FULLSCREEN, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY,
+        ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
         DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-        DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
-        GetStockObject, HBRUSH,
+        DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+        EnumDisplaySettingsW, GetStockObject, HBRUSH,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -257,15 +407,20 @@ mod win {
         String::from_utf16_lossy(&wide[..end])
     }
 
+    fn is_virtual_adapter(adapter: &DISPLAY_DEVICEW) -> bool {
+        let description = device_string(&adapter.DeviceString);
+        let id = device_string(&adapter.DeviceID);
+        is_virtual_adapter_description(&description)
+            || is_virtual_adapter_description(&id)
+            || id.to_ascii_lowercase().starts_with(r"root\display")
+    }
+
     pub(super) fn probe_virtual_display() -> VirtualDisplaySummary {
         let mut summary = VirtualDisplaySummary::default();
         for adapter in adapters() {
-            let description = device_string(&adapter.DeviceString);
-            let id = device_string(&adapter.DeviceID);
-            if is_virtual_adapter_description(&description)
-                || is_virtual_adapter_description(&id)
-                || id.to_ascii_lowercase().starts_with(r"root\display")
-            {
+            if is_virtual_adapter(&adapter) {
+                let description = device_string(&adapter.DeviceString);
+                let id = device_string(&adapter.DeviceID);
                 summary.driver_name.get_or_insert({
                     if description.is_empty() {
                         id
@@ -279,6 +434,118 @@ mod win {
             }
         }
         summary
+    }
+
+    pub(super) fn find_unattached_virtual_output() -> Option<String> {
+        adapters()
+            .find(|adapter| {
+                is_virtual_adapter(adapter)
+                    && (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0
+            })
+            .map(|adapter| device_string(&adapter.DeviceName))
+            .filter(|name| !name.is_empty())
+    }
+
+    pub(super) fn resolve_virtual_monitor_device(name: &str) -> Option<String> {
+        adapters()
+            .find(|adapter| {
+                is_virtual_adapter(adapter)
+                    && device_string(&adapter.DeviceName).eq_ignore_ascii_case(name)
+            })
+            .map(|adapter| device_string(&adapter.DeviceName))
+    }
+
+    pub(super) fn attach_virtual_output(
+        name: &str,
+        pos_x: i32,
+        pos_y: i32,
+        mode: DisplayMode,
+    ) -> Result<(), String> {
+        let device: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut settings = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            dmFields: DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+            dmPelsWidth: mode.width,
+            dmPelsHeight: mode.height,
+            dmDisplayFrequency: mode.refresh_hz,
+            ..Default::default()
+        };
+        settings.Anonymous1.Anonymous2.dmPosition = POINTL { x: pos_x, y: pos_y };
+
+        let staged = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(device.as_ptr()),
+                Some(&settings),
+                None,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            )
+        };
+        if staged != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!(
+                "挂载虚拟显示器 {name}（{}×{} @ {} Hz）失败（Windows 显示状态码 {}）",
+                mode.width, mode.height, mode.refresh_hz, staged.0
+            ));
+        }
+
+        let committed = unsafe { ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None) };
+        if committed != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!(
+                "提交虚拟显示器 {name} 拓扑变更失败（Windows 显示状态码 {}）",
+                committed.0
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn detach_display(name: &str) -> Result<(), String> {
+        let device: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut settings = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION,
+            dmPelsWidth: 0,
+            dmPelsHeight: 0,
+            ..Default::default()
+        };
+        settings.Anonymous1.Anonymous2.dmPosition = POINTL { x: 0, y: 0 };
+
+        let result = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(device.as_ptr()),
+                Some(&settings),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if result != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!(
+                "卸载虚拟显示器 {name} 失败（Windows 显示状态码 {}）",
+                result.0
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_window_opacity(hwnd: isize, clamped_opacity: f64) -> Result<(), String> {
+        if hwnd == 0 {
+            return Err("无效的窗口句柄".into());
+        }
+        let hwnd = HWND(hwnd as *mut c_void);
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+        let layered_style = ex_style | WS_EX_LAYERED.0 as i32;
+        if layered_style != ex_style {
+            unsafe {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, layered_style);
+            }
+        }
+        let alpha = if clamped_opacity >= 0.995 {
+            255u8
+        } else {
+            (clamped_opacity * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) }
+            .map_err(|error| format!("设置窗口透明度失败（{error}）"))
     }
 
     pub(super) fn current_mode(name: &str) -> Result<(String, DisplayMode), String> {
@@ -581,7 +848,24 @@ mod win {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_virtual_adapter_description, validate_display_mode};
+    use telekin_protocol::MonitorInfo;
+
+    use super::{
+        DisplayTopologyManager, MAX_VIRTUAL_MONITORS, is_virtual_adapter_description,
+        validate_display_mode, validate_virtual_monitor_limit,
+    };
+
+    fn sample_monitor(index: u32, name: &str, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            index,
+            name: name.to_string(),
+            width: 1920,
+            height: 1080,
+            left: (index as i32) * 1920,
+            top: 0,
+            primary,
+        }
+    }
 
     #[test]
     fn identifies_virtual_adapters_case_insensitively() {
@@ -626,5 +910,59 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn validates_virtual_monitor_limit() {
+        for count in 0..MAX_VIRTUAL_MONITORS {
+            assert!(validate_virtual_monitor_limit(count).is_ok());
+        }
+        let err = validate_virtual_monitor_limit(MAX_VIRTUAL_MONITORS).unwrap_err();
+        assert_eq!(err, "屏幕数量已达上限（最多 4 块虚拟屏）");
+        assert!(validate_virtual_monitor_limit(MAX_VIRTUAL_MONITORS + 1).is_err());
+    }
+
+    #[test]
+    fn remove_virtual_display_guards_sole_screen_and_missing_monitor() {
+        let mut manager = DisplayTopologyManager::new();
+        let single = vec![sample_monitor(0, r"\\.\DISPLAY1", true)];
+        let err = manager.remove_virtual_display(&single, 0).unwrap_err();
+        assert_eq!(err, "当前远程连接仅有该虚拟屏，无法删除");
+
+        let empty: Vec<MonitorInfo> = Vec::new();
+        assert_eq!(
+            manager.remove_virtual_display(&empty, 0).unwrap_err(),
+            "当前远程连接仅有该虚拟屏，无法删除"
+        );
+
+        let dual = vec![
+            sample_monitor(0, r"\\.\DISPLAY1", true),
+            sample_monitor(1, r"\\.\DISPLAY2", false),
+        ];
+        assert_eq!(
+            manager.remove_virtual_display(&dual, 99).unwrap_err(),
+            "找不到指定的显示器"
+        );
+    }
+
+    #[test]
+    fn create_virtual_display_rejects_invalid_dimensions_before_driver_probe() {
+        let mut manager = DisplayTopologyManager::new();
+        let monitors = vec![sample_monitor(0, r"\\.\DISPLAY1", true)];
+        assert!(
+            manager
+                .create_virtual_display(&monitors, 320, 240, 60)
+                .is_err()
+        );
+        assert!(
+            manager
+                .create_virtual_display(&monitors, 1921, 1080, 60)
+                .is_err()
+        );
+        assert!(
+            manager
+                .create_virtual_display(&monitors, 1920, 1080, 10)
+                .is_err()
+        );
     }
 }

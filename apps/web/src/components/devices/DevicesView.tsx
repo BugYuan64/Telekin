@@ -1,13 +1,17 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, Info, Lock, Plus, RefreshCw, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, Copy, Info, Lock, Plus, RefreshCw, ShieldAlert, Star, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 import type { LocalHostEnvInfo, LocalHostStatusSnapshot } from '../../desktop/tauriBridge';
 import {
   createDefaultLocalHostSettings,
+  loadFavoriteHostIds,
+  loadRecentHostIds,
+  saveFavoriteHostIds,
   type ClientDeviceSummary,
   type DeviceKind,
   type DeviceOs,
+  type HostSecurityPrefs,
   type HostSummary,
   type LocalHostSettings,
   type UserProfile,
@@ -40,7 +44,9 @@ export interface DevicesViewProps {
   localHostBusy?: React.ComponentProps<typeof LocalHostPanel>['busy'];
   localHostError?: string | null;
   localHostSettings?: LocalHostSettings;
+  hostSecurityPrefs?: HostSecurityPrefs;
   onChangeLocalHostSettings?: (settings: LocalHostSettings) => void;
+  onChangeHostSecurityPrefs?: (prefs: HostSecurityPrefs) => void;
   onToggleMinimizeToTray?: (checked: boolean) => void;
   onStartLocalHost?: () => void;
   onStopLocalHost?: () => void;
@@ -166,14 +172,28 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   accountActiveHostId, pendingSwitchHostId, signalingConnected, isConnecting, errorMessage,
   onRefresh, onConnect, onCancelSwitch, onEnterSession, onDisconnectActive, onUnbind,
   canHostDesktop, localHostEnv, localHostStatus, localHostBusy, localHostError, localHostSettings,
-  onChangeLocalHostSettings, onToggleMinimizeToTray, onStartLocalHost, onStopLocalHost, onReprobeLocalHost,
+  hostSecurityPrefs, onChangeLocalHostSettings, onChangeHostSecurityPrefs, onToggleMinimizeToTray,
+  onStartLocalHost, onStopLocalHost, onReprobeLocalHost,
 }) => {
   const [showBindGuide, setShowBindGuide] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | null>(null);
+  const [favoriteHostIds, setFavoriteHostIds] = useState<string[]>(() => loadFavoriteHostIds());
   const copyAttempt = useRef(0);
   const copyFeedbackTimer = useRef<number | null>(null);
   const [selection, setSelection] = useState<DeviceSelection | null>(null);
   const bindGuideId = useId();
+  const recentHostIds = loadRecentHostIds();
+  const favoriteSet = new Set(favoriteHostIds);
+
+  const toggleFavoriteHost = (hostId: string) => {
+    setFavoriteHostIds((current) => {
+      const next = current.includes(hostId)
+        ? current.filter((id) => id !== hostId)
+        : [hostId, ...current];
+      saveFavoriteHostIds(next);
+      return next;
+    });
+  };
 
   useEffect(() => () => {
     copyAttempt.current += 1;
@@ -250,9 +270,24 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     const canConnect = host.online && !controlled && !occupied;
     const connect = () => onConnect(id, false);
     const connectDisabled = !signalingConnected || isConnecting;
-    let actions: React.ReactNode;
+    const isFavorite = favoriteSet.has(id);
+    const favoriteButton = (
+      <button
+        type="button"
+        className="device-favorite-btn"
+        data-favorited={isFavorite ? 'true' : 'false'}
+        aria-pressed={isFavorite}
+        aria-label={isFavorite ? copy.favoriteRemoveAria(host.display_name) : copy.favoriteAddAria(host.display_name)}
+        title={isFavorite ? copy.favoriteRemoveAria(host.display_name) : copy.favoriteAddAria(host.display_name)}
+        data-testid={`favorite-host-${id}`}
+        onClick={() => toggleFavoriteHost(id)}
+      >
+        <Star size={16} fill={isFavorite ? 'currentColor' : 'none'} aria-hidden="true" />
+      </button>
+    );
+    let primaryAction: React.ReactNode;
     if (controlled) {
-      actions = (
+      primaryAction = (
         <>
           <button type="button" className="btn btn-sm btn-primary" onClick={onEnterSession} data-testid={`enter-host-${id}`}>
             {copy.enterViewportAction}
@@ -263,16 +298,22 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </>
       );
     } else if (occupied) {
-      actions = <span className="pill" title={copy.occupiedButton} data-testid={`occupied-host-${id}`}><Lock size={13} aria-hidden="true" />{copy.occupiedShort}</span>;
+      primaryAction = <span className="pill" title={copy.occupiedButton} data-testid={`occupied-host-${id}`}><Lock size={13} aria-hidden="true" />{copy.occupiedShort}</span>;
     } else if (canConnect) {
-      actions = (
+      primaryAction = (
         <button type="button" className="btn btn-sm btn-primary" onClick={connect} disabled={connectDisabled} data-testid={`connect-host-${id}`}>
           {isConnecting ? copy.connectingAction : copy.connectAction}
         </button>
       );
     }
+    const actions = (
+      <>
+        {favoriteButton}
+        {primaryAction}
+      </>
+    );
     return {
-      key: `host-${id}`, online: host.online, current: false,
+      key: `host-${id}`, online: host.online, current: false, favorite: isFavorite,
       row: <DeviceRow id={id} type="host" name={host.display_name} os="windows" kind="desktop"
         online={host.online} current={false} status={hostRowStatus(host.online, controlled, occupied)}
         onInfo={() => setSelection({ type: 'host', id })} onConnect={canConnect && !connectDisabled ? connect : undefined} actions={actions} />,
@@ -282,7 +323,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   if (effectiveLocalId) {
     const openLocal = () => setSelection({ type: 'local' });
     computers.unshift({
-      key: 'local', online: localOnline, current: true,
+      key: 'local', online: localOnline, current: true, favorite: false,
       row: <DeviceRow id={effectiveLocalId} type="host" name={localName} os="windows" kind="desktop"
         online={localOnline || localConnecting} current status={localRowStatus} onInfo={openLocal}
         actions={<button type="button" className="pill device-local-action" data-tone={localRowStatus.tone}
@@ -291,9 +332,16 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   }
   for (const device of desktopClients) {
     computers.push({ key: `client-${device.device_id}`, online: device.online,
-      current: device.device_id === currentDeviceId, row: renderClient(device) });
+      current: device.device_id === currentDeviceId, favorite: false, row: renderClient(device) });
   }
-  computers.sort((a, b) => Number(b.online) - Number(a.online) || Number(b.current) - Number(a.current));
+  computers.sort((a, b) =>
+    Number(b.online) - Number(a.online)
+    || Number(b.current) - Number(a.current)
+    || Number(b.favorite) - Number(a.favorite));
+
+  const recentHosts = recentHostIds
+    .map((id) => hostById.get(id))
+    .filter((host): host is HostSummary => Boolean(host && host.host_id !== effectiveLocalId));
 
   const selectedHost = selection?.type === 'host' ? hostById.get(selection.id) : undefined;
   const selectedClient = selection?.type === 'client' ? clientById.get(selection.id) : undefined;
@@ -324,6 +372,34 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </button>
         </div>
       </header>
+
+      {localHostStatus?.lifecycle === 'controlling' && (
+        <div
+          className="alert-banner host-controlled-banner devices-alert"
+          role="status"
+          data-testid="host-being-controlled-banner"
+        >
+          <span className="host-controlled-banner-text">
+            <ShieldAlert size={16} aria-hidden="true" />
+            <strong>
+              {COPY.localHost.beingControlledBanner(
+                localHostStatus.active_client_name || copy.otherControllerFallback,
+              )}
+            </strong>
+          </span>
+          {onStopLocalHost && (
+            <button
+              type="button"
+              className="btn btn-sm btn-danger"
+              disabled={localHostBusy === 'stopping'}
+              onClick={onStopLocalHost}
+              data-testid="host-controlled-disconnect-btn"
+            >
+              {COPY.localHost.disconnectControllerBtn}
+            </button>
+          )}
+        </div>
+      )}
 
       {errorMessage && <div className="alert-banner devices-alert" data-tone="danger" role="alert" data-testid="devices-error-banner">{errorMessage}</div>}
       {canHostDesktop && (localError || missingFfmpeg) && (
@@ -363,6 +439,39 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </section>
       )}
 
+      {recentHosts.length > 0 && (
+        <section className="recent-hosts-strip" aria-label={copy.recentQuickLaunch} data-testid="recent-hosts-strip">
+          <span className="recent-hosts-label">
+            <Clock size={14} aria-hidden="true" />
+            <span>{copy.recentQuickLaunch}</span>
+          </span>
+          <div className="recent-hosts-chips">
+            {recentHosts.map((host) => {
+              const controlled = selfControllingHostId === host.host_id;
+              const occupied = host.active_session && !controlled;
+              const canQuickConnect = host.online && !controlled && !occupied && signalingConnected && !isConnecting;
+              return (
+                <button
+                  key={host.host_id}
+                  type="button"
+                  className="btn btn-sm recent-host-chip"
+                  disabled={!controlled && !canQuickConnect}
+                  data-testid={`recent-host-${host.host_id}`}
+                  onClick={() => (controlled ? onEnterSession() : onConnect(host.host_id, false))}
+                >
+                  <span
+                    className="status-dot"
+                    data-tone={controlled ? 'accent' : host.online ? 'ok' : undefined}
+                    aria-hidden="true"
+                  />
+                  <span>{host.display_name}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       <DeviceGroup title={copy.groupComputers} count={computers.length} empty={copy.emptyComputers}>
         {computers.map(({ key, row }) => <React.Fragment key={key}>{row}</React.Fragment>)}
       </DeviceGroup>
@@ -373,10 +482,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       {selectedName !== undefined && (
         <DeviceDrawer name={selectedName} onClose={closeDrawer}>
           {selectedLocal && (
-            <LocalHostPanel embedded env={localHostEnv} status={localHostStatus} busy={localHostBusy}
-              errorMessage={localHostError} settings={localHostSettings ?? createDefaultLocalHostSettings()}
-              onChangeSettings={onChangeLocalHostSettings} onToggleMinimizeToTray={onToggleMinimizeToTray}
-              onStart={onStartLocalHost} onStop={onStopLocalHost} onReprobe={onReprobeLocalHost} />
+            <LocalHostPanel
+              embedded
+              env={localHostEnv}
+              status={localHostStatus}
+              busy={localHostBusy}
+              errorMessage={localHostError}
+              settings={localHostSettings ?? createDefaultLocalHostSettings()}
+              securityPrefs={hostSecurityPrefs}
+              onChangeSettings={onChangeLocalHostSettings}
+              onChangeSecurityPrefs={onChangeHostSecurityPrefs}
+              onToggleMinimizeToTray={onToggleMinimizeToTray}
+              onStart={onStartLocalHost}
+              onStop={onStopLocalHost}
+              onReprobe={onReprobeLocalHost}
+            />
           )}
           {selectedHost && (
             <>

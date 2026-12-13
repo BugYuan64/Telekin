@@ -1,11 +1,35 @@
 /** Displays remote session telemetry and dispatches toolbar actions to the viewport. */
 
 import { useEffect, useState } from 'react';
-import { Bot, ChevronDown, ChevronUp, Clipboard, Crosshair, Eye, EyeOff, Keyboard, KeyRound, Maximize2, Minimize2,
-  Minus, MousePointer2, PhoneOff, Plus, RefreshCw, Sliders, Volume2, VolumeX } from 'lucide-react';
+import {
+  Bot,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Clipboard,
+  Crosshair,
+  Eye,
+  EyeOff,
+  FolderUp,
+  Keyboard,
+  KeyRound,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Monitor,
+  MousePointer2,
+  PhoneOff,
+  PictureInPicture2,
+  Plus,
+  RefreshCw,
+  Sliders,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { HostSummary, MediaTransportMode } from '../../protocol/messages';
+import type { HostSummary, MediaTransportMode, MouseMode } from '../../protocol/messages';
 import type { ConnectionStats } from '../../rtc/remoteSession';
 import type { RemoteDrawer } from './RemoteDrawers';
 import { QUALITY_PRESETS, type QualityPreset, type QualityPresetId, type ViewScaleMode } from './RemoteInputMath';
@@ -25,14 +49,27 @@ const SCALE_OPTIONS: ReadonlyArray<{ mode: ViewScaleMode; label: string }> = [
   { mode: 'native', label: COPY.remote.viewScaleNative },
 ];
 
+const MOUSE_MODE_OPTIONS: ReadonlyArray<{
+  mode: MouseMode;
+  shortLabel: string;
+  label: string;
+  desc: string;
+  Icon: typeof MousePointer2;
+}> = [
+  { mode: 'smart', shortLabel: '智能', label: COPY.remote.mouseModeSmart, desc: COPY.remote.mouseModeSmartDesc, Icon: MousePointer2 },
+  { mode: 'game', shortLabel: '游戏', label: COPY.remote.mouseModeGame, desc: COPY.remote.mouseModeGameDesc, Icon: Crosshair },
+  { mode: 'emulated', shortLabel: '仿真', label: COPY.remote.mouseModeEmulated, desc: COPY.remote.mouseModeEmulatedDesc, Icon: Monitor },
+];
+
 const DRAWER_OPTIONS = [
   { drawer: 'clipboard', label: COPY.remote.clipboardTitle, Icon: Clipboard },
   { drawer: 'quality', label: COPY.remote.qualityTitle, Icon: Sliders },
   { drawer: 'shortcuts', label: COPY.remote.shortcutsTitle, Icon: KeyRound },
+  { drawer: 'files', label: COPY.remote.fileTransferTitle, Icon: FolderUp },
   { drawer: 'agent', label: COPY.remote.agent.title, Icon: Bot },
 ] as const;
 
-interface RemoteFloatingHudProps {
+export interface RemoteFloatingHudProps {
   host: HostSummary | null;
   sessionState: keyof typeof COPY.sessionState;
   stats: ConnectionStats | null;
@@ -43,7 +80,10 @@ interface RemoteFloatingHudProps {
   isFullscreen: boolean;
   compactCollapsible?: boolean;
   defaultCollapsed?: boolean;
+  collapsed?: boolean;
   isPointerLocked: boolean;
+  mouseMode?: MouseMode;
+  onMouseModeChange?: (mode: MouseMode) => void;
   audioMuted: boolean;
   privacyScreenActive?: boolean;
   transportMode?: MediaTransportMode;
@@ -51,15 +91,20 @@ interface RemoteFloatingHudProps {
   imeActive?: boolean;
   onImeToggle?: () => void;
   drawerTab: RemoteDrawer | 'none';
+  activeFileTransferCount?: number;
   adaptiveDegraded?: boolean;
   fullscreenEdgeReveal?: boolean;
+  miniWindowActive?: boolean;
+  onMiniWindowToggle?: () => void;
   onCollapsedChange?: (collapsed: boolean) => void;
   onMonitorSelect: (index: number) => void;
+  onPrevMonitor?: () => void;
+  onNextMonitor?: () => void;
   onPresetSelect: (preset: QualityPreset) => void;
   onScaleModeChange: (mode: ViewScaleMode) => void;
   onZoomChange: (zoom: number) => void;
   onZoomStep?: (delta: number) => void;
-  onPointerLockToggle: () => void;
+  onPointerLockToggle?: () => void;
   onAudioToggle: () => void;
   onPrivacyToggle?: () => void;
   onDrawerToggle: (drawer: RemoteDrawer) => void;
@@ -68,24 +113,68 @@ interface RemoteFloatingHudProps {
   onDisconnect: () => void;
 }
 
-/** Keeps the toolbar accessible through a center capsule in fullscreen and compact layouts. */
+/** Keeps the toolbar accessible through a sleek 32px translucent capsule when collapsed. */
 export function RemoteFloatingHud({
-  host, sessionState, stats, monitorIndex, activePreset, viewScaleMode, zoom, isFullscreen,
-  isPointerLocked, audioMuted, drawerTab, onMonitorSelect, onPresetSelect, onScaleModeChange,
-  onZoomChange, onPointerLockToggle, onAudioToggle, onDrawerToggle, onRequestKeyframe,
-  onFullscreenToggle, onDisconnect, adaptiveDegraded, fullscreenEdgeReveal, onCollapsedChange,
-  privacyScreenActive = false, transportMode, onPrivacyToggle, webCodecsFps, imeActive = false, onImeToggle,
-  compactCollapsible = false, defaultCollapsed = false, onZoomStep,
+  host,
+  sessionState,
+  stats,
+  monitorIndex,
+  activePreset,
+  viewScaleMode,
+  zoom,
+  isFullscreen,
+  isPointerLocked,
+  mouseMode,
+  onMouseModeChange,
+  audioMuted,
+  drawerTab,
+  activeFileTransferCount = 0,
+  onMonitorSelect,
+  onPrevMonitor,
+  onNextMonitor,
+  onPresetSelect,
+  onScaleModeChange,
+  onZoomChange,
+  onPointerLockToggle,
+  onAudioToggle,
+  onDrawerToggle,
+  onRequestKeyframe,
+  onFullscreenToggle,
+  onDisconnect,
+  adaptiveDegraded,
+  fullscreenEdgeReveal = true,
+  miniWindowActive = false,
+  onMiniWindowToggle,
+  collapsed: controlledCollapsed,
+  onCollapsedChange,
+  privacyScreenActive = false,
+  transportMode,
+  onPrivacyToggle,
+  webCodecsFps,
+  imeActive = false,
+  onImeToggle,
+  compactCollapsible = false,
+  defaultCollapsed = false,
+  onZoomStep,
 }: RemoteFloatingHudProps) {
-  const canCollapse = isFullscreen || compactCollapsible;
-  const [collapsed, setCollapsed] = useState(canCollapse && defaultCollapsed);
-  const isCollapsed = canCollapse && collapsed;
+  const isControlled = controlledCollapsed !== undefined;
+  const [internalCollapsed, setInternalCollapsed] = useState(Boolean(defaultCollapsed));
+  const isCollapsed = isControlled ? controlledCollapsed : internalCollapsed;
+
   useEffect(() => {
-    if (!canCollapse || defaultCollapsed) setCollapsed(canCollapse && defaultCollapsed);
-  }, [canCollapse, defaultCollapsed]);
-  useEffect(() => {
-    onCollapsedChange?.(isCollapsed);
-  }, [isCollapsed, onCollapsedChange]);
+    if (!isControlled && defaultCollapsed) {
+      setInternalCollapsed(true);
+    }
+  }, [defaultCollapsed, isControlled]);
+
+  const setCollapsed = (next: boolean) => {
+    if (!isControlled) setInternalCollapsed(next);
+    onCollapsedChange?.(next);
+  };
+
+  const activeMouseMode: MouseMode = mouseMode ?? (isPointerLocked ? 'game' : 'smart');
+  const activeMouseOption = MOUSE_MODE_OPTIONS.find((item) => item.mode === activeMouseMode) ?? MOUSE_MODE_OPTIONS[0];
+  const ActiveMouseIcon = activeMouseOption.Icon;
 
   const icePath = stats?.icePath ?? 'unknown';
   const iceTone = icePath === 'relay' ? 'warn' : icePath === 'unknown' ? 'accent' : 'ok';
@@ -93,13 +182,38 @@ export function RemoteFloatingHud({
     ? webCodecsFps || Math.round(stats?.hostTelemetry?.encode_fps ?? 0)
     : stats?.videoFps ?? 0;
   const audioLabel = audioMuted ? COPY.remote.audioOff : COPY.remote.audioOn;
-  const pointerLabel = isPointerLocked ? COPY.remote.pointerLockActive : COPY.remote.pointerLockEnter;
-
   const privacyLabel = privacyScreenActive ? COPY.remote.privacyScreenOn : COPY.remote.privacyScreenOff;
+  const canCollapse = isFullscreen || compactCollapsible || isControlled || true;
 
   const stepZoom = (delta: number) => {
     if (onZoomStep) onZoomStep(delta);
     else onZoomChange(zoom + delta);
+  };
+
+  const selectMouseMode = (mode: MouseMode) => {
+    if (onMouseModeChange) {
+      onMouseModeChange(mode);
+      return;
+    }
+    if (mode === 'game' || isPointerLocked) {
+      onPointerLockToggle?.();
+    }
+  };
+
+  const cycleMonitor = (delta: -1 | 1) => {
+    if (delta < 0 && onPrevMonitor) {
+      onPrevMonitor();
+      return;
+    }
+    if (delta > 0 && onNextMonitor) {
+      onNextMonitor();
+      return;
+    }
+    const monitors = host?.monitors ?? [];
+    if (monitors.length <= 1) return;
+    const currentPos = Math.max(0, monitors.findIndex((m) => m.index === monitorIndex));
+    const nextPos = (currentPos + delta + monitors.length) % monitors.length;
+    onMonitorSelect(monitors[nextPos].index);
   };
 
   return (
@@ -116,22 +230,28 @@ export function RemoteFloatingHud({
         data-collapsed={isCollapsed}
         style={!isFullscreen && isCollapsed ? { alignSelf: 'center', padding: 0, borderRadius: 999 } : undefined}
       >
-        {canCollapse && (
+        {isCollapsed ? (
           <button
             type="button"
-            className="btn btn-sm"
-            style={{ display: 'flex', margin: '0 auto' }}
-            aria-expanded={!isCollapsed}
+            className="hud-collapsed-capsule"
+            data-testid="hud-collapsed-capsule"
+            aria-expanded={false}
+            aria-label={COPY.remote.hudExpand}
+            title={COPY.remote.hudExpand}
+            onMouseEnter={() => { if (!isPointerLocked) setCollapsed(false); }}
             onClick={() => {
-              if (isPointerLocked) onPointerLockToggle();
-              setCollapsed((current) => !current);
+              if (isPointerLocked) selectMouseMode('smart');
+              setCollapsed(false);
             }}
           >
-            {isCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
-            {isCollapsed ? COPY.remote.hudExpand : COPY.remote.hudCollapse}
+            <span className="status-dot" data-tone={sessionState === 'connected' ? 'ok' : 'warn'} aria-hidden="true" />
+            <span className="mono">
+              {stats?.rttMs != null ? `${stats.rttMs}ms` : '--ms'} · {displayFps} FPS
+            </span>
+            <ActiveMouseIcon size={13} aria-hidden="true" />
+            <ChevronDown size={14} aria-hidden="true" />
           </button>
-        )}
-        {!isCollapsed && (
+        ) : (
           <div className="remote-toolbar" style={{ maxHeight: isFullscreen ? '45dvh' : '32dvh', overflowY: 'auto' }}>
             <div className="remote-toolbar-group">
               <strong>{host?.display_name ?? host?.host_id ?? COPY.remote.pageTitle}</strong>
@@ -167,20 +287,42 @@ export function RemoteFloatingHud({
 
             <div className="remote-toolbar-group">
               {host && host.monitors.length > 1 && (
-                <div className="segmented" role="group" aria-label={COPY.remote.monitorLabel} style={{ flexWrap: 'wrap' }}>
-                  {host.monitors.map((monitor) => (
-                    <button
-                      key={monitor.index}
-                      type="button"
-                      className="segmented-btn"
-                      data-selected={monitorIndex === monitor.index}
-                      aria-pressed={monitorIndex === monitor.index}
-                      title={`${monitor.name} (${monitor.width}×${monitor.height})`}
-                      onClick={() => onMonitorSelect(monitor.index)}
-                    >
-                      {COPY.remote.monitorQuickPrefix}{monitor.index + 1}
-                    </button>
-                  ))}
+                <div className="remote-toolbar-group">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title={COPY.remote.prevMonitor}
+                    aria-label={COPY.remote.prevMonitor}
+                    data-testid="hud-prev-monitor-btn"
+                    onClick={() => cycleMonitor(-1)}
+                  >
+                    <ChevronLeft size={14} aria-hidden="true" />
+                  </button>
+                  <div className="segmented" role="group" aria-label={COPY.remote.monitorLabel} style={{ flexWrap: 'wrap' }}>
+                    {host.monitors.map((monitor) => (
+                      <button
+                        key={monitor.index}
+                        type="button"
+                        className="segmented-btn"
+                        data-selected={monitorIndex === monitor.index}
+                        aria-pressed={monitorIndex === monitor.index}
+                        title={`${monitor.name} (${monitor.width}×${monitor.height})`}
+                        onClick={() => onMonitorSelect(monitor.index)}
+                      >
+                        {COPY.remote.monitorQuickPrefix}{monitor.index + 1}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title={COPY.remote.nextMonitor}
+                    aria-label={COPY.remote.nextMonitor}
+                    data-testid="hud-next-monitor-btn"
+                    onClick={() => cycleMonitor(1)}
+                  >
+                    <ChevronRight size={14} aria-hidden="true" />
+                  </button>
                 </div>
               )}
               <div className="segmented" role="group" aria-label={COPY.remote.presetGroupAria} style={{ flexWrap: 'wrap' }}>
@@ -214,27 +356,59 @@ export function RemoteFloatingHud({
                 ))}
               </div>
               <div className="remote-toolbar-group">
-                <button type="button" className="btn btn-sm" title={COPY.remote.zoomOut} aria-label={COPY.remote.zoomOut}
-                  disabled={zoom <= 1} onClick={() => stepZoom(-0.25)}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title={COPY.remote.zoomOut}
+                  aria-label={COPY.remote.zoomOut}
+                  disabled={zoom <= 1}
+                  onClick={() => stepZoom(-0.25)}
+                >
                   <Minus size={15} />
                 </button>
-                <button type="button" className="btn btn-sm mono" title={COPY.remote.zoomReset} aria-label={COPY.remote.zoomReset}
-                  data-testid="zoom-reset-btn" onClick={() => onZoomChange(1)}>
+                <button
+                  type="button"
+                  className="btn btn-sm mono"
+                  title={COPY.remote.zoomReset}
+                  aria-label={COPY.remote.zoomReset}
+                  data-testid="zoom-reset-btn"
+                  onClick={() => onZoomChange(1)}
+                >
                   {Math.round(zoom * 100)}%
                 </button>
-                <button type="button" className="btn btn-sm" title={COPY.remote.zoomIn} aria-label={COPY.remote.zoomIn}
-                  disabled={zoom >= 4} onClick={() => stepZoom(0.25)}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title={COPY.remote.zoomIn}
+                  aria-label={COPY.remote.zoomIn}
+                  disabled={zoom >= 4}
+                  onClick={() => stepZoom(0.25)}
+                >
                   <Plus size={15} />
                 </button>
               </div>
             </div>
 
             <div className="remote-toolbar-group">
-              <button type="button" className={`btn btn-sm${isPointerLocked ? ' btn-primary' : ''}`}
-                aria-pressed={isPointerLocked} data-testid="pointer-lock-btn" onClick={onPointerLockToggle}>
-                {isPointerLocked ? <Crosshair size={15} /> : <MousePointer2 size={15} />}
-                {pointerLabel}
-              </button>
+              <div className="segmented" role="group" aria-label={COPY.remote.mouseModeTitle}>
+                {MOUSE_MODE_OPTIONS.map(({ mode, shortLabel, label, desc, Icon }) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className="segmented-btn hud-mouse-mode-btn"
+                    data-selected={activeMouseMode === mode}
+                    aria-pressed={activeMouseMode === mode}
+                    aria-label={label}
+                    title={`${label}：${desc}`}
+                    data-testid={`mouse-mode-${mode}`}
+                    onClick={() => selectMouseMode(mode)}
+                  >
+                    <Icon size={13} aria-hidden="true" />
+                    <span>{shortLabel}</span>
+                  </button>
+                ))}
+              </div>
+
               <button type="button" className="btn btn-sm" aria-pressed={!audioMuted} onClick={onAudioToggle}>
                 {audioMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
                 {audioLabel}
@@ -265,20 +439,59 @@ export function RemoteFloatingHud({
                 </button>
               )}
               {DRAWER_OPTIONS.map(({ drawer, label, Icon }) => (
-                <button key={drawer} type="button" className="btn btn-sm" aria-expanded={drawerTab === drawer}
-                  onClick={() => onDrawerToggle(drawer)}>
+                <button
+                  key={drawer}
+                  type="button"
+                  className={`btn btn-sm${drawerTab === drawer ? ' btn-primary' : ''}`}
+                  aria-expanded={drawerTab === drawer}
+                  data-testid={`hud-drawer-${drawer}`}
+                  onClick={() => onDrawerToggle(drawer)}
+                >
                   <Icon size={15} />
                   {label}
+                  {drawer === 'files' && activeFileTransferCount > 0 && (
+                    <span className="pill" data-tone="accent">{activeFileTransferCount}</span>
+                  )}
                 </button>
               ))}
-              <button type="button" className="btn btn-sm" title={COPY.remote.requestKeyframe}
-                aria-label={COPY.remote.requestKeyframe} onClick={onRequestKeyframe}>
+              {onMiniWindowToggle && (
+                <button
+                  type="button"
+                  className={`btn btn-sm${miniWindowActive ? ' btn-primary' : ''}`}
+                  aria-pressed={miniWindowActive}
+                  data-testid="mini-window-btn"
+                  onClick={onMiniWindowToggle}
+                >
+                  <PictureInPicture2 size={15} aria-hidden="true" />
+                  {miniWindowActive ? COPY.remote.miniWindowExit : COPY.remote.miniWindowEnter}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                title={COPY.remote.requestKeyframe}
+                aria-label={COPY.remote.requestKeyframe}
+                onClick={onRequestKeyframe}
+              >
                 <RefreshCw size={15} />
               </button>
               <button type="button" className="btn btn-sm" onClick={onFullscreenToggle}>
                 {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                 {isFullscreen ? COPY.remote.exitFullscreen : COPY.remote.fullscreen}
               </button>
+              {canCollapse && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-expanded={true}
+                  title={COPY.remote.hudCollapse}
+                  aria-label={COPY.remote.hudCollapse}
+                  data-testid="hud-collapse-btn"
+                  onClick={() => setCollapsed(true)}
+                >
+                  <ChevronUp size={15} aria-hidden="true" />
+                </button>
+              )}
               <button type="button" className="btn btn-sm btn-danger" onClick={onDisconnect}>
                 <PhoneOff size={15} />
                 {COPY.remote.disconnect}

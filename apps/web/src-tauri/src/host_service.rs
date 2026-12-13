@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]
 use {
-    std::{sync::Arc, time::Duration},
+    std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration},
     tauri::{Emitter, Manager},
     telekin_host::{
         capture::enumerate_monitors,
@@ -16,14 +16,32 @@ use {
             default_host_id_for_machine, resolve_ffmpeg_binary,
         },
         encoder::{ResolvedEncoder, probe_encoder},
-        signaling::{HostAgentStatus, run_host_agent_with_control},
+        signaling::{
+            ConsentHandler, HostAgentStatus, HostConsentDecision,
+            run_host_agent_with_control_and_consent,
+        },
     },
     telekin_protocol::{MonitorInfo, validate_host_id},
-    tokio::{sync::watch, task::JoinHandle},
+    tokio::{
+        sync::{oneshot, watch},
+        task::JoinHandle,
+    },
 };
 
 #[cfg(target_os = "windows")]
 const HOST_STATUS_EVENT: &str = "telekin://host-status";
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const HOST_CONSENT_REQUEST_EVENT: &str = "telekin://consent-request";
+
+/// 被控端收到远程连接本机确认请求时推送给前端的事件载荷。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Serialize)]
+pub struct HostConsentRequestEvent {
+    pub session_id: String,
+    pub client_name: String,
+    pub host_id: String,
+}
 
 /// 前端用于识别原生容器、系统和被控能力的平台信息。
 #[derive(Serialize)]
@@ -105,6 +123,12 @@ pub struct StartLocalHostParams {
     pub clipboard_enabled: bool,
     pub ffmpeg_path: Option<String>,
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub require_consent: bool,
+    #[serde(default)]
+    pub trusted_clients: Vec<String>,
+    #[serde(default)]
+    pub file_receive_dir: Option<String>,
 }
 
 /// 由同步锁保护的最新快照及 Windows 任务句柄。
@@ -114,6 +138,8 @@ struct HostRuntimeInner {
     shutdown_tx: Option<watch::Sender<bool>>,
     #[cfg(target_os = "windows")]
     task: Option<JoinHandle<()>>,
+    #[cfg(target_os = "windows")]
+    pending_consents: HashMap<String, oneshot::Sender<HostConsentDecision>>,
 }
 
 /// 前端 IPC、桌面窗口和托盘共享的服务管理器。
@@ -143,6 +169,8 @@ impl HostServiceManager {
                 shutdown_tx: None,
                 #[cfg(target_os = "windows")]
                 task: None,
+                #[cfg(target_os = "windows")]
+                pending_consents: HashMap::new(),
             }),
             #[cfg(target_os = "windows")]
             lifecycle_operation: tokio::sync::Mutex::new(()),
@@ -286,6 +314,13 @@ impl HostServiceManager {
             ffmpeg_path: ffmpeg,
             ipc_pipe: telekin_protocol::DEFAULT_WINDOWS_IPC_PIPE.to_string(),
             disable_ipc: false,
+            require_consent: params.require_consent,
+            trusted_clients: params.trusted_clients,
+            file_receive_dir: params
+                .file_receive_dir
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let snapshot = {
@@ -304,14 +339,46 @@ impl HostServiceManager {
         publish_status(&app, &snapshot);
 
         let manager = Arc::clone(app.state::<Arc<Self>>().inner());
+        let consent_handler: Option<ConsentHandler> = if config.require_consent {
+            let consent_manager = Arc::clone(&manager);
+            let consent_app = app.clone();
+            let consent_host_id = config.host_id.clone();
+            Some(Arc::new(
+                move |session_id: String,
+                      client_name: String,
+                      reply_tx: oneshot::Sender<HostConsentDecision>| {
+                    {
+                        let mut inner = consent_manager.lock_inner();
+                        inner.pending_consents.retain(|_, tx| !tx.is_closed());
+                        inner.pending_consents.insert(session_id.clone(), reply_tx);
+                    }
+                    let payload = HostConsentRequestEvent {
+                        session_id,
+                        client_name,
+                        host_id: consent_host_id.clone(),
+                    };
+                    if let Err(error) = consent_app.emit(HOST_CONSENT_REQUEST_EVENT, payload) {
+                        tracing::debug!(%error, "发送远程接入本机确认事件失败");
+                    }
+                    if let Some(window) = consent_app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                },
+            ))
+        } else {
+            None
+        };
         let status_shutdown = shutdown_rx.clone();
         let task = tokio::spawn(async move {
-            run_host_agent_with_control(
+            run_host_agent_with_control_and_consent(
                 config,
                 monitors,
                 resolved_encoder,
                 shutdown_rx,
                 move |status| manager.apply_status(&app, &status_shutdown, status),
+                consent_handler,
             )
             .await;
         });
@@ -342,11 +409,47 @@ impl HostServiceManager {
         self.snapshot()
     }
 
+    /// 提交本机用户对远程接入请求的确认结果，请求已超时或会话结束时返回 `Ok(false)`。
+    #[cfg(target_os = "windows")]
+    pub fn respond_consent(
+        &self,
+        session_id: &str,
+        decision: &str,
+        reason: Option<String>,
+    ) -> Result<bool, String> {
+        let cleaned_reason = reason
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let parsed = match decision.trim() {
+            "approve" => HostConsentDecision::Approve,
+            "approve_and_trust" => HostConsentDecision::ApproveAndTrust,
+            "reject" => HostConsentDecision::Reject(cleaned_reason),
+            other => return Err(format!("不支持的远程接入确认动作: {other}")),
+        };
+        let sender = self.lock_inner().pending_consents.remove(session_id);
+        let Some(reply_tx) = sender else {
+            return Ok(false);
+        };
+        Ok(reply_tx.send(parsed).is_ok())
+    }
+
+    /// 非 Windows 构建不包含内嵌被控服务，本机接入确认直接返回未命中。
+    #[cfg(not(target_os = "windows"))]
+    pub fn respond_consent(
+        &self,
+        _session_id: &str,
+        _decision: &str,
+        _reason: Option<String>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// 发送退出信号并等待最多三秒。调用者持有异步锁，以保证旧任务收尾时无新任务启动。
     #[cfg(target_os = "windows")]
     async fn stop_task<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) -> LocalHostStatusSnapshot {
         let task = {
             let mut inner = self.lock_inner();
+            inner.pending_consents.clear();
             if let Some(shutdown_tx) = inner.shutdown_tx.take() {
                 let _ = shutdown_tx.send(true);
             }
@@ -364,6 +467,7 @@ impl HostServiceManager {
         }
         let snapshot = {
             let mut inner = self.lock_inner();
+            inner.pending_consents.clear();
             let snapshot = &mut inner.snapshot;
             snapshot.lifecycle = "stopped".to_string();
             snapshot.active_client_name = None;
@@ -432,4 +536,133 @@ fn publish_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>, snapshot: &Local
         tracing::debug!(%error, "发送被控服务状态事件失败");
     }
     crate::tray::update_tray_tooltip(app, snapshot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_local_host_params_defaults_and_parses_v070_fields() {
+        let legacy: StartLocalHostParams = serde_json::from_str(
+            r#"{
+                "signaling_url": "wss://example.com/ws",
+                "access_token": "tok",
+                "email": "a@example.com",
+                "host_id": "office-pc",
+                "display_name": "Office PC",
+                "fps": 60,
+                "bitrate_kbps": 8000,
+                "max_width": 1920,
+                "monitor_index": 0,
+                "encoder": "auto",
+                "audio_enabled": true,
+                "clipboard_enabled": true,
+                "ffmpeg_path": null,
+                "minimize_to_tray": true
+            }"#,
+        )
+        .unwrap();
+        assert!(!legacy.require_consent);
+        assert!(legacy.trusted_clients.is_empty());
+        assert!(legacy.file_receive_dir.is_none());
+
+        let configured: StartLocalHostParams = serde_json::from_str(
+            r#"{
+                "signaling_url": "wss://example.com/ws",
+                "access_token": "tok",
+                "email": "a@example.com",
+                "host_id": "office-pc",
+                "display_name": "Office PC",
+                "fps": 60,
+                "bitrate_kbps": 8000,
+                "max_width": 1920,
+                "monitor_index": 0,
+                "encoder": "auto",
+                "audio_enabled": true,
+                "clipboard_enabled": true,
+                "ffmpeg_path": null,
+                "minimize_to_tray": true,
+                "require_consent": true,
+                "trusted_clients": ["Laptop", "Phone"],
+                "file_receive_dir": "D:\\Drops"
+            }"#,
+        )
+        .unwrap();
+        assert!(configured.require_consent);
+        assert_eq!(configured.trusted_clients, vec!["Laptop", "Phone"]);
+        assert_eq!(configured.file_receive_dir.as_deref(), Some(r"D:\Drops"));
+    }
+
+    #[test]
+    fn host_consent_request_event_matches_frontend_contract() {
+        assert_eq!(HOST_CONSENT_REQUEST_EVENT, "telekin://consent-request");
+        let payload = serde_json::to_value(HostConsentRequestEvent {
+            session_id: "sess-1".to_string(),
+            client_name: "ThinkPad".to_string(),
+            host_id: "office-pc".to_string(),
+        })
+        .unwrap();
+        assert_eq!(payload["session_id"], "sess-1");
+        assert_eq!(payload["client_name"], "ThinkPad");
+        assert_eq!(payload["host_id"], "office-pc");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn respond_consent_delivers_decisions_and_handles_closed_or_invalid() {
+        let manager = HostServiceManager::new();
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        let (tx3, rx3) = oneshot::channel();
+        let (tx4, rx4) = oneshot::channel();
+        let (tx5, rx5) = oneshot::channel();
+        {
+            let mut inner = manager.lock_inner();
+            inner.pending_consents.insert("s1".to_string(), tx1);
+            inner.pending_consents.insert("s2".to_string(), tx2);
+            inner.pending_consents.insert("s3".to_string(), tx3);
+            inner.pending_consents.insert("s4".to_string(), tx4);
+            inner.pending_consents.insert("s5".to_string(), tx5);
+        }
+
+        // 无效动作返回错误且不移除待确认项。
+        assert!(manager.respond_consent("s1", "invalid", None).is_err());
+
+        assert_eq!(manager.respond_consent("s1", "approve", None), Ok(true));
+        assert_eq!(rx1.blocking_recv(), Ok(HostConsentDecision::Approve));
+        assert_eq!(manager.respond_consent("s1", "approve", None), Ok(false));
+
+        assert_eq!(
+            manager.respond_consent("s2", "approve_and_trust", None),
+            Ok(true)
+        );
+        assert_eq!(
+            rx2.blocking_recv(),
+            Ok(HostConsentDecision::ApproveAndTrust)
+        );
+
+        assert_eq!(
+            manager.respond_consent("s3", "reject", Some("  busy  ".to_string())),
+            Ok(true)
+        );
+        assert_eq!(
+            rx3.blocking_recv(),
+            Ok(HostConsentDecision::Reject(Some("busy".to_string())))
+        );
+
+        assert_eq!(
+            manager.respond_consent("s4", "reject", Some("   ".to_string())),
+            Ok(true)
+        );
+        assert_eq!(rx4.blocking_recv(), Ok(HostConsentDecision::Reject(None)));
+
+        // 接收端已关闭（模拟超时）时返回 Ok(false)。
+        drop(rx5);
+        assert_eq!(manager.respond_consent("s5", "approve", None), Ok(false));
+        assert_eq!(
+            manager.respond_consent("missing", "approve", None),
+            Ok(false)
+        );
+    }
 }

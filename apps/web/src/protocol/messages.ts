@@ -6,6 +6,7 @@
  * - 提供登录会话令牌、连接参数、ICE 配置与 Windows 本机被控偏好的安全持久化读写。
  */
 
+import { DEFAULT_LOCAL_SHORTCUTS, sanitizeLocalShortcuts } from '../components/remote/RemoteShortcuts';
 import { COPY } from '../copy/zhCN';
 import { getNativeAndroidDeviceName, type HostEncoderPreference } from '../desktop/tauriBridge';
 
@@ -14,6 +15,8 @@ export const POINTER_CHANNEL_LABEL = 'pointer';
 export const CONTROL_CHANNEL_LABEL = 'control';
 export const MEDIA_CHANNEL_LABEL = 'media_raw';
 export const MEDIA_KEYFRAME_CHANNEL_LABEL = 'media_key';
+export const FILE_CHANNEL_LABEL = 'file_transfer';
+export const MAX_VIRTUAL_MONITORS = 4;
 
 export interface UserProfile {
   user_id: string;
@@ -390,6 +393,35 @@ export interface BuiltinAgentTaskRequest {
   dry_run?: boolean;
 }
 
+export type MouseMode = 'smart' | 'game' | 'emulated';
+export type FileConflictPolicy = 'rename' | 'overwrite' | 'skip';
+export type ConsentStatus = 'pending' | 'approved' | 'rejected';
+
+export type LocalShortcutAction =
+  | 'toggle_fullscreen'
+  | 'toggle_hud'
+  | 'toggle_game_mouse'
+  | 'prev_monitor'
+  | 'next_monitor'
+  | 'zoom_reset'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'toggle_mini_window'
+  | 'send_sas';
+
+export interface LocalShortcutBinding {
+  action: LocalShortcutAction;
+  combo: string;
+  enabled: boolean;
+}
+
+export interface SessionConsentState {
+  status: ConsentStatus;
+  host_name: string;
+  client_name: string;
+  reason?: string | null;
+}
+
 export type VirtualDisplayCommand =
   | {
       op: 'apply_mode';
@@ -398,6 +430,13 @@ export type VirtualDisplayCommand =
       height: number;
       refresh_hz: number;
     }
+  | {
+      op: 'create_virtual_display';
+      width: number;
+      height: number;
+      refresh_hz: number;
+    }
+  | { op: 'remove_virtual_display'; monitor_index: number }
   | { op: 'restore_all' }
   | { op: 'refresh_topology' };
 
@@ -407,6 +446,8 @@ export interface HostFeatureState {
   privacy_screen: PrivacyScreenMode;
   virtual_display_driver?: string | null;
   virtual_monitor_count: number;
+  max_virtual_monitors?: number;
+  auto_restore_display_on_disconnect?: boolean;
   active_codec: VideoCodec;
   active_chroma: ChromaSubsampling;
   active_color_depth: ColorDepth;
@@ -498,6 +539,30 @@ export type ControlMessage =
   | { type: 'agent_action'; request: AgentActionRequest }
   | ({ type: 'agent_action_outcome' } & AgentActionOutcome)
   | ({ type: 'host_telemetry' } & HostTelemetry)
+  | {
+      type: 'file_transfer_offer';
+      transfer_id: string;
+      file_name: string;
+      file_size: number;
+      conflict_policy?: FileConflictPolicy;
+    }
+  | {
+      type: 'file_transfer_accept';
+      transfer_id: string;
+      offset: number;
+      resolved_name: string;
+      receive_dir: string;
+    }
+  | {
+      type: 'file_transfer_complete';
+      transfer_id: string;
+      saved_path: string;
+      bytes_written: number;
+      skipped?: boolean;
+    }
+  | { type: 'file_transfer_error'; transfer_id: string; reason: string }
+  | { type: 'file_transfer_cancel'; transfer_id: string }
+  | ({ type: 'session_consent_state' } & SessionConsentState)
   | { type: 'ping_control'; ts_ms: number }
   | { type: 'pong_control'; ts_ms: number };
 
@@ -524,6 +589,16 @@ export interface LocalHostSettings {
   ffmpegPath: string;
   minimizeToTray: boolean;
   autoHostOnLogin: boolean;
+  requireConsent?: boolean;
+  trustedClients?: string[];
+  fileReceiveDir?: string;
+}
+
+/** 独立版本化存储的本机被控安全、信任控制端与文件接收目录偏好。 */
+export interface HostSecurityPrefs {
+  requireConsent: boolean;
+  trustedClients: string[];
+  fileReceiveDir: string;
 }
 
 /** 持久化在本地的远程键鼠手感、光标和弱网自适应偏好。 */
@@ -542,11 +617,24 @@ export interface RemoteInputPreferences {
   fullscreenEdgeReveal: boolean;
 }
 
+/** 持久化在本地的 v0.7.0 鼠标模式、游戏灵敏度、本地快捷键与文件冲突策略。 */
+export interface RemoteControlPrefs {
+  mouseMode: MouseMode;
+  gameMouseSpeed: number;
+  localShortcuts: LocalShortcutBinding[];
+  fileConflictPolicy: FileConflictPolicy;
+}
+
 const LOCAL_HOST_STORAGE_KEY = 'telekin.localHost.v1';
+const HOST_SECURITY_STORAGE_KEY = 'telekin.hostSecurity.v1';
+const FAVORITE_HOSTS_STORAGE_KEY = 'telekin.favoriteHosts.v1';
+const RECENT_HOSTS_STORAGE_KEY = 'telekin.recentHosts.v1';
 const SETTINGS_STORAGE_KEY = 'telekin.settings.v1';
 const AUTH_STORAGE_KEY = 'telekin.auth.v1';
 const REMOTE_INPUT_STORAGE_KEY = 'telekin.remoteInput.v1';
+const REMOTE_CONTROL_STORAGE_KEY = 'telekin.remoteControl.v1';
 const DEVICE_ID_STORAGE_KEY = 'telekin.deviceId.v1';
+const MAX_RECENT_HOSTS = 10;
 let fallbackDeviceId: string | undefined;
 
 /** 返回内置或构建环境变量指定的默认信令 WebSocket 地址。 */
@@ -735,6 +823,9 @@ export function loadLocalHostSettings(storage?: Pick<Storage, 'getItem'>): Local
       ffmpegPath: typeof parsed.ffmpegPath === 'string' ? parsed.ffmpegPath : defaults.ffmpegPath,
       minimizeToTray: typeof parsed.minimizeToTray === 'boolean' ? parsed.minimizeToTray : defaults.minimizeToTray,
       autoHostOnLogin: typeof parsed.autoHostOnLogin === 'boolean' ? parsed.autoHostOnLogin : defaults.autoHostOnLogin,
+      ...(typeof parsed.requireConsent === 'boolean' ? { requireConsent: parsed.requireConsent } : {}),
+      ...(Array.isArray(parsed.trustedClients) ? { trustedClients: sanitizeStringList(parsed.trustedClients) } : {}),
+      ...(typeof parsed.fileReceiveDir === 'string' ? { fileReceiveDir: parsed.fileReceiveDir.trim() } : {}),
     };
   } catch {
     return defaults;
@@ -899,6 +990,192 @@ export function saveRemoteInputPreferences(
   try {
     const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
     store?.setItem(REMOTE_INPUT_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+/** 去重并清洗字符串列表（保留顺序，忽略空白项）。 */
+function sanitizeStringList(raw: unknown, maxItems = 64): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+    if (result.length >= maxItems) break;
+  }
+  return result;
+}
+
+/** 返回默认的本机安全与文件接收偏好（默认关闭本机弹窗确认，保留同账号直连）。 */
+export function createDefaultHostSecurityPrefs(): HostSecurityPrefs {
+  return {
+    requireConsent: false,
+    trustedClients: [],
+    fileReceiveDir: '',
+  };
+}
+
+/** 安全加载本机安全确认、信任控制端与文件接收目录偏好。 */
+export function loadHostSecurityPrefs(storage?: Pick<Storage, 'getItem'>): HostSecurityPrefs {
+  const defaults = createDefaultHostSecurityPrefs();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(HOST_SECURITY_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<HostSecurityPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      requireConsent: typeof parsed.requireConsent === 'boolean' ? parsed.requireConsent : defaults.requireConsent,
+      trustedClients: sanitizeStringList(parsed.trustedClients),
+      fileReceiveDir: typeof parsed.fileReceiveDir === 'string' ? parsed.fileReceiveDir.trim() : defaults.fileReceiveDir,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 持久化本机安全确认、信任控制端与文件接收目录偏好。 */
+export function saveHostSecurityPrefs(
+  prefs: HostSecurityPrefs,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const sanitized: HostSecurityPrefs = {
+      requireConsent: Boolean(prefs.requireConsent),
+      trustedClients: sanitizeStringList(prefs.trustedClients),
+      fileReceiveDir: typeof prefs.fileReceiveDir === 'string' ? prefs.fileReceiveDir.trim() : '',
+    };
+    store?.setItem(HOST_SECURITY_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+/** 读取已收藏的远程主机 ID 列表。 */
+export function loadFavoriteHostIds(storage?: Pick<Storage, 'getItem'>): string[] {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(FAVORITE_HOSTS_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeStringList(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+/** 保存已收藏的远程主机 ID 列表。 */
+export function saveFavoriteHostIds(
+  ids: string[],
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    store?.setItem(FAVORITE_HOSTS_STORAGE_KEY, JSON.stringify(sanitizeStringList(ids)));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+/** 读取最近连接过的远程主机 ID 列表（按最近优先排序）。 */
+export function loadRecentHostIds(storage?: Pick<Storage, 'getItem'>): string[] {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(RECENT_HOSTS_STORAGE_KEY);
+    if (!raw) return [];
+    return sanitizeStringList(JSON.parse(raw), MAX_RECENT_HOSTS);
+  } catch {
+    return [];
+  }
+}
+
+/** 将指定主机 ID 记录为最近连接并置顶，返回更新后的列表。 */
+export function recordRecentHostId(
+  hostId: string,
+  storage?: Pick<Storage, 'getItem' | 'setItem'>,
+): string[] {
+  const trimmed = hostId.trim();
+  const current = loadRecentHostIds(storage);
+  if (!trimmed) return current;
+  const next = [trimmed, ...current.filter((id) => id !== trimmed)].slice(0, MAX_RECENT_HOSTS);
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    store?.setItem(RECENT_HOSTS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略受限存储异常
+  }
+  return next;
+}
+
+/** 返回默认的远程鼠标模式、本地快捷键与文件冲突策略配置。 */
+export function createDefaultRemoteControlPrefs(): RemoteControlPrefs {
+  return {
+    mouseMode: 'smart',
+    gameMouseSpeed: 1.0,
+    localShortcuts: DEFAULT_LOCAL_SHORTCUTS.map((binding) => ({ ...binding })),
+    fileConflictPolicy: 'rename',
+  };
+}
+
+/** 安全加载本地持久化的远程鼠标模式、本地快捷键与文件冲突策略。 */
+export function loadRemoteControlPrefs(storage?: Pick<Storage, 'getItem'>): RemoteControlPrefs {
+  const defaults = createDefaultRemoteControlPrefs();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(REMOTE_CONTROL_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<RemoteControlPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+
+    const mouseMode: MouseMode =
+      parsed.mouseMode === 'smart' || parsed.mouseMode === 'game' || parsed.mouseMode === 'emulated'
+        ? parsed.mouseMode
+        : defaults.mouseMode;
+    const fileConflictPolicy: FileConflictPolicy =
+      parsed.fileConflictPolicy === 'rename' ||
+      parsed.fileConflictPolicy === 'overwrite' ||
+      parsed.fileConflictPolicy === 'skip'
+        ? parsed.fileConflictPolicy
+        : defaults.fileConflictPolicy;
+
+    return {
+      mouseMode,
+      gameMouseSpeed: readPreferenceMultiplier(parsed.gameMouseSpeed, defaults.gameMouseSpeed, 0.2, 3.0),
+      localShortcuts: sanitizeLocalShortcuts(parsed.localShortcuts),
+      fileConflictPolicy,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 持久化远程鼠标模式、本地快捷键与文件冲突策略。 */
+export function saveRemoteControlPrefs(
+  prefs: RemoteControlPrefs,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const sanitized: RemoteControlPrefs = {
+      mouseMode:
+        prefs.mouseMode === 'smart' || prefs.mouseMode === 'game' || prefs.mouseMode === 'emulated'
+          ? prefs.mouseMode
+          : 'smart',
+      gameMouseSpeed: readPreferenceMultiplier(prefs.gameMouseSpeed, 1.0, 0.2, 3.0),
+      localShortcuts: sanitizeLocalShortcuts(prefs.localShortcuts),
+      fileConflictPolicy:
+        prefs.fileConflictPolicy === 'rename' ||
+        prefs.fileConflictPolicy === 'overwrite' ||
+        prefs.fileConflictPolicy === 'skip'
+          ? prefs.fileConflictPolicy
+          : 'rename',
+    };
+    store?.setItem(REMOTE_CONTROL_STORAGE_KEY, JSON.stringify(sanitized));
   } catch {
     // 忽略受限存储异常
   }

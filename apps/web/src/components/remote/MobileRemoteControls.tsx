@@ -15,6 +15,7 @@ import {
   Clipboard,
   Eye,
   EyeOff,
+  FolderUp,
   Keyboard,
   PhoneOff,
   RefreshCw,
@@ -398,6 +399,8 @@ export interface MobileRemotePanelsProps {
   onTouchModeChange: (mode: TouchMode) => void;
   showFloatingMouse: boolean;
   onToggleFloatingMouse: (visible: boolean) => void;
+  emulatedCursor?: boolean;
+  onToggleEmulatedCursor?: (enabled: boolean) => void;
   audioMuted: boolean;
   onAudioToggle: () => void;
   privacyActive: boolean;
@@ -434,6 +437,8 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   onTouchModeChange,
   showFloatingMouse,
   onToggleFloatingMouse,
+  emulatedCursor = false,
+  onToggleEmulatedCursor,
   audioMuted,
   onAudioToggle,
   privacyActive,
@@ -544,6 +549,18 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                   />
                 </label>
 
+                {onToggleEmulatedCursor && (
+                  <label className="toggle-row mobile-panel-toggle">
+                    <span>显示被控端原光标（仿真）</span>
+                    <input
+                      type="checkbox"
+                      checked={emulatedCursor}
+                      onChange={(e) => onToggleEmulatedCursor(e.target.checked)}
+                      data-testid="mobile-emulated-cursor-toggle"
+                    />
+                  </label>
+                )}
+
                 <label className="input-prefs-slider">
                   <span className="field-label" style={{ marginBottom: 0 }}>
                     {COPY.remote.pointerSensitivityLabel}: {inputPrefs.pointerSensitivity.toFixed(1)}×
@@ -621,6 +638,18 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                   >
                     <Sliders size={14} />
                     <span>{COPY.remote.qualityTitle}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="mobile-open-files-btn"
+                    onClick={() => {
+                      onClose();
+                      onOpenDrawer('files');
+                    }}
+                  >
+                    <FolderUp size={14} />
+                    <span>{COPY.remote.fileTransferTitle}</span>
                   </button>
                   {onPrivacyToggle && (
                     <button

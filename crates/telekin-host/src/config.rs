@@ -180,6 +180,15 @@ pub struct HostConfig {
     pub ipc_pipe: String,
     #[serde(default)]
     pub disable_ipc: bool,
+    /// 是否要求本机用户确认后才允许控制端接入（默认关闭，保留同账号无人值守直连）。
+    #[serde(default)]
+    pub require_consent: bool,
+    /// 已永久信任的控制端名称列表（开启本机确认时自动放行）。
+    #[serde(default)]
+    pub trusted_clients: Vec<String>,
+    /// 远程文件传输默认接收目录（为空时默认保存到用户 Downloads\Telekin）。
+    #[serde(default)]
+    pub file_receive_dir: Option<PathBuf>,
 }
 
 /// 持久化到 JSON 的登录会话缓存，通过信令服务地址和账号邮箱约束令牌复用范围。
@@ -319,6 +328,9 @@ impl Default for HostConfig {
             ffmpeg_path: default_ffmpeg_path(),
             ipc_pipe: default_ipc_pipe(),
             disable_ipc: false,
+            require_consent: false,
+            trusted_clients: Vec::new(),
+            file_receive_dir: None,
         }
     }
 }
@@ -450,6 +462,19 @@ impl HostConfig {
         if cfg.display_name.trim().is_empty() {
             cfg.display_name = cfg.host_id.clone();
         }
+        cfg.trusted_clients = cfg
+            .trusted_clients
+            .into_iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if cfg
+            .file_receive_dir
+            .as_ref()
+            .is_some_and(|dir| dir.as_os_str().is_empty() || dir.to_string_lossy().trim().is_empty())
+        {
+            cfg.file_receive_dir = None;
+        }
 
         // 视频和音频共享同一可执行文件路径。
         cfg.ffmpeg_path = resolve_ffmpeg_binary(&cfg.ffmpeg_path);
@@ -556,5 +581,35 @@ mod tests {
         }
         assert_eq!(resolve_ffmpeg_binary("  FFmpeg.ExE  "), default);
         assert_eq!(resolve_ffmpeg_binary("  "), default);
+    }
+
+    #[test]
+    fn host_config_defaults_and_parses_v070_fields() {
+        let legacy: super::HostConfig = toml::from_str(
+            r#"
+host_id = "office-pc"
+fps = 60
+"#,
+        )
+        .unwrap();
+        assert!(!legacy.require_consent);
+        assert!(legacy.trusted_clients.is_empty());
+        assert!(legacy.file_receive_dir.is_none());
+
+        let configured: super::HostConfig = toml::from_str(
+            r#"
+host_id = "office-pc"
+require_consent = true
+trusted_clients = ["Laptop", "Tablet"]
+file_receive_dir = "D:\\Drops"
+"#,
+        )
+        .unwrap();
+        assert!(configured.require_consent);
+        assert_eq!(configured.trusted_clients, vec!["Laptop", "Tablet"]);
+        assert_eq!(
+            configured.file_receive_dir.as_deref(),
+            Some(std::path::Path::new(r"D:\Drops"))
+        );
     }
 }

@@ -152,6 +152,24 @@ export interface LocalHostStatusSnapshot {
 /** 编码器偏好选项，与 `telekin-host` `EncoderPreference` 保持一致。 */
 export type HostEncoderPreference = 'auto' | 'amf' | 'nvenc' | 'qsv' | 'mf' | 'x264';
 
+/** 悬浮小窗原生窗口状态快照（与 Rust `MiniWindowState` 一一对应）。 */
+export interface MiniWindowState {
+  enabled: boolean;
+  always_on_top: boolean;
+  opacity: number;
+  supported: boolean;
+}
+
+/** 被控端收到的远程连接本机确认请求事件（与 Rust `HostConsentRequestEvent` 一一对应）。 */
+export interface HostConsentRequestEvent {
+  session_id: string;
+  client_name: string;
+  host_id: string;
+}
+
+/** 被控端用户对远程接入请求的决策动作。 */
+export type HostConsentDecision = 'approve' | 'approve_and_trust' | 'reject';
+
 /** 启动内嵌 Windows 被控服务入参（与 Rust `StartLocalHostParams` 一一对应）。 */
 export interface StartLocalHostParams {
   signaling_url: string;
@@ -168,11 +186,15 @@ export interface StartLocalHostParams {
   clipboard_enabled: boolean;
   ffmpeg_path?: string;
   minimize_to_tray: boolean;
+  require_consent?: boolean;
+  trusted_clients?: string[];
+  file_receive_dir?: string;
 }
 
 /** Tauri Rust -> 前端事件名常量。 */
 export const TAURI_EVENTS = {
   hostStatus: 'telekin://host-status',
+  consentRequest: 'telekin://consent-request',
 } as const;
 
 const WEB_PLATFORM_FALLBACK: RuntimePlatformInfo = {
@@ -191,6 +213,13 @@ const STOPPED_HOST_FALLBACK: LocalHostStatusSnapshot = {
   active_client_name: null,
   last_error: null,
   minimize_to_tray: true,
+};
+
+const UNSUPPORTED_MINI_WINDOW_FALLBACK: MiniWindowState = {
+  enabled: false,
+  always_on_top: false,
+  opacity: 1,
+  supported: false,
 };
 
 /** 判断当前页面是否运行在 Tauri 原生容器内（支持桌面端与 Android 端）。 */
@@ -307,6 +336,68 @@ export async function subscribeLocalHostStatus(
   }
   const { listen } = await import('@tauri-apps/api/event');
   const unlisten = await listen<LocalHostStatusSnapshot>(TAURI_EVENTS.hostStatus, (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/** 切换桌面端原生悬浮小窗（置顶/尺寸/透明），网页与移动端安全降级为 `supported: false`。 */
+export async function setMiniWindowMode(options: {
+  enabled: boolean;
+  alwaysOnTop: boolean;
+  width?: number;
+  height?: number;
+  opacity?: number;
+}): Promise<MiniWindowState> {
+  if (!isTauriRuntime()) {
+    return UNSUPPORTED_MINI_WINDOW_FALLBACK;
+  }
+  try {
+    return await invokeTauri<MiniWindowState>('set_mini_window_mode', {
+      enabled: options.enabled,
+      alwaysOnTop: options.alwaysOnTop,
+      width: options.width,
+      height: options.height,
+      opacity: options.opacity,
+    });
+  } catch {
+    return UNSUPPORTED_MINI_WINDOW_FALLBACK;
+  }
+}
+
+/** 回复被控端本机确认弹窗的授权决定（同意、永久信任或拒绝）。 */
+export async function respondHostConsent(
+  sessionId: string,
+  decision: HostConsentDecision,
+  reason?: string,
+): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  try {
+    return await invokeTauri<boolean>('respond_host_consent', {
+      sessionId,
+      decision,
+      reason: reason?.trim() || undefined,
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 订阅被控端远程接入本机确认请求事件。
+ *
+ * @returns 取消订阅清理函数；纯网页环境下返回空操作函数。
+ */
+export async function subscribeHostConsentRequests(
+  handler: (req: HostConsentRequestEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => undefined;
+  }
+  const { listen } = await import('@tauri-apps/api/event');
+  const unlisten = await listen<HostConsentRequestEvent>(TAURI_EVENTS.consentRequest, (event) => {
     handler(event.payload);
   });
   return unlisten;

@@ -22,6 +22,31 @@ pub const MEDIA_CHANNEL_LABEL: &str = "media_raw";
 /// 可靠传输视频关键帧的独立通道。
 pub const MEDIA_KEYFRAME_CHANNEL_LABEL: &str = "media_key";
 
+/// 远程文件传输二进制分片 DataChannel 名称（可靠有序）。
+pub const FILE_CHANNEL_LABEL: &str = "file_transfer";
+
+/// 单台主机允许挂载的虚拟显示器上限。
+pub const MAX_VIRTUAL_MONITORS: u32 = 4;
+
+/// 远程文件传输遇到目标同名文件时的冲突处理策略。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileConflictPolicy {
+    #[default]
+    Rename,
+    Overwrite,
+    Skip,
+}
+
+/// 被控端本机接入确认流程状态。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
 /// 视频编解码器类型。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +120,14 @@ pub enum VirtualDisplayCommand {
     RestoreAll,
     /// 重新枚举显示器并向控制端刷新功能状态。
     RefreshTopology,
+    /// 创建并挂载新的虚拟显示器。
+    CreateVirtualDisplay {
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    },
+    /// 移除并卸载指定的虚拟显示器。
+    RemoveVirtualDisplay { monitor_index: u32 },
 }
 
 /// 被控端阶段三高级能力与实时状态快照（经 `control` 通道推送给控制端）。
@@ -106,6 +139,10 @@ pub struct HostFeatureState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_display_driver: Option<String>,
     pub virtual_monitor_count: u32,
+    #[serde(default)]
+    pub max_virtual_monitors: u32,
+    #[serde(default)]
+    pub auto_restore_display_on_disconnect: bool,
     pub active_codec: VideoCodec,
     pub active_chroma: ChromaSubsampling,
     pub active_color_depth: ColorDepth,
@@ -310,6 +347,46 @@ pub enum ControlMessage {
         audio_active: bool,
         bitrate_kbps: u32,
     },
+    /// 控制端发起文件传输请求。
+    FileTransferOffer {
+        transfer_id: String,
+        file_name: String,
+        file_size: u64,
+        #[serde(default)]
+        conflict_policy: FileConflictPolicy,
+    },
+    /// 被控端接受文件传输并返回起始偏移、落盘文件名与接收目录。
+    FileTransferAccept {
+        transfer_id: String,
+        offset: u64,
+        resolved_name: String,
+        receive_dir: String,
+    },
+    /// 被控端通知文件传输已完成或已跳过。
+    FileTransferComplete {
+        transfer_id: String,
+        saved_path: String,
+        bytes_written: u64,
+        #[serde(default)]
+        skipped: bool,
+    },
+    /// 被控端通知文件传输失败及原因。
+    FileTransferError {
+        transfer_id: String,
+        reason: String,
+    },
+    /// 控制端取消正在进行的文件传输。
+    FileTransferCancel {
+        transfer_id: String,
+    },
+    /// 被控端推送本机用户接入确认状态。
+    SessionConsentState {
+        status: ConsentStatus,
+        host_name: String,
+        client_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// 应用层端到端 RTT 探测。
     PingControl { ts_ms: u64 },
     /// 应用层端到端 RTT 响应。
@@ -464,6 +541,8 @@ mod tests {
             privacy_screen: PrivacyScreenMode::DwmCurtain,
             virtual_display_driver: Some("Telekin Virtual Display".to_string()),
             virtual_monitor_count: 1,
+            max_virtual_monitors: MAX_VIRTUAL_MONITORS,
+            auto_restore_display_on_disconnect: true,
             active_codec: VideoCodec::H265,
             active_chroma: ChromaSubsampling::Yuv444,
             active_color_depth: ColorDepth::Bit10Hdr10,
@@ -477,5 +556,159 @@ mod tests {
         )
         .expect("deserialize feature_state");
         assert_eq!(feature_state, fs_decoded);
+    }
+
+    #[test]
+    fn v070_file_transfer_virtual_display_and_consent_round_trip() {
+        assert_eq!(crate::FILE_CHANNEL_LABEL, "file_transfer");
+        assert_eq!(crate::MAX_VIRTUAL_MONITORS, 4);
+        assert_eq!(FileConflictPolicy::default(), FileConflictPolicy::Rename);
+
+        for (policy, expected) in [
+            (FileConflictPolicy::Rename, "rename"),
+            (FileConflictPolicy::Overwrite, "overwrite"),
+            (FileConflictPolicy::Skip, "skip"),
+        ] {
+            let val = to_value(policy).unwrap();
+            assert_eq!(val, json!(expected));
+            assert_eq!(from_value::<FileConflictPolicy>(val).unwrap(), policy);
+        }
+
+        for (status, expected) in [
+            (ConsentStatus::Pending, "pending"),
+            (ConsentStatus::Approved, "approved"),
+            (ConsentStatus::Rejected, "rejected"),
+        ] {
+            let val = to_value(status).unwrap();
+            assert_eq!(val, json!(expected));
+            assert_eq!(from_value::<ConsentStatus>(val).unwrap(), status);
+        }
+
+        let create_vdd = ControlMessage::VirtualDisplayControl {
+            command: VirtualDisplayCommand::CreateVirtualDisplay {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            },
+        };
+        assert_eq!(
+            from_value::<ControlMessage>(to_value(&create_vdd).unwrap()).unwrap(),
+            create_vdd
+        );
+
+        let remove_vdd = ControlMessage::VirtualDisplayControl {
+            command: VirtualDisplayCommand::RemoveVirtualDisplay { monitor_index: 2 },
+        };
+        assert_eq!(
+            from_value::<ControlMessage>(to_value(&remove_vdd).unwrap()).unwrap(),
+            remove_vdd
+        );
+
+        // Offer without explicit conflict_policy defaults to Rename.
+        let offer_minimal = json!({
+            "type": "file_transfer_offer",
+            "transfer_id": "tx-1",
+            "file_name": "report.pdf",
+            "file_size": 4096
+        });
+        assert_eq!(
+            from_value::<ControlMessage>(offer_minimal).unwrap(),
+            ControlMessage::FileTransferOffer {
+                transfer_id: "tx-1".into(),
+                file_name: "report.pdf".into(),
+                file_size: 4096,
+                conflict_policy: FileConflictPolicy::Rename,
+            }
+        );
+
+        // Complete without skipped defaults to false.
+        let complete_minimal = json!({
+            "type": "file_transfer_complete",
+            "transfer_id": "tx-1",
+            "saved_path": "C:\\Users\\demo\\Downloads\\Telekin\\report.pdf",
+            "bytes_written": 4096
+        });
+        assert_eq!(
+            from_value::<ControlMessage>(complete_minimal).unwrap(),
+            ControlMessage::FileTransferComplete {
+                transfer_id: "tx-1".into(),
+                saved_path: "C:\\Users\\demo\\Downloads\\Telekin\\report.pdf".into(),
+                bytes_written: 4096,
+                skipped: false,
+            }
+        );
+
+        let messages = [
+            ControlMessage::FileTransferOffer {
+                transfer_id: "tx-2".into(),
+                file_name: "clip.mp4".into(),
+                file_size: 1_048_576,
+                conflict_policy: FileConflictPolicy::Overwrite,
+            },
+            ControlMessage::FileTransferAccept {
+                transfer_id: "tx-2".into(),
+                offset: 0,
+                resolved_name: "clip.mp4".into(),
+                receive_dir: "C:\\Downloads\\Telekin".into(),
+            },
+            ControlMessage::FileTransferComplete {
+                transfer_id: "tx-2".into(),
+                saved_path: "C:\\Downloads\\Telekin\\clip.mp4".into(),
+                bytes_written: 0,
+                skipped: true,
+            },
+            ControlMessage::FileTransferError {
+                transfer_id: "tx-2".into(),
+                reason: "disk full".into(),
+            },
+            ControlMessage::FileTransferCancel {
+                transfer_id: "tx-2".into(),
+            },
+            ControlMessage::SessionConsentState {
+                status: ConsentStatus::Pending,
+                host_name: "Workstation".into(),
+                client_name: "Laptop".into(),
+                reason: None,
+            },
+            ControlMessage::SessionConsentState {
+                status: ConsentStatus::Rejected,
+                host_name: "Workstation".into(),
+                client_name: "Laptop".into(),
+                reason: Some("denied by host user".into()),
+            },
+        ];
+
+        for msg in messages {
+            let encoded = to_value(&msg).unwrap();
+            if matches!(
+                msg,
+                ControlMessage::SessionConsentState { reason: None, .. }
+            ) {
+                assert!(encoded.get("reason").is_none());
+            }
+            let decoded: ControlMessage = from_value(encoded).unwrap();
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn host_feature_state_deserializes_legacy_json_without_v070_fields() {
+        let legacy = json!({
+            "privilege_level": "standard_user",
+            "can_send_sas": false,
+            "privacy_screen": "off",
+            "virtual_monitor_count": 0,
+            "active_codec": "h264",
+            "active_chroma": "yuv420",
+            "active_color_depth": "bit8",
+            "active_transport": "webrtc_rtp",
+            "supported_codecs": ["h264"],
+            "supports_yuv444": false,
+            "supports_hdr10": false
+        });
+        let parsed: HostFeatureState = from_value(legacy).unwrap();
+        assert_eq!(parsed.max_virtual_monitors, 0);
+        assert!(!parsed.auto_restore_display_on_disconnect);
+        assert_eq!(parsed.virtual_display_driver, None);
     }
 }

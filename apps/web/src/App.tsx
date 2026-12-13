@@ -23,10 +23,15 @@ import {
   isMobileOrTouchClient,
   isTauriRuntime,
   probeLocalHostEnv,
+  respondHostConsent,
+  setMiniWindowMode,
   setMinimizeToTray,
   startLocalHost,
   stopLocalHost,
+  subscribeHostConsentRequests,
   subscribeLocalHostStatus,
+  type HostConsentDecision,
+  type HostConsentRequestEvent,
   type LocalHostEnvInfo,
   type LocalHostStatusSnapshot,
   type RuntimePlatformInfo,
@@ -39,18 +44,23 @@ import {
   isValidSignalingWsUrl,
   loadAuthSession,
   loadClientSettings,
+  loadHostSecurityPrefs,
   loadLocalHostSettings,
+  recordRecentHostId,
   resolveApiBaseUrl,
   resolveSignalingWsUrl,
   saveAuthSession,
   saveClientSettings,
+  saveHostSecurityPrefs,
   saveLocalHostSettings,
   type AuthSession,
   type ClientDeviceSummary,
   type ClientSettings,
+  type HostSecurityPrefs,
   type HostSummary,
   type IceServerConfig,
   type LocalHostSettings,
+  type SessionConsentState,
 } from './protocol/messages';
 import { logoutAccount, unbindDevice } from './rtc/authApi';
 import { RemoteSessionController, type ConnectionStats } from './rtc/remoteSession';
@@ -70,6 +80,7 @@ import {
 type SessionLifecycle =
   | 'idle'
   | 'authenticating'
+  | 'pending_consent'
   | 'negotiating'
   | 'connected'
   | 'failed'
@@ -92,6 +103,8 @@ export const App: React.FC = () => {
     is_tauri: false, os: 'web', can_host_desktop: false, app_version: 'web',
   });
   const [localHostSettings, setLocalHostSettings] = useState<LocalHostSettings>(loadLocalHostSettings);
+  const [hostSecurityPrefs, setHostSecurityPrefs] = useState<HostSecurityPrefs>(loadHostSecurityPrefs);
+  const [hostConsentRequest, setHostConsentRequest] = useState<HostConsentRequestEvent | null>(null);
   const [localHostEnv, setLocalHostEnv] = useState<LocalHostEnvInfo | null>(null);
   const [localHostStatus, setLocalHostStatus] = useState<LocalHostStatusSnapshot | null>(null);
   const [localHostBusy, setLocalHostBusy] = useState<'starting' | 'stopping' | 'probing' | null>(null);
@@ -102,9 +115,13 @@ export const App: React.FC = () => {
   const [clientDevices, setClientDevices] = useState<ClientDeviceSummary[]>([]);
   const [accountActiveHostId, setAccountActiveHostId] = useState<string | null>(null);
   const [pendingSwitchHostId, setPendingSwitchHostId] = useState<string | null>(null);
+  const [lastTargetHostId, setLastTargetHostId] = useState<string | null>(null);
   const [activeHost, setActiveHost] = useState<HostSummary | null>(null);
   const [sessionState, setRenderedSessionState] = useState<SessionLifecycle>('idle');
   const sessionStateRef = useRef<SessionLifecycle>('idle');
+  const [consentState, setConsentState] = useState<SessionConsentState | null>(null);
+  const consentStateRef = useRef<SessionConsentState | null>(null);
+  consentStateRef.current = consentState;
   const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
   const [stats, setStats] = useState<ConnectionStats | null>(null);
   const [slowNegotiationNotice, setSlowNegotiationNotice] = useState<string | null>(null);
@@ -115,6 +132,8 @@ export const App: React.FC = () => {
   const signalingRef = useRef<SignalingClient | null>(null);
   const localHostSettingsRef = useRef(localHostSettings);
   localHostSettingsRef.current = localHostSettings;
+  const hostSecurityPrefsRef = useRef(hostSecurityPrefs);
+  hostSecurityPrefsRef.current = hostSecurityPrefs;
   const localHostStatusRef = useRef<LocalHostStatusSnapshot | null>(null);
   const localHostEventVersion = useRef(0);
   const localHostStartRef = useRef<Promise<LocalHostStatusSnapshot> | null>(null);
@@ -148,6 +167,49 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (platform.can_host_desktop) saveLocalHostSettings(localHostSettings);
   }, [platform.can_host_desktop, localHostSettings]);
+
+  const handleChangeHostSecurityPrefs = useCallback((next: HostSecurityPrefs) => {
+    setHostSecurityPrefs(next);
+    saveHostSecurityPrefs(next);
+  }, []);
+
+  /** 订阅 Windows 桌面端被控接入本机确认弹窗事件。 */
+  useEffect(() => {
+    if (!platform.can_host_desktop) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void subscribeHostConsentRequests((req) => {
+      if (active) setHostConsentRequest(req);
+    }).then((unsubscribe) => {
+      if (!active) unsubscribe();
+      else unlisten = unsubscribe;
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [platform.can_host_desktop]);
+
+  /** 回复被控端接入弹窗决定；选择永久信任时持久化写入 trustedClients。 */
+  const handleHostConsentDecision = useCallback(async (decision: HostConsentDecision) => {
+    const req = hostConsentRequest;
+    if (!req) return;
+    setHostConsentRequest(null);
+    if (decision === 'approve_and_trust' && req.client_name.trim()) {
+      const clientName = req.client_name.trim();
+      setHostSecurityPrefs((current) => {
+        const next: HostSecurityPrefs = {
+          ...current,
+          trustedClients: current.trustedClients.includes(clientName)
+            ? current.trustedClients
+            : [...current.trustedClients, clientName],
+        };
+        saveHostSecurityPrefs(next);
+        return next;
+      });
+    }
+    await respondHostConsent(req.session_id, decision);
+  }, [hostConsentRequest]);
 
   /** 合并事件或 IPC 返回的快照，仅在服务上线或停止时刷新设备目录。 */
   const applyLocalHostStatus = useCallback((next: LocalHostStatusSnapshot) => {
@@ -230,7 +292,9 @@ export const App: React.FC = () => {
     }
     setMediaStream(null);
     setStats(null);
+    setConsentState(null);
     setSlowNegotiationNotice(null);
+    void setMiniWindowMode({ enabled: false, alwaysOnTop: false });
   }, []);
 
   const signalingWsUrl = resolveSignalingWsUrl(settings.signalingUrl);
@@ -246,7 +310,7 @@ export const App: React.FC = () => {
   const currentDeviceInfoRef = useRef(currentDeviceInfo);
   currentDeviceInfoRef.current = currentDeviceInfo;
   const isMobileClient = isMobileOrTouchClient(platform.os);
-  const hasActiveSession = sessionState === 'negotiating' || sessionState === 'connected';
+  const hasActiveSession = sessionState === 'pending_consent' || sessionState === 'negotiating' || sessionState === 'connected';
   const immersiveSession = isMobileClient && activeTab === 'session' && hasActiveSession;
 
   useEffect(() => {
@@ -271,6 +335,7 @@ export const App: React.FC = () => {
         setClientDevices(nextClientDevices);
         setAccountActiveHostId(nextActiveHostId);
         if (!nextActiveHostId && (sessionStateRef.current === 'authenticating'
+          || sessionStateRef.current === 'pending_consent'
           || sessionStateRef.current === 'negotiating')) {
           disposeActiveSession(false);
           setActiveHost(null);
@@ -300,7 +365,10 @@ export const App: React.FC = () => {
       onSessionAccepted: (sessionId, host, serverIce) => {
         setErrorMessage(null);
         setPendingSwitchHostId(null);
+        setConsentState(null);
         setActiveHost(host);
+        setLastTargetHostId(host.host_id);
+        recordRecentHostId(host.host_id);
         setAccountActiveHostId(host.host_id);
         setSessionState('negotiating');
         setActiveTab('session');
@@ -326,14 +394,16 @@ export const App: React.FC = () => {
           },
           onMediaStream: (stream) => {
             setMediaStream(stream);
-            setSessionState('connected');
+            if (consentStateRef.current?.status !== 'pending') {
+              setSessionState('connected');
+            }
           },
           onStats: (nextStats) => {
             setStats(nextStats);
             if (nextStats.iceState === 'connected' || nextStats.iceState === 'completed') {
               setSlowNegotiationNotice(null);
             }
-            if (nextStats.connectionState === 'connected') {
+            if (nextStats.connectionState === 'connected' && sessionStateRef.current !== 'pending_consent') {
               setSessionState('connected');
             }
           },
@@ -361,6 +431,20 @@ export const App: React.FC = () => {
             setErrorMessage(reason);
             setSessionState('closed');
           },
+        });
+
+        controller.setConsentStateListener((state) => {
+          if (sessionRef.current !== controller) return;
+          setConsentState(state);
+          if (state.status === 'pending') {
+            setSessionState('pending_consent');
+          } else if (state.status === 'approved') {
+            setSessionState(sessionStateRef.current === 'connected' ? 'connected' : 'negotiating');
+          } else if (state.status === 'rejected') {
+            disposeActiveSession(false);
+            setErrorMessage(state.reason || COPY.errors.unauthorized);
+            setSessionState('closed');
+          }
         });
 
         sessionRef.current = controller;
@@ -485,6 +569,7 @@ export const App: React.FC = () => {
     setLocalHostBusy('starting');
     setLocalHostError(null);
     const current = localHostSettingsRef.current;
+    const security = hostSecurityPrefsRef.current;
     const version = localHostEventVersion.current;
     try {
       const start = startLocalHost({
@@ -502,6 +587,9 @@ export const App: React.FC = () => {
         clipboard_enabled: current.clipboardEnabled,
         ffmpeg_path: current.ffmpegPath.trim() || undefined,
         minimize_to_tray: current.minimizeToTray,
+        require_consent: security.requireConsent,
+        trusted_clients: security.trustedClients,
+        file_receive_dir: security.fileReceiveDir.trim() || undefined,
       });
       localHostStartRef.current = start;
       const next = await start;
@@ -604,7 +692,7 @@ export const App: React.FC = () => {
   };
 
   const selfControllingHostId =
-    activeHost && (sessionState === 'connected' || sessionState === 'negotiating')
+    activeHost && (sessionState === 'connected' || sessionState === 'negotiating' || sessionState === 'pending_consent')
       ? activeHost.host_id
       : null;
 
@@ -630,6 +718,8 @@ export const App: React.FC = () => {
       return;
     }
     setPendingSwitchHostId(null);
+    setConsentState(null);
+    setLastTargetHostId(hostId);
     setSessionState('authenticating');
     const ok = signalingRef.current?.requestSession(hostId, settings.clientName, forceSwitch);
     if (!ok) {
@@ -646,6 +736,20 @@ export const App: React.FC = () => {
     setPendingSwitchHostId(null);
     setSessionState('idle');
     setErrorMessage(null);
+  };
+
+  /** 取消正在发起或等待同意的远程连接并返回设备目录。 */
+  const handleCancelConnect = () => {
+    handleDisconnect();
+    setActiveTab('devices');
+  };
+
+  /** 重试连接最近一次目标主机。 */
+  const handleRetryConnect = () => {
+    const targetId = activeHost?.host_id ?? lastTargetHostId;
+    if (targetId) {
+      handleConnectHost(targetId, false);
+    }
   };
 
   /** 解绑当前账号下的设备，成功后刷新目录，失败时保留错误提示。 */
@@ -773,7 +877,9 @@ export const App: React.FC = () => {
           localHostBusy={localHostBusy}
           localHostError={localHostError}
           localHostSettings={localHostSettings}
+          hostSecurityPrefs={hostSecurityPrefs}
           onChangeLocalHostSettings={setLocalHostSettings}
+          onChangeHostSecurityPrefs={handleChangeHostSecurityPrefs}
           onToggleMinimizeToTray={handleToggleMinimizeToTray}
           onStartLocalHost={handleManualStartLocalHost}
           onStopLocalHost={handleStopLocalHost}
@@ -799,8 +905,11 @@ export const App: React.FC = () => {
             max_width: settings.defaultMaxWidth,
           }}
           errorMessage={errorMessage}
+          consentState={consentState}
           onGoDevices={() => setActiveTab('devices')}
           onDisconnect={handleDisconnect}
+          onCancelConnect={handleCancelConnect}
+          onRetryConnect={activeHost?.host_id || lastTargetHostId ? handleRetryConnect : undefined}
         />
       )}
 
@@ -813,6 +922,54 @@ export const App: React.FC = () => {
           onUpdateThemeToken={handleUpdateThemeToken}
           onResetTheme={handleResetTheme}
         />
+      )}
+
+      {hostConsentRequest && (
+        <div className="host-consent-backdrop" role="presentation">
+          <div
+            className="surface-card host-consent-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="host-consent-modal-title"
+            data-testid="host-consent-modal"
+          >
+            <h2 id="host-consent-modal-title" className="card-title">
+              {COPY.localHost.consentModalTitle}
+            </h2>
+            <p className="card-subtitle" style={{ marginBottom: 6 }}>
+              {`${hostConsentRequest.client_name} 请求远程控制本机`}
+            </p>
+            <p className="field-hint" style={{ marginTop: 0 }}>
+              {COPY.localHost.consentModalDesc(hostConsentRequest.client_name)}
+            </p>
+            <div className="host-consent-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                data-testid="host-consent-approve-btn"
+                onClick={() => void handleHostConsentDecision('approve')}
+              >
+                {COPY.localHost.consentApprove}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="host-consent-trust-btn"
+                onClick={() => void handleHostConsentDecision('approve_and_trust')}
+              >
+                {COPY.localHost.consentApproveAndTrust}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                data-testid="host-consent-reject-btn"
+                onClick={() => void handleHostConsentDecision('reject')}
+              >
+                {COPY.localHost.consentReject}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </AppShell>
   );

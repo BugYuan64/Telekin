@@ -13,6 +13,7 @@ pub mod config;
 pub mod desktop_controller;
 pub mod display;
 pub mod encoder;
+pub mod file_transfer;
 pub mod input;
 pub mod ipc_server;
 pub mod media_transport;

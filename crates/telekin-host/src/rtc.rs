@@ -11,19 +11,20 @@
 //!
 //! 通过 Tokio 调度采集、编码和数据通道任务。上层信令负责账号认证、会话路由和重连。
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::{Duration, Instant};
 
 use telekin_protocol::{
-    CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth, ControlMessage,
-    CursorShapeKind, HostFeatureState, IceServerConfig, MEDIA_CHANNEL_LABEL,
-    MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode, MonitorInfo, POINTER_CHANNEL_LABEL,
-    PointerMessage, PrivilegeLevel, SignalingMessage, StreamConfig, VideoCodec,
-    VirtualDisplayCommand,
+    CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth, ConsentStatus,
+    ControlMessage, CursorShapeKind, FILE_CHANNEL_LABEL, HostFeatureState, IceServerConfig,
+    MAX_VIRTUAL_MONITORS, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode,
+    MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, PrivilegeLevel, SignalingMessage,
+    StreamConfig, VideoCodec, VirtualDisplayCommand,
 };
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
@@ -63,6 +64,7 @@ use crate::encoder::{
     EncoderParams, ResolvedEncoder, VideoEncodeProfile, VideoEncoder, build_profile_ffmpeg_args,
     compute_output_dimensions,
 };
+use crate::file_transfer::{FileOfferResult, FileTransferReceiver, decode_file_chunk};
 use crate::media_transport::{
     EncodedVideoFrame, HostCodecCapabilities, MAX_DELTA_FRAME_AGE, probe_codec_capabilities,
     send_frame_over_data_channel,
@@ -70,8 +72,57 @@ use crate::media_transport::{
 use crate::service::{
     detect_privilege_level, ensure_thread_on_input_desktop, query_service_status, trigger_send_sas,
 };
+use crate::signaling::{ConsentHandler, HostConsentDecision};
 
 const DISABLED_FEATURE_MESSAGE: &str = "主机已禁用输入（--disable-input），无法执行此桌面操作";
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 会话级本机接入确认配置（默认不启用确认回调，保留同账号无人值守直连）。
+#[derive(Clone, Default)]
+pub(crate) struct SessionConsentOptions {
+    pub handler: Option<ConsentHandler>,
+    pub trusted_clients: Arc<RwLock<HashSet<String>>>,
+}
+
+fn is_client_trusted(
+    client_name: &str,
+    config_trusted: &[String],
+    runtime_trusted: &HashSet<String>,
+) -> bool {
+    let trimmed = client_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    runtime_trusted.contains(trimmed)
+        || config_trusted.iter().any(|entry| entry.trim() == trimmed)
+}
+
+/// 在本机确认放行前挂起媒体与桌面同步管线，会话关闭时立即退出。
+async fn wait_for_consent(
+    approved: &AtomicBool,
+    notify: &Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    while !approved.load(Ordering::Acquire) {
+        if *shutdown_rx.borrow() {
+            return false;
+        }
+        let notified = notify.notified();
+        if approved.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            _ = notified => {}
+        }
+    }
+    !*shutdown_rx.borrow()
+}
 
 type DataChannelSlot = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
 
@@ -366,12 +417,19 @@ impl SessionFeatures {
         let service = query_service_status();
         let display = DisplayTopologyManager::probe_virtual_display();
         let state = live.borrow().clone();
+        let max_virtual_monitors = if display.driver_name.is_some() {
+            MAX_VIRTUAL_MONITORS
+        } else {
+            0
+        };
         let snapshot = HostFeatureState {
             privilege_level: service.privilege_level,
             can_send_sas: service.can_send_sas,
             privacy_screen: self.privacy_screen.current_mode(),
             virtual_display_driver: display.driver_name,
             virtual_monitor_count: display.virtual_monitor_count,
+            max_virtual_monitors,
+            auto_restore_display_on_disconnect: true,
             active_codec: state.codec,
             active_chroma: state.chroma,
             active_color_depth: state.color_depth,
@@ -435,6 +493,7 @@ async fn update_display(
 ) -> Result<String, String> {
     let mut controller = input.lock().await;
     let message = features.with_display(|manager| {
+        let is_restore = matches!(command, VirtualDisplayCommand::RestoreAll);
         let result = match command {
             VirtualDisplayCommand::ApplyMode {
                 monitor_index,
@@ -449,13 +508,27 @@ async fn update_display(
                     .ok_or_else(|| format!("找不到显示器 {monitor_index}"))?;
                 manager.apply_mode(monitor, width, height, refresh_hz)
             }
+            VirtualDisplayCommand::CreateVirtualDisplay {
+                width,
+                height,
+                refresh_hz,
+            } => {
+                let monitors = enumerate_monitors(test_pattern);
+                manager.create_virtual_display(&monitors, width, height, refresh_hz)
+            }
+            VirtualDisplayCommand::RemoveVirtualDisplay { monitor_index } => {
+                let monitors = enumerate_monitors(test_pattern);
+                manager.remove_virtual_display(&monitors, monitor_index)
+            }
             VirtualDisplayCommand::RestoreAll => manager.restore_all(),
             VirtualDisplayCommand::RefreshTopology => Ok("已刷新显示拓扑".into()),
         };
-        // 恢复操作可能只成功一部分，仍须同步坐标并使旧观测失效。
-        let fresh_monitors = enumerate_monitors(test_pattern);
-        agent_hub.update_monitors(fresh_monitors.clone());
-        replace_monitors(live, &mut controller, fresh_monitors);
+        // 恢复操作可能只成功一部分，仍须同步坐标并使旧观测失效；变更成功时刷新拓扑。
+        if result.is_ok() || is_restore {
+            let fresh_monitors = enumerate_monitors(test_pattern);
+            agent_hub.update_monitors(fresh_monitors.clone());
+            replace_monitors(live, &mut controller, fresh_monitors);
+        }
         result
     })?;
     Ok(message)
@@ -557,6 +630,7 @@ impl HostRtcSession {
             signaling_tx,
             agent_hub,
             codec_caps,
+            SessionConsentOptions::default(),
         )
         .await
     }
@@ -573,6 +647,7 @@ impl HostRtcSession {
         signaling_tx: mpsc::Sender<SignalingMessage>,
         agent_hub: Arc<AgentControlHub>,
         codec_caps: HostCodecCapabilities,
+        consent: SessionConsentOptions,
     ) -> Result<Self, String> {
         let mut media_engine = MediaEngine::default();
 
@@ -710,6 +785,18 @@ impl HostRtcSession {
         let takeover_signal = agent_hub.takeover_signal();
         let counters = Arc::new(TelemetryCounters::new(&config));
         let control_dc_slot: DataChannelSlot = Arc::new(Mutex::new(None));
+        let file_receiver = Arc::new(Mutex::new(FileTransferReceiver::new(
+            config.file_receive_dir.clone(),
+        )));
+
+        let trusted = {
+            let guard = consent.trusted_clients.read().await;
+            is_client_trusted(&client_name, &config.trusted_clients, &guard)
+        };
+        let needs_consent = config.require_consent && !trusted && consent.handler.is_some();
+        let consent_approved = Arc::new(AtomicBool::new(!needs_consent));
+        let consent_notify = Arc::new(Notify::new());
+
         let features = Arc::new(SessionFeatures {
             privacy_screen: Arc::new(DwmPrivacyScreen::new()),
             display_manager: Arc::new(SyncMutex::new(DisplayTopologyManager::new())),
@@ -766,16 +853,20 @@ impl HostRtcSession {
             let sid = session_id.clone();
             let sd_tx = shutdown_tx.clone();
             let input_ref = Arc::clone(&input);
+            let file_receiver_ref = Arc::clone(&file_receiver);
             let features = Arc::clone(&features);
             let cfg_tx = stream_cfg_tx.clone();
+            let rtc_failed_tx_for_pc = rtc_failed_tx.clone();
+            let signaling_tx_for_pc = signaling_tx.clone();
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let sid = sid.clone();
                 let sd_tx = sd_tx.clone();
                 let input_ref = Arc::clone(&input_ref);
+                let file_receiver_ref = Arc::clone(&file_receiver_ref);
                 let features = Arc::clone(&features);
                 let cfg_tx = cfg_tx.clone();
-                let rtc_failed_tx = rtc_failed_tx.clone();
-                let signaling_tx = signaling_tx.clone();
+                let rtc_failed_tx = rtc_failed_tx_for_pc.clone();
+                let signaling_tx = signaling_tx_for_pc.clone();
                 Box::pin(async move {
                     info!(session_id = %sid, state = ?state, "WebRTC 连接状态变更");
                     match state {
@@ -796,6 +887,7 @@ impl HostRtcSession {
                                 }
                                 let _ = sd_tx.send(true);
                             }
+                            file_receiver_ref.lock().await.cancel_all();
                             if state == RTCPeerConnectionState::Failed {
                                 let close = SignalingMessage::SessionClose {
                                     session_id: sid,
@@ -816,6 +908,125 @@ impl HostRtcSession {
                     }
                 })
             }));
+        }
+
+        // 2.5 若开启本机接入确认且该控制端尚未永久信任，则挂起媒体与输入直至用户确认。
+        if needs_consent
+            && let Some(handler) = consent.handler.clone()
+        {
+            let sid = session_id.clone();
+            let host_name = config.display_name.clone();
+            let client_name_for_consent = client_name.clone();
+            let trusted_clients = Arc::clone(&consent.trusted_clients);
+            let consent_approved = Arc::clone(&consent_approved);
+            let consent_notify = Arc::clone(&consent_notify);
+            let dc_slot = Arc::clone(&control_dc_slot);
+            let features = Arc::clone(&features);
+            let cfg_tx = stream_cfg_tx.clone();
+            let agent_hub = Arc::clone(&agent_hub);
+            let signaling_tx = signaling_tx.clone();
+            let sd_tx = shutdown_tx.clone();
+            let mut sd_rx = shutdown_rx.clone();
+            let rtc_failed_tx = rtc_failed_tx.clone();
+
+            tokio::spawn(async move {
+                let (reply_tx, reply_rx) = oneshot::channel::<HostConsentDecision>();
+                handler(sid.clone(), client_name_for_consent.clone(), reply_tx);
+
+                let decision = tokio::select! {
+                    biased;
+                    changed = sd_rx.changed() => {
+                        if changed.is_err() || *sd_rx.borrow() {
+                            return;
+                        }
+                        None
+                    }
+                    res = tokio::time::timeout(CONSENT_TIMEOUT, reply_rx) => Some(res),
+                };
+                let Some(decision) = decision else {
+                    return;
+                };
+
+                match decision {
+                    Ok(Ok(HostConsentDecision::Approve))
+                    | Ok(Ok(HostConsentDecision::ApproveAndTrust)) => {
+                        if matches!(decision, Ok(Ok(HostConsentDecision::ApproveAndTrust))) {
+                            let trimmed = client_name_for_consent.trim();
+                            if !trimmed.is_empty() {
+                                trusted_clients.write().await.insert(trimmed.to_string());
+                            }
+                        }
+                        consent_approved.store(true, Ordering::Release);
+                        consent_notify.notify_waiters();
+
+                        let dc = dc_slot.lock().await.clone();
+                        if let Some(dc) =
+                            dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open)
+                        {
+                            send_control(
+                                &dc,
+                                ControlMessage::SessionConsentState {
+                                    status: ConsentStatus::Approved,
+                                    host_name,
+                                    client_name: client_name_for_consent,
+                                    reason: None,
+                                },
+                            )
+                            .await;
+                            features.send_snapshot(&dc, &cfg_tx).await;
+                            let snapshot = agent_hub.snapshot().await;
+                            send_control(&dc, ControlMessage::AgentReportSnapshot(snapshot)).await;
+                        }
+                    }
+                    other => {
+                        let reason_text = match other {
+                            Ok(Ok(HostConsentDecision::Reject(Some(reason))))
+                                if !reason.trim().is_empty() =>
+                            {
+                                reason
+                            }
+                            Ok(Ok(HostConsentDecision::Reject(_))) => {
+                                "本机用户拒绝了远程控制请求".to_string()
+                            }
+                            Ok(Err(_)) => "本机确认请求已取消".to_string(),
+                            Err(_) => "等待本机用户确认超时（60秒）".to_string(),
+                            Ok(Ok(HostConsentDecision::Approve | HostConsentDecision::ApproveAndTrust)) => {
+                                unreachable!()
+                            }
+                        };
+                        let dc = dc_slot.lock().await.clone();
+                        if let Some(dc) =
+                            dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open)
+                        {
+                            send_control(
+                                &dc,
+                                ControlMessage::SessionConsentState {
+                                    status: ConsentStatus::Rejected,
+                                    host_name,
+                                    client_name: client_name_for_consent,
+                                    reason: Some(reason_text.clone()),
+                                },
+                            )
+                            .await;
+                            tokio::select! {
+                                _ = sd_rx.changed() => {}
+                                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            }
+                        }
+                        let close = SignalingMessage::SessionClose {
+                            session_id: sid,
+                            reason: Some(format!("consent_rejected: {reason_text}")),
+                        };
+                        if let Err(mpsc::error::TrySendError::Full(close)) =
+                            signaling_tx.try_send(close)
+                        {
+                            let _ = signaling_tx.send(close).await;
+                        }
+                        let _ = sd_tx.send(true);
+                        rtc_failed_tx.send_replace(true);
+                    }
+                }
+            });
         }
 
         // 3. 对 RTCP PLI/FIR 限频，优先等待自然关键帧，同时处理 REMB
@@ -893,26 +1104,32 @@ impl HostRtcSession {
             });
         }
 
-        // 4. 绑定控制端创建的 输入与媒体 DataChannel
+        // 4. 绑定控制端创建的 输入、媒体与文件传输 DataChannel
         {
             let input_ref = Arc::clone(&input);
             let agent_hub_ref = Arc::clone(&agent_hub);
             let client_name_ref = client_name.clone();
+            let host_name_ref = config.display_name.clone();
             let takeover_signal = takeover_signal.clone();
             let cfg_tx = stream_cfg_tx.clone();
             let features = Arc::clone(&features);
             let test_pattern = config.test_pattern;
             let dc_slot = Arc::clone(&control_dc_slot);
+            let file_receiver_ref = Arc::clone(&file_receiver);
+            let consent_approved_ref = Arc::clone(&consent_approved);
 
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let label = dc.label().to_owned();
                 let input_ref = Arc::clone(&input_ref);
                 let agent_hub_ref = Arc::clone(&agent_hub_ref);
                 let client_name_ref = client_name_ref.clone();
+                let host_name_ref = host_name_ref.clone();
                 let takeover_signal = takeover_signal.clone();
                 let cfg_tx = cfg_tx.clone();
                 let features = Arc::clone(&features);
                 let dc_slot = Arc::clone(&dc_slot);
+                let file_receiver_ref = Arc::clone(&file_receiver_ref);
+                let consent_approved_ref = Arc::clone(&consent_approved_ref);
 
                 Box::pin(async move {
                     info!(channel = %label, "已接入控制端 DataChannel");
@@ -931,12 +1148,65 @@ impl HostRtcSession {
                         }));
                     } else if label == MEDIA_KEYFRAME_CHANNEL_LABEL {
                         *features.media_key_dc_slot.lock().await = Some(dc);
+                    } else if label == FILE_CHANNEL_LABEL {
+                        let file_receiver = Arc::clone(&file_receiver_ref);
+                        let dc_slot = Arc::clone(&dc_slot);
+                        let consent_approved = Arc::clone(&consent_approved_ref);
+                        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                            let file_receiver = Arc::clone(&file_receiver);
+                            let dc_slot = Arc::clone(&dc_slot);
+                            let consent_approved = Arc::clone(&consent_approved);
+                            Box::pin(async move {
+                                if !consent_approved.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let Some((transfer_id, offset, payload)) =
+                                    decode_file_chunk(&msg.data)
+                                else {
+                                    warn!(
+                                        len = msg.data.len(),
+                                        "忽略格式无效的文件传输二进制分片帧"
+                                    );
+                                    return;
+                                };
+                                let outcome = file_receiver
+                                    .lock()
+                                    .await
+                                    .write_chunk(transfer_id, offset, payload);
+                                let reply = match outcome {
+                                    Ok(Some((saved_path, bytes_written))) => {
+                                        Some(ControlMessage::FileTransferComplete {
+                                            transfer_id: transfer_id.to_string(),
+                                            saved_path,
+                                            bytes_written,
+                                            skipped: false,
+                                        })
+                                    }
+                                    Ok(None) => None,
+                                    Err(reason) => Some(ControlMessage::FileTransferError {
+                                        transfer_id: transfer_id.to_string(),
+                                        reason,
+                                    }),
+                                };
+                                if let Some(reply) = reply {
+                                    let control_dc = dc_slot.lock().await.clone();
+                                    if let Some(control_dc) = control_dc {
+                                        send_control(&control_dc, reply).await;
+                                    }
+                                }
+                            })
+                        }));
                     } else if label == POINTER_CHANNEL_LABEL {
                         *features.pointer_dc_slot.lock().await = Some(Arc::clone(&dc));
                         let slot = Arc::clone(&features.pointer_slot);
+                        let consent_approved = Arc::clone(&consent_approved_ref);
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let slot = Arc::clone(&slot);
+                            let consent_approved = Arc::clone(&consent_approved);
                             Box::pin(async move {
+                                if !consent_approved.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 let Ok(parsed) =
                                     serde_json::from_slice::<PointerMessage>(&msg.data)
                                 else {
@@ -964,11 +1234,41 @@ impl HostRtcSession {
                         let features_for_open = Arc::downgrade(&features);
                         let cfg_tx_for_open = cfg_tx.clone();
                         let hub_for_open = Arc::clone(&agent_hub_ref);
+                        let consent_approved_for_open = Arc::clone(&consent_approved_ref);
+                        let host_name_for_open = host_name_ref.clone();
+                        let client_name_for_open = client_name_ref.clone();
                         dc.on_open(Box::new(move || {
+                            let host_name_for_open = host_name_for_open.clone();
+                            let client_name_for_open = client_name_for_open.clone();
                             Box::pin(async move {
                                 if let (Some(dc), Some(features)) =
                                     (dc_for_open.upgrade(), features_for_open.upgrade())
                                 {
+                                    if !consent_approved_for_open.load(Ordering::Acquire) {
+                                        send_control(
+                                            &dc,
+                                            ControlMessage::SessionConsentState {
+                                                status: ConsentStatus::Pending,
+                                                host_name: host_name_for_open,
+                                                client_name: client_name_for_open,
+                                                reason: None,
+                                            },
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    if needs_consent {
+                                        send_control(
+                                            &dc,
+                                            ControlMessage::SessionConsentState {
+                                                status: ConsentStatus::Approved,
+                                                host_name: host_name_for_open,
+                                                client_name: client_name_for_open,
+                                                reason: None,
+                                            },
+                                        )
+                                        .await;
+                                    }
                                     features.send_snapshot(&dc, &cfg_tx_for_open).await;
                                     let snapshot = hub_for_open.snapshot().await;
                                     send_control(
@@ -984,6 +1284,8 @@ impl HostRtcSession {
                         let client_name_for_msg = client_name_ref.clone();
                         let cfg_tx_for_msg = cfg_tx.clone();
                         let features_for_msg = Arc::downgrade(&features);
+                        let file_receiver_for_msg = Arc::clone(&file_receiver_ref);
+                        let consent_approved_for_msg = Arc::clone(&consent_approved_ref);
 
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let dc_for_reply = dc_for_reply.clone();
@@ -993,6 +1295,8 @@ impl HostRtcSession {
                             let takeover_signal = takeover_signal.clone();
                             let cfg_tx_for_msg = cfg_tx_for_msg.clone();
                             let features_for_msg = features_for_msg.clone();
+                            let file_receiver_for_msg = Arc::clone(&file_receiver_for_msg);
+                            let consent_approved_for_msg = Arc::clone(&consent_approved_for_msg);
 
                             Box::pin(async move {
                                 let Ok(text) = std::str::from_utf8(&msg.data) else {
@@ -1007,6 +1311,16 @@ impl HostRtcSession {
                                 else {
                                     return;
                                 };
+                                if !consent_approved_for_msg.load(Ordering::Acquire) {
+                                    if let ControlMessage::PingControl { ts_ms } = parsed {
+                                        send_control(
+                                            &dc_for_reply,
+                                            ControlMessage::PongControl { ts_ms },
+                                        )
+                                        .await;
+                                    }
+                                    return;
+                                }
                                 match parsed {
                                     ControlMessage::MouseButton {
                                         button,
@@ -1276,6 +1590,58 @@ impl HostRtcSession {
                                     ControlMessage::RequestKeyframe => {
                                         features.capture.request_keyframe(&cfg_tx_for_msg, false);
                                     }
+                                    ControlMessage::FileTransferOffer {
+                                        transfer_id,
+                                        file_name,
+                                        file_size,
+                                        conflict_policy,
+                                    } => {
+                                        let reply = match file_receiver_for_msg
+                                            .lock()
+                                            .await
+                                            .begin_offer(
+                                                transfer_id.clone(),
+                                                &file_name,
+                                                file_size,
+                                                conflict_policy,
+                                            ) {
+                                            Ok(FileOfferResult::Accepted {
+                                                offset,
+                                                resolved_name,
+                                                receive_dir,
+                                            }) => ControlMessage::FileTransferAccept {
+                                                transfer_id,
+                                                offset,
+                                                resolved_name,
+                                                receive_dir,
+                                            },
+                                            Ok(FileOfferResult::Skipped { saved_path }) => {
+                                                ControlMessage::FileTransferComplete {
+                                                    transfer_id,
+                                                    saved_path,
+                                                    bytes_written: 0,
+                                                    skipped: true,
+                                                }
+                                            }
+                                            Ok(FileOfferResult::Completed {
+                                                saved_path,
+                                                bytes_written,
+                                            }) => ControlMessage::FileTransferComplete {
+                                                transfer_id,
+                                                saved_path,
+                                                bytes_written,
+                                                skipped: false,
+                                            },
+                                            Err(reason) => ControlMessage::FileTransferError {
+                                                transfer_id,
+                                                reason,
+                                            },
+                                        };
+                                        send_control(&dc_for_reply, reply).await;
+                                    }
+                                    ControlMessage::FileTransferCancel { transfer_id } => {
+                                        file_receiver_for_msg.lock().await.cancel(&transfer_id);
+                                    }
                                     ControlMessage::PingControl { ts_ms } => {
                                         if let Ok(raw) =
                                             serde_json::to_string(&ControlMessage::PongControl {
@@ -1293,7 +1659,11 @@ impl HostRtcSession {
                                     | ControlMessage::AgentReportSnapshot(_)
                                     | ControlMessage::HostTelemetry { .. }
                                     | ControlMessage::PongControl { .. }
-                                    | ControlMessage::CursorShape { .. } => {}
+                                    | ControlMessage::CursorShape { .. }
+                                    | ControlMessage::FileTransferAccept { .. }
+                                    | ControlMessage::FileTransferComplete { .. }
+                                    | ControlMessage::FileTransferError { .. }
+                                    | ControlMessage::SessionConsentState { .. } => {}
                                 }
                             })
                         }));
@@ -1312,6 +1682,8 @@ impl HostRtcSession {
             let counters_clone = Arc::clone(&counters);
             let sd_rx = shutdown_rx.clone();
             let live_rx = stream_cfg_rx.clone();
+            let consent_approved = Arc::clone(&consent_approved);
+            let consent_notify = Arc::clone(&consent_notify);
             tokio::spawn(async move {
                 run_video_pipeline(
                     cfg_clone,
@@ -1325,6 +1697,8 @@ impl HostRtcSession {
                     },
                     live_rx,
                     sd_rx,
+                    consent_approved,
+                    consent_notify,
                 )
                 .await;
             });
@@ -1337,6 +1711,8 @@ impl HostRtcSession {
             let counters_clone = Arc::clone(&counters);
             let live_rx = stream_cfg_rx.clone();
             let sd_rx = shutdown_rx.clone();
+            let consent_approved = Arc::clone(&consent_approved);
+            let consent_notify = Arc::clone(&consent_notify);
             tokio::spawn(async move {
                 run_audio_pipeline(
                     ffmpeg_path,
@@ -1344,6 +1720,8 @@ impl HostRtcSession {
                     counters_clone,
                     live_rx,
                     sd_rx,
+                    consent_approved,
+                    consent_notify,
                 )
                 .await;
             });
@@ -1354,7 +1732,12 @@ impl HostRtcSession {
             let controller = Arc::clone(&input);
             let dc_slot = Arc::clone(&control_dc_slot);
             let mut sd_rx = shutdown_rx.clone();
+            let consent_approved = Arc::clone(&consent_approved);
+            let consent_notify = Arc::clone(&consent_notify);
             tokio::spawn(async move {
+                if !wait_for_consent(&consent_approved, &consent_notify, &mut sd_rx).await {
+                    return;
+                }
                 let mut ticker = tokio::time::interval(Duration::from_millis(250));
                 loop {
                     tokio::select! {
@@ -1420,7 +1803,12 @@ impl HostRtcSession {
             let pointer_dc_slot = Arc::clone(&features.pointer_dc_slot);
             let live_rx = stream_cfg_rx.clone();
             let mut sd_rx = shutdown_rx.clone();
+            let consent_approved = Arc::clone(&consent_approved);
+            let consent_notify = Arc::clone(&consent_notify);
             tokio::spawn(async move {
+                if !wait_for_consent(&consent_approved, &consent_notify, &mut sd_rx).await {
+                    return;
+                }
                 let mut ticker = tokio::time::interval(Duration::from_millis(16));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_shape: Option<(CursorShapeKind, Weak<RTCDataChannel>)> = None;
@@ -1526,6 +1914,7 @@ impl HostRtcSession {
             cleanup: SessionCleanup {
                 shutdown_tx: shutdown_tx.clone(),
                 input: Arc::clone(&input),
+                file_receiver,
                 features,
             },
             session_id,
@@ -1609,6 +1998,7 @@ impl HostRtcSession {
                 controller.invalidate_observations();
             }
         }
+        self.cleanup.file_receiver.lock().await.cancel_all();
         let _ = self.pc.close().await;
     }
 }
@@ -1617,6 +2007,7 @@ impl HostRtcSession {
 struct SessionCleanup {
     shutdown_tx: watch::Sender<bool>,
     input: Arc<Mutex<DesktopController>>,
+    file_receiver: Arc<Mutex<FileTransferReceiver>>,
     features: Arc<SessionFeatures>,
 }
 
@@ -1625,6 +2016,9 @@ impl Drop for SessionCleanup {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.features.restore();
+        if let Ok(mut receiver) = self.file_receiver.try_lock() {
+            receiver.cancel_all();
+        }
         if let Ok(mut input) = self.input.try_lock() {
             input.human_release_all();
             if !input.ownership_state().mode.is_agent() {
@@ -1834,6 +2228,7 @@ fn run_capture_thread(
 
 /// 独占阻塞线程采集 BGRA 并写入 FFmpeg，异步分发完整视频访问单元。
 /// 结构变化或关键帧恢复超时才重建编码器。启动失败等待一秒再试，关闭时等待采集线程退出。
+#[allow(clippy::too_many_arguments)]
 async fn run_video_pipeline(
     config: HostConfig,
     resolved_encoder: ResolvedEncoder,
@@ -1842,7 +2237,12 @@ async fn run_video_pipeline(
     routing: VideoRouting,
     mut live_rx: watch::Receiver<LiveStreamState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    consent_approved: Arc<AtomicBool>,
+    consent_notify: Arc<Notify>,
 ) {
+    if !wait_for_consent(&consent_approved, &consent_notify, &mut shutdown_rx).await {
+        return;
+    }
     let start = Instant::now();
     let mut frame_id = 0u32;
     let (commands, receiver) = std::sync::mpsc::channel::<CaptureCommand>();
@@ -2052,7 +2452,12 @@ async fn run_audio_pipeline(
     counters: Arc<TelemetryCounters>,
     mut live_rx: watch::Receiver<LiveStreamState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    consent_approved: Arc<AtomicBool>,
+    consent_notify: Arc<Notify>,
 ) {
+    if !wait_for_consent(&consent_approved, &consent_notify, &mut shutdown_rx).await {
+        return;
+    }
     while !*shutdown_rx.borrow() {
         let enabled = live_rx.borrow_and_update().audio_enabled;
         if !enabled {
@@ -2206,5 +2611,52 @@ mod tests {
         assert_eq!(smooth_remb_kbps(0, 4000), 4000);
         assert_eq!(smooth_remb_kbps(4000, 12000), 6000);
         assert_eq!(smooth_remb_kbps(6000, 2000), 5000);
+    }
+
+    #[test]
+    fn trusted_client_matching_checks_config_and_runtime_sets() {
+        let config_trusted = vec![" Work-Laptop ".to_string()];
+        let mut runtime_trusted = HashSet::new();
+        runtime_trusted.insert("Tablet-Pro".to_string());
+
+        assert!(is_client_trusted("Work-Laptop", &config_trusted, &runtime_trusted));
+        assert!(is_client_trusted("Tablet-Pro", &config_trusted, &runtime_trusted));
+        assert!(!is_client_trusted("Unknown", &config_trusted, &runtime_trusted));
+        assert!(!is_client_trusted("   ", &config_trusted, &runtime_trusted));
+    }
+
+    #[tokio::test]
+    async fn consent_gate_blocks_until_approved_or_shutdown() {
+        // Immediate return when already approved (default unattended mode).
+        let approved = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(Notify::new());
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        assert!(wait_for_consent(&approved, &notify, &mut sd_rx).await);
+
+        // Blocks until notified and approved.
+        let approved = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        let approved_bg = Arc::clone(&approved);
+        let notify_bg = Arc::clone(&notify);
+        let waiter = tokio::spawn(async move {
+            wait_for_consent(&approved_bg, &notify_bg, &mut sd_rx).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        approved.store(true, Ordering::Release);
+        notify.notify_waiters();
+        assert!(waiter.await.unwrap());
+
+        // Returns false promptly on shutdown before approval.
+        let approved = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+        let waiter = tokio::spawn(async move {
+            wait_for_consent(&approved, &notify, &mut sd_rx).await
+        });
+        tokio::task::yield_now().await;
+        let _ = sd_tx.send(true);
+        assert!(!waiter.await.unwrap());
     }
 }

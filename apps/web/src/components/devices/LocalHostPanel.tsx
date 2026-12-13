@@ -9,7 +9,7 @@ import {
   type HostEncoderPreference, type LocalHostEnvInfo, type LocalHostLifecycle, type LocalHostStatusSnapshot,
   type Stage3CapabilitiesSnapshot,
 } from '../../desktop/tauriBridge';
-import type { LocalHostSettings, PrivilegeLevel } from '../../protocol/messages';
+import type { HostSecurityPrefs, LocalHostSettings, PrivilegeLevel } from '../../protocol/messages';
 
 interface LocalHostPanelProps {
   embedded?: boolean;
@@ -18,7 +18,9 @@ interface LocalHostPanelProps {
   busy?: 'starting' | 'stopping' | 'probing' | null;
   errorMessage?: string | null;
   settings: LocalHostSettings;
+  securityPrefs?: HostSecurityPrefs;
   onChangeSettings?: (settings: LocalHostSettings) => void;
+  onChangeSecurityPrefs?: (prefs: HostSecurityPrefs) => void;
   onToggleMinimizeToTray?: (checked: boolean) => void;
   onStart?: () => void;
   onStop?: () => void;
@@ -54,8 +56,19 @@ const qualityFields = [
 
 /** Locks startup settings while the host is running and keeps tray preferences editable. */
 export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
-  embedded = false, env, status, busy, errorMessage, settings, onChangeSettings, onToggleMinimizeToTray,
-  onStart, onStop, onReprobe,
+  embedded = false,
+  env,
+  status,
+  busy,
+  errorMessage,
+  settings,
+  securityPrefs,
+  onChangeSettings,
+  onChangeSecurityPrefs,
+  onToggleMinimizeToTray,
+  onStart,
+  onStop,
+  onReprobe,
 }) => {
   const [expanded, setExpanded] = useState(embedded);
   const [stage3Caps, setStage3Caps] = useState<Stage3CapabilitiesSnapshot | null>(null);
@@ -111,6 +124,27 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
   /** Merges a field edit into the settings persisted by the parent. */
   const update = <K extends keyof LocalHostSettings>(key: K, value: LocalHostSettings[K]) => {
     onChangeSettings?.({ ...settings, [key]: value });
+  };
+
+  const effectiveSecurity: HostSecurityPrefs = securityPrefs ?? {
+    requireConsent: Boolean(settings.requireConsent),
+    trustedClients: settings.trustedClients ?? [],
+    fileReceiveDir: settings.fileReceiveDir ?? '',
+  };
+  const canEditSecurity = Boolean(onChangeSecurityPrefs || onChangeSettings);
+
+  /** 同步更新本机安全确认、信任列表与文件接收目录偏好。 */
+  const updateSecurity = (patch: Partial<HostSecurityPrefs>) => {
+    const next: HostSecurityPrefs = { ...effectiveSecurity, ...patch };
+    onChangeSecurityPrefs?.(next);
+    if (onChangeSettings) {
+      onChangeSettings({
+        ...settings,
+        requireConsent: next.requireConsent,
+        trustedClients: next.trustedClients,
+        fileReceiveDir: next.fileReceiveDir,
+      });
+    }
   };
 
   return (
@@ -267,6 +301,51 @@ export const LocalHostPanel: React.FC<LocalHostPanelProps> = ({
                   }}
                 />
               </label>
+              <label className="toggle-row toggle-row-stacked">
+                <span className="toggle-row-text">
+                  <span>{copy.requireConsentToggle}</span>
+                  <span className="field-hint" style={{ marginTop: 2 }}>{copy.requireConsentDesc}</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={effectiveSecurity.requireConsent}
+                  disabled={running || Boolean(busy) || !canEditSecurity}
+                  data-testid="local-host-require-consent-toggle"
+                  onChange={(event) => updateSecurity({ requireConsent: event.target.checked })}
+                />
+              </label>
+            </div>
+            <div className="local-host-security-extra">
+              <label>
+                <span className="field-label">{copy.fileReceiveDirLabel}</span>
+                <input
+                  className="input mono"
+                  value={effectiveSecurity.fileReceiveDir}
+                  placeholder={copy.fileReceiveDirPlaceholder}
+                  disabled={running || Boolean(busy) || !canEditSecurity}
+                  data-testid="local-host-file-receive-dir"
+                  onChange={(event) => updateSecurity({ fileReceiveDir: event.target.value })}
+                />
+              </label>
+              <div className="local-host-trusted-row" data-testid="local-host-trusted-clients">
+                <span className="pill">
+                  {copy.trustedClientsLabel}：{effectiveSecurity.trustedClients.length}
+                </span>
+                {effectiveSecurity.trustedClients.map((client) => (
+                  <span key={client} className="pill" data-tone="ok">{client}</span>
+                ))}
+                {effectiveSecurity.trustedClients.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!canEditSecurity}
+                    data-testid="clear-trusted-clients-btn"
+                    onClick={() => updateSecurity({ trustedClients: [] })}
+                  >
+                    {copy.clearTrustedClients}
+                  </button>
+                )}
+              </div>
             </div>
             {stage3Caps?.native_platform === 'windows' && (
               <section className="stage3-section">

@@ -10,12 +10,13 @@
 //! 通过 `tokio-tungstenite` 收发 `telekin_protocol` 定义的 JSON 消息。
 //! 服务端负责账号校验和会话授权，媒体及控制通道由 WebRTC 会话管理。
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use telekin_protocol::{ErrorCode, HostCapabilities, MonitorInfo, SignalingMessage};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
@@ -25,7 +26,23 @@ use crate::config::{CachedHostSession, HostConfig, clear_cached_session, save_ca
 use crate::encoder::ResolvedEncoder;
 use crate::ipc_server::run_ipc_server;
 use crate::media_transport::{HostCodecCapabilities, probe_codec_capabilities};
-use crate::rtc::{HostRtcSession, select_monitor};
+use crate::rtc::{HostRtcSession, SessionConsentOptions, select_monitor};
+
+/// 本机用户在收到控制端接入确认弹窗时作出的裁决。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostConsentDecision {
+    /// 允许本次会话接入。
+    Approve,
+    /// 允许本次接入并将该控制端名称加入运行时永久信任列表。
+    ApproveAndTrust,
+    /// 拒绝接入并可选附带原因说明。
+    Reject(Option<String>),
+}
+
+/// 异步接入确认回调：参数为 `(session_id, client_name, reply_tx)`。
+pub type ConsentHandler = Arc<
+    dyn Fn(String, String, oneshot::Sender<HostConsentDecision>) + Send + Sync,
+>;
 
 /// 被控端运行期状态，供命令行日志与 Windows 桌面一体端 UI 和系统托盘同步展示。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,8 +95,30 @@ pub async fn run_host_agent_with_control<F>(
     config: HostConfig,
     monitors: Vec<MonitorInfo>,
     resolved_encoder: ResolvedEncoder,
+    shutdown_rx: watch::Receiver<bool>,
+    on_status: F,
+) where
+    F: Fn(HostAgentStatus) + Send + Sync + 'static,
+{
+    run_host_agent_with_control_and_consent(
+        config,
+        monitors,
+        resolved_encoder,
+        shutdown_rx,
+        on_status,
+        None,
+    )
+    .await;
+}
+
+/// 带外部优雅停止信号、状态回调与可选本机接入确认回调的被控端信令主循环。
+pub async fn run_host_agent_with_control_and_consent<F>(
+    config: HostConfig,
+    monitors: Vec<MonitorInfo>,
+    resolved_encoder: ResolvedEncoder,
     mut shutdown_rx: watch::Receiver<bool>,
     on_status: F,
+    consent_handler: Option<ConsentHandler>,
 ) where
     F: Fn(HostAgentStatus) + Send + Sync + 'static,
 {
@@ -91,6 +130,14 @@ pub async fn run_host_agent_with_control<F>(
         config.clipboard_enabled,
         config.test_pattern,
     );
+    let trusted_clients: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
+        config
+            .trusted_clients
+            .iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect(),
+    ));
     let ipc_task = if !config.disable_ipc && !*shutdown_rx.borrow() {
         let pipe_name = config.ipc_pipe.clone();
         let hub_for_ipc = Arc::clone(&agent_hub);
@@ -111,6 +158,8 @@ pub async fn run_host_agent_with_control<F>(
         resolved_encoder,
         codec_capabilities: None,
         agent_hub: Arc::clone(&agent_hub),
+        trusted_clients,
+        consent_handler,
         on_status: &on_status,
         backoff_secs: 1,
     };
@@ -180,6 +229,8 @@ struct HostAgent<'a> {
     resolved_encoder: ResolvedEncoder,
     codec_capabilities: Option<HostCodecCapabilities>,
     agent_hub: Arc<AgentControlHub>,
+    trusted_clients: Arc<RwLock<HashSet<String>>>,
+    consent_handler: Option<ConsentHandler>,
     on_status: &'a (dyn Fn(HostAgentStatus) + Send + Sync),
     backoff_secs: u64,
 }
@@ -432,6 +483,10 @@ impl HostAgent<'_> {
                     out_tx.clone(),
                     Arc::clone(&self.agent_hub),
                     codec_caps,
+                    SessionConsentOptions {
+                        handler: self.consent_handler.clone(),
+                        trusted_clients: Arc::clone(&self.trusted_clients),
+                    },
                 )
                 .await
                 {
@@ -559,5 +614,25 @@ mod tests {
             status_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         );
+    }
+
+    #[test]
+    fn consent_variant_stops_immediately_when_shutdown_is_requested() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+        let handler: ConsentHandler = Arc::new(|_, _, tx| {
+            let _ = tx.send(HostConsentDecision::Approve);
+        });
+        let agent = run_host_agent_with_control_and_consent(
+            HostConfig::default(),
+            Vec::new(),
+            ResolvedEncoder::X264,
+            shutdown_rx,
+            move |status| status_tx.send(status).unwrap(),
+            Some(handler),
+        );
+
+        assert_eq!(agent.now_or_never(), Some(()));
+        assert_eq!(status_rx.try_recv(), Ok(HostAgentStatus::Stopped));
     }
 }

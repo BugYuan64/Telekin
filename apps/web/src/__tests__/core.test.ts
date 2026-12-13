@@ -41,25 +41,51 @@ import {
 } from '../media/MediaFrameAssembler';
 import { WebCodecsRenderer } from '../media/WebCodecsRenderer';
 import { AuthView } from '../components/auth/AuthView';
+import { StatePanel } from '../components/common/StatePanel';
 import { DevicesView, type DevicesViewProps } from '../components/devices/DevicesView';
 import { LocalHostPanel } from '../components/devices/LocalHostPanel';
+import { FileTransferDrawer } from '../components/remote/FileTransferDrawer';
+import { MobileRemotePanels } from '../components/remote/MobileRemoteControls';
+import { RemoteDrawers, type RemoteDrawersProps } from '../components/remote/RemoteDrawers';
+import { RemoteFloatingHud } from '../components/remote/RemoteFloatingHud';
+import {
+  DEFAULT_LOCAL_SHORTCUTS,
+  formatComboForDisplay,
+  formatKeyboardEventToCombo,
+  matchLocalShortcut,
+  normalizeShortcutCombo,
+  sanitizeLocalShortcuts,
+  updateShortcutBinding,
+  validateShortcutBinding,
+} from '../components/remote/RemoteShortcuts';
 import { AppShell, type AppShellProps } from '../components/shell/AppShell';
 import { SettingsView } from '../components/settings/SettingsView';
 import {
   CONTROL_CHANNEL_LABEL,
   DEFAULT_SIGNALING_WS_URL,
   ERROR_CODES,
+  FILE_CHANNEL_LABEL,
   clampNormalized,
   createDefaultClientSettings,
+  createDefaultHostSecurityPrefs,
   createDefaultLocalHostSettings,
+  createDefaultRemoteControlPrefs,
   createDefaultRemoteInputPreferences,
   getOrCreateClientDeviceInfo,
   isAgentOwnershipMode,
+  loadFavoriteHostIds,
+  loadHostSecurityPrefs,
   loadLocalHostSettings,
+  loadRecentHostIds,
+  loadRemoteControlPrefs,
   loadRemoteInputPreferences,
+  recordRecentHostId,
   resolveApiBaseUrl,
   resolveSignalingWsUrl,
+  saveFavoriteHostIds,
+  saveHostSecurityPrefs,
   saveLocalHostSettings,
+  saveRemoteControlPrefs,
   saveRemoteInputPreferences,
   type AgentReportSnapshot,
   type AgentTaskReport,
@@ -70,13 +96,21 @@ import {
   type ControlOwnershipState,
   type CursorShapeKind,
   type HostFeatureState,
+  type HostSecurityPrefs,
   type HostSummary,
+  type RemoteControlPrefs,
   type RemoteInputPreferences,
+  type SessionConsentState,
 } from '../protocol/messages';
 import {
   AuthApiError, confirmPasswordReset, loginAccount, registerAccount, requestPasswordReset, requestRegisterCode,
 } from '../rtc/authApi';
-import { RemoteSessionController } from '../rtc/remoteSession';
+import {
+  RemoteSessionController,
+  encodeFileChunkPacket,
+  type FileTransferItem,
+  type SendableFile,
+} from '../rtc/remoteSession';
 import {
   DEFAULT_THEMES,
   DERIVED_THEME_VARS,
@@ -1669,5 +1703,862 @@ describe('mobile landscape remote layout & 1:1 relative cursor', () => {
     expect(desktopHtml).toContain('data-testid="right-click-mode-btn"');
     expect(desktopHtml).not.toContain('data-testid="mobile-right-dock"');
     expect(desktopHtml).not.toContain('data-testid="mobile-mouse-overlay"');
+  });
+});
+
+/** 支持异步流式发送（如端到端文件传输）的 WebRTC 会话测试辅助容器。 */
+async function withAsyncRemoteSession(
+  run: (
+    controller: RemoteSessionController,
+    channels: Map<string, {
+      options?: RTCDataChannelInit;
+      readyState: RTCDataChannelState;
+      bufferedAmount: number;
+      bufferedAmountLowThreshold: number;
+      onopen: (() => void) | null;
+      onmessage: ((event: Pick<MessageEvent<string | ArrayBuffer>, 'data'>) => void) | null;
+      onbufferedamountlow: (() => void) | null;
+      send: ReturnType<typeof vi.fn<(data: string | Uint8Array) => void>>;
+      close: ReturnType<typeof vi.fn<() => void>>;
+    }>,
+  ) => Promise<void>,
+): Promise<void> {
+  const channels = new Map<string, {
+    options?: RTCDataChannelInit;
+    readyState: RTCDataChannelState;
+    bufferedAmount: number;
+    bufferedAmountLowThreshold: number;
+    onopen: (() => void) | null;
+    onmessage: ((event: Pick<MessageEvent<string | ArrayBuffer>, 'data'>) => void) | null;
+    onbufferedamountlow: (() => void) | null;
+    send: ReturnType<typeof vi.fn<(data: string | Uint8Array) => void>>;
+    close: ReturnType<typeof vi.fn<() => void>>;
+  }>();
+
+  class AsyncPeerConnectionStub {
+    ontrack: ((event: RTCTrackEvent) => void) | null = null;
+    addTransceiver = vi.fn();
+    close = vi.fn();
+    createDataChannel(label: string, options?: RTCDataChannelInit) {
+      const channel = {
+        options,
+        readyState: 'open' as RTCDataChannelState,
+        bufferedAmount: 0,
+        bufferedAmountLowThreshold: 0,
+        onopen: null as (() => void) | null,
+        onmessage: null as ((event: Pick<MessageEvent<string | ArrayBuffer>, 'data'>) => void) | null,
+        onbufferedamountlow: null as (() => void) | null,
+        send: vi.fn<(data: string | Uint8Array) => void>(),
+        close: vi.fn(() => { channel.readyState = 'closed'; }),
+      };
+      channels.set(label, channel);
+      return channel;
+    }
+  }
+
+  try {
+    vi.stubGlobal('MediaStream', class MediaStreamStub {
+      getTracks() { return []; }
+    });
+    vi.stubGlobal('RTCPeerConnection', AsyncPeerConnectionStub);
+    const controller = new RemoteSessionController('async-session', [], {
+      onSendOffer: vi.fn(),
+      onSendIceCandidate: vi.fn(),
+      onMediaStream: vi.fn(),
+      onStats: vi.fn(),
+      onClipboardFromHost: vi.fn(),
+      onDataChannelReady: vi.fn(),
+      onConnectionClosed: vi.fn(),
+    });
+    try {
+      await run(controller, channels);
+    } finally {
+      controller.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+}
+
+describe('v0.7.0 local shortcut policy & conflict validation', () => {
+  it('exposes 10 unique default local shortcuts with localized labels', () => {
+    expect(DEFAULT_LOCAL_SHORTCUTS).toHaveLength(10);
+    const combos = new Set(DEFAULT_LOCAL_SHORTCUTS.map((item) => normalizeShortcutCombo(item.combo)));
+    expect(combos.size).toBe(10);
+    for (const binding of DEFAULT_LOCAL_SHORTCUTS) {
+      expect(binding.enabled).toBe(true);
+      expect(COPY.remote.localShortcutLabels[binding.action]).toMatch(/\S/);
+    }
+  });
+
+  it('normalizes canonical combos and rejects bare keys, Shift-only keys, bare modifiers, and Escape', () => {
+    expect(normalizeShortcutCombo('ctrl+alt+Enter')).toBe('Control+Alt+Enter');
+    expect(normalizeShortcutCombo('Shift+Alt+ctrl+keyk')).toBe('Control+Alt+Shift+KeyK');
+    expect(normalizeShortcutCombo('cmd+Digit0')).toBe('Meta+Digit0');
+
+    expect(normalizeShortcutCombo('KeyA')).toBeNull();
+    expect(normalizeShortcutCombo('Shift+KeyA')).toBeNull();
+    expect(normalizeShortcutCombo('Control+ControlLeft')).toBeNull();
+    expect(normalizeShortcutCombo('Escape')).toBeNull();
+    expect(normalizeShortcutCombo('Control+Escape')).toBeNull();
+    expect(normalizeShortcutCombo('Control+Alt+Escape')).toBeNull();
+
+    expect(formatKeyboardEventToCombo({
+      ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, code: 'KeyA',
+    })).toBeNull();
+    expect(formatKeyboardEventToCombo({
+      ctrlKey: true, altKey: true, shiftKey: false, metaKey: false, code: 'Escape',
+    })).toBeNull();
+    expect(formatKeyboardEventToCombo({
+      ctrlKey: true, altKey: true, shiftKey: false, metaKey: false, code: 'ArrowLeft',
+    })).toBe('Control+Alt+ArrowLeft');
+  });
+
+  it('intercepts duplicate and invalid shortcut edits without mutating existing bindings (AC #4)', () => {
+    const initial = DEFAULT_LOCAL_SHORTCUTS.map((item) => ({ ...item }));
+    const conflictValidation = validateShortcutBinding(initial, 'toggle_hud', 'Control+Alt+Enter');
+    expect(conflictValidation).toEqual({
+      ok: false,
+      error: 'conflict',
+      conflictAction: 'toggle_fullscreen',
+    });
+
+    const conflictUpdate = updateShortcutBinding(initial, 'toggle_hud', 'Control+Alt+Enter');
+    expect(conflictUpdate.result).toEqual({
+      ok: false,
+      error: 'conflict',
+      conflictAction: 'toggle_fullscreen',
+    });
+    expect(conflictUpdate.bindings).toBe(initial);
+    expect(initial.find((b) => b.action === 'toggle_hud')?.combo).toBe('Control+Alt+KeyH');
+
+    const invalidUpdate = updateShortcutBinding(initial, 'toggle_hud', 'Escape');
+    expect(invalidUpdate.result).toEqual({ ok: false, error: 'invalid_key' });
+    expect(invalidUpdate.bindings).toBe(initial);
+
+    const validUpdate = updateShortcutBinding(initial, 'toggle_hud', 'Control+Alt+KeyU');
+    expect(validUpdate.result).toEqual({ ok: true, combo: 'Control+Alt+KeyU' });
+    expect(validUpdate.bindings).not.toBe(initial);
+    expect(validUpdate.bindings.find((b) => b.action === 'toggle_hud')?.combo).toBe('Control+Alt+KeyU');
+    expect(initial.find((b) => b.action === 'toggle_hud')?.combo).toBe('Control+Alt+KeyH');
+  });
+
+  it('matches enabled local shortcuts and formats human-readable combo labels', () => {
+    const bindings = DEFAULT_LOCAL_SHORTCUTS.map((item) => ({ ...item }));
+    expect(matchLocalShortcut(bindings, {
+      ctrlKey: true, altKey: true, shiftKey: false, metaKey: false, code: 'Enter',
+    })).toBe('toggle_fullscreen');
+    expect(matchLocalShortcut(bindings, {
+      ctrlKey: true, altKey: true, shiftKey: false, metaKey: false, code: 'ArrowLeft',
+    })).toBe('prev_monitor');
+    expect(matchLocalShortcut(bindings, {
+      ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, code: 'Digit0',
+    })).toBe('zoom_reset');
+
+    const disabledFullscreen = bindings.map((item) => (
+      item.action === 'toggle_fullscreen' ? { ...item, enabled: false } : item
+    ));
+    expect(matchLocalShortcut(disabledFullscreen, {
+      ctrlKey: true, altKey: true, shiftKey: false, metaKey: false, code: 'Enter',
+    })).toBeNull();
+
+    expect(formatComboForDisplay('Control+Alt+ArrowLeft')).toBe('Ctrl + Alt + ←');
+    expect(formatComboForDisplay('Control+Digit0')).toBe('Ctrl + 0');
+    expect(formatComboForDisplay('Control+Alt+KeyH')).toBe('Ctrl + Alt + H');
+  });
+
+  it('sanitizes persisted shortcut lists by reverting conflicting or corrupt entries', () => {
+    const cleaned = sanitizeLocalShortcuts([
+      { action: 'toggle_hud', combo: 'Control+Alt+Enter', enabled: true },
+      { action: 'zoom_in', combo: 'Escape', enabled: false },
+      { action: 'unknown_action', combo: 'Control+KeyX', enabled: true },
+    ]);
+    expect(cleaned).toHaveLength(10);
+    expect(cleaned.find((b) => b.action === 'toggle_fullscreen')?.combo).toBe('Control+Alt+Enter');
+    expect(cleaned.find((b) => b.action === 'toggle_hud')?.combo).toBe('Control+Alt+KeyH');
+    expect(cleaned.find((b) => b.action === 'zoom_in')).toEqual({
+      action: 'zoom_in',
+      combo: 'Control+Equal',
+      enabled: false,
+    });
+  });
+});
+
+describe('v0.7.0 RemoteSessionController file transfer & consent gate', () => {
+  it('encodes binary file chunks using [u16 LE id_len][id_utf8][u64 LE offset][chunk]', () => {
+    const payload = Uint8Array.of(0xde, 0xad, 0xbe, 0xef);
+    const packet = encodeFileChunkPacket('ft-42', 65_536, payload);
+    const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+
+    expect(view.getUint16(0, true)).toBe(5);
+    expect(new TextDecoder().decode(packet.subarray(2, 7))).toBe('ft-42');
+    expect(view.getBigUint64(7, true)).toBe(65_536n);
+    expect(Array.from(packet.subarray(15))).toEqual([0xde, 0xad, 0xbe, 0xef]);
+
+    expect(() => encodeFileChunkPacket('', 0, payload)).toThrow(RangeError);
+  });
+
+  it('runs end-to-end offer -> accept -> chunk stream -> complete and clears finished transfers', async () => {
+    await withAsyncRemoteSession(async (controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const fileChannel = channels.get(FILE_CHANNEL_LABEL)!;
+      expect(fileChannel.options).toEqual({ ordered: true });
+
+      const snapshots: FileTransferItem[][] = [];
+      controller.setFileTransferListener((items) => snapshots.push(items));
+
+      const content = Uint8Array.from({ length: 40_000 }, (_, i) => i % 251);
+      const mockFile: SendableFile = {
+        name: 'report.pdf',
+        size: content.byteLength,
+        slice: (start: number, end: number) => ({
+          arrayBuffer: async () => content.slice(start, end).buffer,
+        }),
+      };
+
+      const sendPromise = controller.sendFile(mockFile, 'overwrite');
+
+      const offerMsg = JSON.parse(control.send.mock.calls[0][0] as string) as {
+        type: string;
+        transfer_id: string;
+        file_name: string;
+        file_size: number;
+        conflict_policy: string;
+      };
+      expect(offerMsg).toMatchObject({
+        type: 'file_transfer_offer',
+        file_name: 'report.pdf',
+        file_size: 40_000,
+        conflict_policy: 'overwrite',
+      });
+
+      control.onmessage!({
+        data: JSON.stringify({
+          type: 'file_transfer_accept',
+          transfer_id: offerMsg.transfer_id,
+          offset: 0,
+          resolved_name: 'report.pdf',
+          receive_dir: 'C:\\Users\\Demo\\Downloads\\Telekin',
+        }),
+      });
+
+      const transferId = await sendPromise;
+      expect(transferId).toBe(offerMsg.transfer_id);
+      // 40,000 bytes / 32 KiB (32,768) => 2 binary chunk frames.
+      expect(fileChannel.send).toHaveBeenCalledTimes(2);
+      const firstPacket = fileChannel.send.mock.calls[0][0] as Uint8Array;
+      const secondPacket = fileChannel.send.mock.calls[1][0] as Uint8Array;
+      expect(firstPacket.byteLength).toBe(2 + transferId.length + 8 + 32_768);
+      expect(secondPacket.byteLength).toBe(2 + transferId.length + 8 + (40_000 - 32_768));
+
+      control.onmessage!({
+        data: JSON.stringify({
+          type: 'file_transfer_complete',
+          transfer_id: transferId,
+          saved_path: 'C:\\Users\\Demo\\Downloads\\Telekin\\report.pdf',
+          bytes_written: 40_000,
+        }),
+      });
+
+      const latest = snapshots.at(-1)!;
+      expect(latest).toHaveLength(1);
+      expect(latest[0]).toMatchObject({
+        transferId,
+        fileName: 'report.pdf',
+        status: 'completed',
+        bytesSent: 40_000,
+        savedPath: 'C:\\Users\\Demo\\Downloads\\Telekin\\report.pdf',
+      });
+
+      controller.clearFinishedFileTransfers();
+      expect(snapshots.at(-1)).toEqual([]);
+    });
+  });
+
+  it('cancels an offering file transfer and notifies the host cleanly', async () => {
+    await withAsyncRemoteSession(async (controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const snapshots: FileTransferItem[][] = [];
+      controller.setFileTransferListener((items) => snapshots.push(items));
+
+      const mockFile: SendableFile = {
+        name: 'big.zip',
+        size: 1024,
+        slice: () => ({ arrayBuffer: async () => new ArrayBuffer(1024) }),
+      };
+
+      const sendPromise = controller.sendFile(mockFile, 'rename');
+      const offerMsg = JSON.parse(control.send.mock.calls[0][0] as string) as { transfer_id: string };
+      controller.cancelFileTransfer(offerMsg.transfer_id);
+      await sendPromise;
+
+      expect(control.send.mock.calls.map(([raw]) => JSON.parse(raw as string))).toEqual([
+        expect.objectContaining({ type: 'file_transfer_offer', transfer_id: offerMsg.transfer_id }),
+        { type: 'file_transfer_cancel', transfer_id: offerMsg.transfer_id },
+      ]);
+      expect(snapshots.at(-1)?.[0]).toMatchObject({
+        transferId: offerMsg.transfer_id,
+        status: 'cancelled',
+      });
+    });
+  });
+
+  it('delivers and replays session_consent_state snapshots to listeners', () => {
+    withRemoteSession((controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      const pending: SessionConsentState = {
+        status: 'pending',
+        host_name: 'Studio-PC',
+        client_name: 'MacBook',
+      };
+      control.onmessage!({ data: JSON.stringify({ type: 'session_consent_state', ...pending }) });
+
+      const lateListener = vi.fn();
+      controller.setConsentStateListener(lateListener);
+      expect(lateListener).toHaveBeenCalledExactlyOnceWith(pending);
+
+      const approved: SessionConsentState = {
+        status: 'approved',
+        host_name: 'Studio-PC',
+        client_name: 'MacBook',
+      };
+      control.onmessage!({ data: JSON.stringify({ type: 'session_consent_state', ...approved }) });
+      expect(lateListener).toHaveBeenLastCalledWith(approved);
+    });
+  });
+});
+
+describe('v0.7.0 UI acceptance criteria rendering', () => {
+  const dualMonitorHost: HostSummary = {
+    host_id: 'studio-pc',
+    display_name: 'Studio-PC',
+    online: true,
+    monitors: [
+      { index: 0, name: 'DISPLAY1', width: 2560, height: 1440, left: 0, top: 0, primary: true },
+      { index: 1, name: 'VDD1', width: 1920, height: 1080, left: 2560, top: 0, primary: false },
+    ],
+    capabilities: { video_codecs: ['h264', 'h265'], audio: true, clipboard: true, max_fps: 120 },
+    bound_at_ms: 1,
+    last_seen_ms: 2,
+    active_session: false,
+  };
+
+  function makeDrawersProps(overrides?: {
+    quality?: Partial<RemoteDrawersProps['quality']>;
+    shortcuts?: Partial<RemoteDrawersProps['shortcuts']>;
+    files?: Partial<RemoteDrawersProps['files']>;
+  }): Omit<RemoteDrawersProps, 'activeDrawer'> {
+    return {
+      clipboard: {
+        remoteClipboardNotice: null,
+        clipboardStatus: null,
+        clipboardDraft: '',
+        setClipboardDraft: vi.fn(),
+        handlePushClipboard: vi.fn(),
+        handleCopyLocal: vi.fn(),
+        handleReadLocalAndPush: vi.fn(),
+      },
+      quality: {
+        host: { ...dualMonitorHost, monitors: [dualMonitorHost.monitors[0]] },
+        fps: 60,
+        setFps: vi.fn(),
+        bitrateKbps: 6000,
+        setBitrateKbps: vi.fn(),
+        maxWidth: 1920,
+        setMaxWidth: vi.fn(),
+        monitorIndex: 0,
+        setMonitorDraft: vi.fn(),
+        audioVolume: 0.8,
+        setAudioVolume: vi.fn(),
+        useWebCodecsCanvas: false,
+        codec: 'h264',
+        setCodec: vi.fn(),
+        chroma: 'yuv420',
+        setChroma: vi.fn(),
+        colorDepth: 'bit8',
+        setColorDepth: vi.fn(),
+        virtualDisplayDriver: 'IddSampleDriver',
+        virtualMonitorCount: 1,
+        maxVirtualMonitors: 4,
+        privacyActive: false,
+        mouseMode: 'smart',
+        onMouseModeChange: vi.fn(),
+        gameMouseSpeed: 1.0,
+        onGameMouseSpeedChange: vi.fn(),
+        displayMode: '1920x1080@60',
+        setDisplayMode: vi.fn(),
+        sendDisplayCommand: vi.fn(),
+        onMatchClientResolution: vi.fn(),
+        inputPrefs: createDefaultRemoteInputPreferences(),
+        onInputPrefChange: vi.fn(),
+        handleApplyQuality: vi.fn(),
+        ...overrides?.quality,
+      },
+      shortcuts: {
+        sendShortcut: vi.fn(),
+        releaseInputs: vi.fn(),
+        handleSyncLockKeys: vi.fn(),
+        handleResetInput: vi.fn(),
+        privilegeLevel: 'system_service',
+        handleSendSas: vi.fn(),
+        privacyActive: false,
+        togglePrivacy: vi.fn(),
+        featureNotice: null,
+        mobileTextDraft: '',
+        setMobileTextDraft: vi.fn(),
+        handleDirectText: vi.fn(),
+        handleMobilePasteText: vi.fn(),
+        localShortcuts: DEFAULT_LOCAL_SHORTCUTS,
+        onLocalShortcutsChange: vi.fn(),
+        onResetLocalShortcuts: vi.fn(),
+        ...overrides?.shortcuts,
+      },
+      files: {
+        connected: true,
+        items: [],
+        conflictPolicy: 'rename',
+        onConflictPolicyChange: vi.fn(),
+        onSendFiles: vi.fn(),
+        onCancelTransfer: vi.fn(),
+        onClearFinished: vi.fn(),
+        ...overrides?.files,
+      },
+      agent: agentDrawerProps,
+    };
+  }
+
+  it('renders 3-state mouse mode, files drawer, mini-window, multi-monitor controls, and 32px collapsed HUD capsule (AC #1 & #2)', () => {
+    const hudBaseProps: ComponentProps<typeof RemoteFloatingHud> = {
+      host: dualMonitorHost,
+      sessionState: 'connected',
+      stats: {
+        connectionState: 'connected',
+        iceState: 'connected',
+        icePath: 'host',
+        rttMs: 18,
+        videoFps: 60,
+        videoWidth: 2560,
+        videoHeight: 1440,
+        bitrateKbps: 6200,
+        packetsLost: 0,
+        packetsLostDelta: 0,
+        hostTelemetry: null,
+      },
+      monitorIndex: 0,
+      activePreset: 'balanced',
+      viewScaleMode: 'fit',
+      zoom: 1,
+      isFullscreen: true,
+      isPointerLocked: false,
+      mouseMode: 'smart',
+      onMouseModeChange: vi.fn(),
+      audioMuted: false,
+      drawerTab: 'none',
+      fullscreenEdgeReveal: true,
+      miniWindowActive: false,
+      onMiniWindowToggle: vi.fn(),
+      onMonitorSelect: vi.fn(),
+      onPresetSelect: vi.fn(),
+      onScaleModeChange: vi.fn(),
+      onZoomChange: vi.fn(),
+      onAudioToggle: vi.fn(),
+      onDrawerToggle: vi.fn(),
+      onRequestKeyframe: vi.fn(),
+      onFullscreenToggle: vi.fn(),
+      onDisconnect: vi.fn(),
+    };
+
+    const expanded = renderToStaticMarkup(createElement(RemoteFloatingHud, { ...hudBaseProps, collapsed: false }));
+    expect(expanded).toContain('data-testid="mouse-mode-smart"');
+    expect(expanded).toContain('data-testid="mouse-mode-game"');
+    expect(expanded).toContain('data-testid="mouse-mode-emulated"');
+    expect(expanded).toContain('data-testid="hud-drawer-files"');
+    expect(expanded).toContain('data-testid="mini-window-btn"');
+    expect(expanded).toContain('data-testid="hud-prev-monitor-btn"');
+    expect(expanded).toContain('data-testid="hud-next-monitor-btn"');
+
+    const collapsed = renderToStaticMarkup(createElement(RemoteFloatingHud, { ...hudBaseProps, collapsed: true }));
+    expect(collapsed).toContain('data-testid="hud-collapsed-capsule"');
+    expect(collapsed).toContain('18ms · 60 FPS');
+    expect(collapsed).toContain('data-testid="fullscreen-edge-reveal"');
+    expect(collapsed).not.toContain('data-testid="preset-balanced"');
+  });
+
+  it('renders StatePanel for pending_consent with host name, connection steps, and cancel button (AC #6)', () => {
+    const consentHtml = renderToStaticMarkup(createElement(RemoteViewport, {
+      host: dualMonitorHost,
+      sessionState: 'pending_consent',
+      sessionController: null,
+      mediaStream: null,
+      stats: null,
+      remoteClipboardText: '',
+      remoteClipboardNotice: null,
+      defaultStreamConfig: { fps: 30, bitrate_kbps: 4000 },
+      errorMessage: null,
+      consentState: { status: 'pending', host_name: 'Studio-PC', client_name: 'Laptop' },
+      onGoDevices: vi.fn(),
+      onDisconnect: vi.fn(),
+      onCancelConnect: vi.fn(),
+    }));
+    expect(consentHtml).toContain('data-testid="pending-consent-panel"');
+    expect(consentHtml).toContain(COPY.remote.waitingConsentDesc('Studio-PC'));
+    expect(consentHtml).toContain(COPY.remote.stepRequesting);
+    expect(consentHtml).toContain(COPY.remote.stepWaitingConsent);
+    expect(consentHtml).toContain(COPY.remote.stepNegotiating);
+    expect(consentHtml).toContain(COPY.remote.stepConnected);
+    expect(consentHtml).toContain('data-testid="cancel-connect-btn"');
+
+    const errorHtml = renderToStaticMarkup(createElement(RemoteViewport, {
+      host: dualMonitorHost,
+      sessionState: 'failed',
+      sessionController: null,
+      mediaStream: null,
+      stats: null,
+      remoteClipboardText: '',
+      remoteClipboardNotice: null,
+      defaultStreamConfig: { fps: 30, bitrate_kbps: 4000 },
+      errorMessage: '连接超时',
+      onGoDevices: vi.fn(),
+      onDisconnect: vi.fn(),
+      onRetryConnect: vi.fn(),
+    }));
+    expect(errorHtml).toContain('data-testid="remote-error-state"');
+    expect(errorHtml).toContain('data-testid="retry-connect-btn"');
+    expect(errorHtml).toContain('data-testid="error-go-devices-btn"');
+
+    const emptyHtml = renderToStaticMarkup(createElement(StatePanel, {
+      kind: 'empty',
+      title: COPY.remote.emptyTitle,
+      description: COPY.remote.emptyDesc,
+      testId: 'custom-empty-panel',
+    }));
+    expect(emptyHtml).toContain('data-testid="custom-empty-panel"');
+    expect(emptyHtml).toContain('data-kind="empty"');
+  });
+
+  it('renders high-RTT suggestion when adaptive quality is off and RTT >= 180ms (AC #3)', () => {
+    const store = new Map<string, string>();
+    saveRemoteInputPreferences({ ...createDefaultRemoteInputPreferences(), adaptiveQuality: false }, {
+      setItem: (k, v) => { store.set(k, v); },
+    });
+    vi.stubGlobal('window', {
+      innerWidth: 1440,
+      innerHeight: 900,
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+      },
+    });
+    try {
+      const html = renderToStaticMarkup(createElement(RemoteViewport, {
+        host: dualMonitorHost,
+        sessionState: 'connected',
+        sessionController: null,
+        mediaStream: null,
+        stats: {
+          connectionState: 'connected',
+          iceState: 'connected',
+          icePath: 'relay',
+          rttMs: 215,
+          videoFps: 30,
+          videoWidth: 1920,
+          videoHeight: 1080,
+          bitrateKbps: 3000,
+          packetsLost: 0,
+          packetsLostDelta: 0,
+          hostTelemetry: null,
+        },
+        remoteClipboardText: '',
+        remoteClipboardNotice: null,
+        defaultStreamConfig: { fps: 30, bitrate_kbps: 4000 },
+        errorMessage: null,
+        onGoDevices: vi.fn(),
+        onDisconnect: vi.fn(),
+      }));
+      expect(html).toContain('data-testid="high-rtt-suggestion"');
+      expect(html).toContain('data-testid="enable-adaptive-quality-btn"');
+      expect(html).toContain(COPY.remote.highRttSuggestion);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('renders virtual display quota, auto-restore hint, sole-screen guard, mouse modes, and micro-copy (AC #5 & #7)', () => {
+    const soleHtml = renderToStaticMarkup(createElement(RemoteDrawers, {
+      activeDrawer: 'quality',
+      ...makeDrawersProps({
+        quality: {
+          mouseMode: 'emulated',
+          privacyActive: true,
+          virtualDisplayDriver: 'IddSampleDriver',
+          virtualMonitorCount: 1,
+          maxVirtualMonitors: 4,
+        },
+      }),
+    }));
+    expect(soleHtml).toContain('data-testid="virtual-display-quota"');
+    expect(soleHtml).toContain(COPY.remote.virtualDisplayQuota(1, 4));
+    expect(soleHtml).toContain(COPY.remote.virtualDisplayAutoRestoreHint);
+    expect(soleHtml).toContain('data-testid="virtual-display-sole-guard"');
+    expect(soleHtml).toContain(COPY.remote.virtualDisplaySoleGuard);
+    expect(openingTag(soleHtml, 'create-virtual-display-btn')).not.toContain(' disabled');
+    expect(openingTag(soleHtml, 'remove-virtual-display-btn')).toContain(' disabled');
+    expect(soleHtml).toContain('data-testid="drawer-mouse-mode-smart"');
+    expect(soleHtml).toContain('data-testid="drawer-mouse-mode-game"');
+    expect(soleHtml).toContain('data-testid="drawer-mouse-mode-emulated"');
+    expect(soleHtml).toContain('data-testid="pref-game-mouse-speed"');
+    expect(soleHtml).toContain('data-testid="drawer-emulated-privacy-caveat"');
+    expect(soleHtml).toContain(COPY.remote.naturalScrollDesc);
+    expect(soleHtml).toContain(COPY.remote.adaptiveQualityDesc);
+
+    const maxedMultiHtml = renderToStaticMarkup(createElement(RemoteDrawers, {
+      activeDrawer: 'quality',
+      ...makeDrawersProps({
+        quality: {
+          host: dualMonitorHost,
+          virtualDisplayDriver: 'IddSampleDriver',
+          virtualMonitorCount: 4,
+          maxVirtualMonitors: 4,
+        },
+      }),
+    }));
+    expect(openingTag(maxedMultiHtml, 'create-virtual-display-btn')).toContain(' disabled');
+    expect(openingTag(maxedMultiHtml, 'remove-virtual-display-btn')).not.toContain(' disabled');
+    expect(maxedMultiHtml).toContain('data-testid="virtual-display-limit-hint"');
+    expect(maxedMultiHtml).toContain('data-testid="drawer-prev-monitor-btn"');
+    expect(maxedMultiHtml).toContain('data-testid="drawer-next-monitor-btn"');
+  });
+
+  it('renders local shortcuts policy notice, all 10 bindings, and reset defaults inside ShortcutsDrawer (AC #4)', () => {
+    const html = renderToStaticMarkup(createElement(RemoteDrawers, {
+      activeDrawer: 'shortcuts',
+      ...makeDrawersProps({ shortcuts: { defaultTab: 'local' } }),
+    }));
+    expect(html).toContain('data-testid="shortcuts-tab-remote"');
+    expect(html).toContain('data-testid="shortcuts-tab-local"');
+    expect(html).toContain('data-testid="local-shortcuts-policy-notice"');
+    expect(html).toContain(COPY.remote.localShortcutsPolicyNotice);
+    for (const binding of DEFAULT_LOCAL_SHORTCUTS) {
+      expect(html).toContain(`data-testid="shortcut-edit-${binding.action}"`);
+      expect(html).toContain(formatComboForDisplay(binding.combo));
+    }
+    expect(html).toContain('data-testid="shortcut-reset-defaults"');
+  });
+
+  it('renders FileTransferDrawer conflict selector, progress items, cancel & clear buttons, and mobile ops entries', () => {
+    const items: FileTransferItem[] = [
+      {
+        transferId: 'ft-1',
+        fileName: 'build.zip',
+        fileSize: 1000,
+        bytesSent: 500,
+        status: 'transferring',
+        speedBps: 250,
+      },
+      {
+        transferId: 'ft-2',
+        fileName: 'notes.txt',
+        resolvedName: 'notes (1).txt',
+        fileSize: 200,
+        bytesSent: 200,
+        status: 'completed',
+        speedBps: 0,
+        savedPath: 'C:\\Users\\Demo\\Downloads\\Telekin\\notes (1).txt',
+      },
+    ];
+    const drawerHtml = renderToStaticMarkup(createElement(FileTransferDrawer, {
+      connected: true,
+      items,
+      conflictPolicy: 'rename',
+      onConflictPolicyChange: vi.fn(),
+      onSendFiles: vi.fn(),
+      onCancelTransfer: vi.fn(),
+      onClearFinished: vi.fn(),
+    }));
+    expect(drawerHtml).toContain('data-testid="file-conflict-policy-select"');
+    expect(drawerHtml).toContain('data-testid="file-transfer-item-ft-1"');
+    expect(drawerHtml).toContain('data-testid="file-transfer-cancel-ft-1"');
+    expect(drawerHtml).toContain('50%');
+    expect(drawerHtml).toContain('data-testid="file-transfer-item-ft-2"');
+    expect(drawerHtml).toContain('notes.txt → notes (1).txt');
+    expect(drawerHtml).toContain('data-testid="file-transfer-clear-btn"');
+
+    const mobileOpsHtml = renderToStaticMarkup(createElement(MobileRemotePanels, {
+      activePanel: 'ops',
+      onClose: vi.fn(),
+      host: dualMonitorHost,
+      sessionState: 'connected',
+      stats: null,
+      monitorIndex: 0,
+      activePreset: 'balanced',
+      touchMode: 'trackpad',
+      onTouchModeChange: vi.fn(),
+      showFloatingMouse: true,
+      onToggleFloatingMouse: vi.fn(),
+      emulatedCursor: false,
+      onToggleEmulatedCursor: vi.fn(),
+      audioMuted: false,
+      onAudioToggle: vi.fn(),
+      privacyActive: false,
+      inputPrefs: createDefaultRemoteInputPreferences(),
+      onInputPrefChange: vi.fn(),
+      onMonitorSelect: vi.fn(),
+      onPresetSelect: vi.fn(),
+      onRequestKeyframe: vi.fn(),
+      onOpenDrawer: vi.fn(),
+      onGoDevices: vi.fn(),
+      onDisconnect: vi.fn(),
+      stickyModifiers: new Set<string>(),
+      onToggleStickyModifier: vi.fn(),
+      onSendShortcut: vi.fn(),
+      onSendSas: vi.fn(),
+      onReleaseInputs: vi.fn(),
+      mobileTextDraft: '',
+      onMobileTextDraftChange: vi.fn(),
+      onDirectTextSubmit: vi.fn(),
+      onMobilePasteText: vi.fn(),
+    }));
+    expect(mobileOpsHtml).toContain('data-testid="mobile-emulated-cursor-toggle"');
+    expect(mobileOpsHtml).toContain('data-testid="mobile-open-files-btn"');
+    expect(mobileOpsHtml).toContain(COPY.remote.fileTransferTitle);
+  });
+
+  it('renders DevicesView "本机被控中" banner, favorites, recent quick-connect, and LocalHostPanel security settings', () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+    saveFavoriteHostIds(['studio-pc'], storage);
+    recordRecentHostId('studio-pc', storage);
+    vi.stubGlobal('window', { localStorage: storage });
+    try {
+      const html = renderDevices({
+        hosts: [bjyHost, dualMonitorHost],
+        localHostStatus: {
+          lifecycle: 'controlling',
+          host_id: bjyHost.host_id,
+          display_name: bjyHost.display_name,
+          encoder_label: 'nvenc',
+          monitor_count: 1,
+          active_client_name: 'iQOO Neo10 Pro+',
+          last_error: null,
+          minimize_to_tray: true,
+        },
+        onStopLocalHost: vi.fn(),
+      });
+      expect(html).toContain('data-testid="host-being-controlled-banner"');
+      expect(html).toContain(COPY.localHost.beingControlledBanner('iQOO Neo10 Pro+'));
+      expect(html).toContain('data-testid="host-controlled-disconnect-btn"');
+      expect(html).toContain('data-testid="favorite-host-studio-pc"');
+      expect(html).toContain('data-testid="recent-hosts-strip"');
+      expect(html).toContain('data-testid="recent-host-studio-pc"');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    const panelHtml = renderToStaticMarkup(createElement(LocalHostPanel, {
+      embedded: true,
+      settings: createDefaultLocalHostSettings(),
+      securityPrefs: {
+        requireConsent: false,
+        trustedClients: ['MacBook Pro'],
+        fileReceiveDir: 'D:\\TelekinDownloads',
+      },
+      onChangeSettings: vi.fn(),
+      onChangeSecurityPrefs: vi.fn(),
+    }));
+    expect(panelHtml).toContain('data-testid="local-host-require-consent-toggle"');
+    expect(openingTag(panelHtml, 'local-host-require-consent-toggle')).not.toContain(' checked');
+    expect(panelHtml).toContain('data-testid="local-host-file-receive-dir"');
+    expect(panelHtml).toContain('D:\\TelekinDownloads');
+    expect(panelHtml).toContain('data-testid="local-host-trusted-clients"');
+    expect(panelHtml).toContain('MacBook Pro');
+    expect(panelHtml).toContain('data-testid="clear-trusted-clients-btn"');
+  });
+});
+
+describe('v0.7.0 preferences, favorites & recent hosts persistence', () => {
+  function createMemoryStorage() {
+    const values = new Map<string, string>();
+    return {
+      values,
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+    };
+  }
+
+  it('round-trips HostSecurityPrefs with safe defaults and corrupt-storage fallback', () => {
+    const defaults = createDefaultHostSecurityPrefs();
+    expect(defaults).toEqual({ requireConsent: false, trustedClients: [], fileReceiveDir: '' });
+
+    const storage = createMemoryStorage();
+    const prefs: HostSecurityPrefs = {
+      requireConsent: true,
+      trustedClients: [' Laptop ', 'Phone', 'Laptop', ''],
+      fileReceiveDir: '  D:\\Drops  ',
+    };
+    saveHostSecurityPrefs(prefs, storage);
+    expect(loadHostSecurityPrefs(storage)).toEqual({
+      requireConsent: true,
+      trustedClients: ['Laptop', 'Phone'],
+      fileReceiveDir: 'D:\\Drops',
+    });
+    expect(loadHostSecurityPrefs({ getItem: () => '{broken' })).toEqual(defaults);
+  });
+
+  it('round-trips RemoteControlPrefs, clamps gameMouseSpeed, and falls back safely', () => {
+    const defaults = createDefaultRemoteControlPrefs();
+    expect(defaults.mouseMode).toBe('smart');
+    expect(defaults.gameMouseSpeed).toBe(1.0);
+    expect(defaults.fileConflictPolicy).toBe('rename');
+    expect(defaults.localShortcuts).toHaveLength(10);
+
+    const storage = createMemoryStorage();
+    const custom: RemoteControlPrefs = {
+      mouseMode: 'emulated',
+      gameMouseSpeed: 2.25,
+      fileConflictPolicy: 'skip',
+      localShortcuts: updateShortcutBinding(defaults.localShortcuts, 'toggle_hud', 'Control+Alt+KeyU').bindings,
+    };
+    saveRemoteControlPrefs(custom, storage);
+    expect(loadRemoteControlPrefs(storage)).toEqual(custom);
+
+    const clamped = loadRemoteControlPrefs({
+      getItem: () => JSON.stringify({
+        mouseMode: 'unknown',
+        gameMouseSpeed: 9.9,
+        fileConflictPolicy: 'invalid',
+        localShortcuts: [{ action: 'toggle_hud', combo: 'Escape', enabled: false }],
+      }),
+    });
+    expect(clamped.mouseMode).toBe('smart');
+    expect(clamped.gameMouseSpeed).toBe(3.0);
+    expect(clamped.fileConflictPolicy).toBe('rename');
+    expect(clamped.localShortcuts.find((b) => b.action === 'toggle_hud')).toEqual({
+      action: 'toggle_hud',
+      combo: 'Control+Alt+KeyH',
+      enabled: false,
+    });
+    expect(loadRemoteControlPrefs({ getItem: () => '{bad' })).toEqual(defaults);
+  });
+
+  it('persists FavoriteHostIds and RecentHostIds with deduplication, ordering, and cap', () => {
+    const storage = createMemoryStorage();
+    expect(loadFavoriteHostIds(storage)).toEqual([]);
+    saveFavoriteHostIds([' pc-1 ', 'pc-2', 'pc-1', ''], storage);
+    expect(loadFavoriteHostIds(storage)).toEqual(['pc-1', 'pc-2']);
+    expect(loadFavoriteHostIds({ getItem: () => 'not-json' })).toEqual([]);
+
+    expect(loadRecentHostIds(storage)).toEqual([]);
+    for (let i = 1; i <= 12; i += 1) {
+      recordRecentHostId(`host-${i}`, storage);
+    }
+    const afterRevisit = recordRecentHostId('host-5', storage);
+    expect(afterRevisit).toHaveLength(10);
+    expect(afterRevisit[0]).toBe('host-5');
+    expect(afterRevisit[1]).toBe('host-12');
+    expect(loadRecentHostIds(storage)).toEqual(afterRevisit);
+    expect(loadRecentHostIds({ getItem: () => '{broken' })).toEqual([]);
   });
 });
