@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, validate_email, validate_host_id};
+use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, VideoCodec, validate_email, validate_host_id};
 
 /// 启动配置、运行期画质调整和信令能力通告共用的视频帧率上限。
 pub(crate) const MAX_STREAM_FPS: u32 = 120;
@@ -135,6 +135,15 @@ pub struct HostCli {
     /// 禁用本机外部 MCP Agent IPC 监听服务。
     #[arg(long)]
     pub no_ipc: bool,
+    /// 禁用 D3D11 GPU NV12 转换，强制使用 BGRA 采集路径。
+    #[arg(long)]
+    pub no_gpu_nv12: bool,
+    /// 可选自定义 GPU 编解码黑名单策略 JSON 文件路径。
+    #[arg(long, env = "TELEKIN_CODEC_POLICY")]
+    pub codec_policy: Option<PathBuf>,
+    /// 默认回采的系统音频播放设备 ID（为空时跟随系统默认设备）。
+    #[arg(long, env = "TELEKIN_AUDIO_DEVICE")]
+    pub audio_device_id: Option<String>,
 }
 
 /// 被控端 TOML 配置及启动后的生效值，供信令和媒体会话使用。
@@ -189,6 +198,21 @@ pub struct HostConfig {
     /// 远程文件传输默认接收目录（为空时默认保存到用户 Downloads\Telekin）。
     #[serde(default)]
     pub file_receive_dir: Option<PathBuf>,
+    /// 是否优先启用 D3D11 GPU NV12 色彩转换与缩放（默认开启）。
+    #[serde(default = "default_true")]
+    pub prefer_gpu_nv12: bool,
+    /// 可选 JSON GPU 编解码策略覆盖文件路径。
+    #[serde(default)]
+    pub codec_policy_path: Option<PathBuf>,
+    /// 运维显式禁用的硬件/FFmpeg 编码器列表（例如 `["amf"]` 或 `["hevc_nvenc"]`）。
+    #[serde(default)]
+    pub disabled_encoders: Vec<String>,
+    /// 运维显式禁用的视频编解码器列表（例如 `["h265"]`）。
+    #[serde(default)]
+    pub disabled_codecs: Vec<VideoCodec>,
+    /// 默认捕获的 WASAPI 音频播放设备 ID。
+    #[serde(default)]
+    pub audio_device_id: Option<String>,
 }
 
 /// 持久化到 JSON 的登录会话缓存，通过信令服务地址和账号邮箱约束令牌复用范围。
@@ -331,6 +355,11 @@ impl Default for HostConfig {
             require_consent: false,
             trusted_clients: Vec::new(),
             file_receive_dir: None,
+            prefer_gpu_nv12: true,
+            codec_policy_path: None,
+            disabled_encoders: Vec::new(),
+            disabled_codecs: Vec::new(),
+            audio_device_id: None,
         }
     }
 }
@@ -408,6 +437,15 @@ impl HostConfig {
         if cli.no_ipc {
             cfg.disable_ipc = true;
         }
+        if cli.no_gpu_nv12 {
+            cfg.prefer_gpu_nv12 = false;
+        }
+        if let Some(policy_path) = &cli.codec_policy {
+            cfg.codec_policy_path = Some(policy_path.clone());
+        }
+        if let Some(audio_device_id) = &cli.audio_device_id {
+            cfg.audio_device_id = Some(audio_device_id.clone());
+        }
 
         // 过滤模板占位符
         if cfg.email.as_deref() == Some("<ACCOUNT_EMAIL>") {
@@ -475,6 +513,25 @@ impl HostConfig {
         {
             cfg.file_receive_dir = None;
         }
+        if cfg
+            .codec_policy_path
+            .as_ref()
+            .is_some_and(|path| {
+                path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty()
+            })
+        {
+            cfg.codec_policy_path = None;
+        }
+        cfg.disabled_encoders = cfg
+            .disabled_encoders
+            .into_iter()
+            .map(|enc| enc.trim().to_ascii_lowercase())
+            .filter(|enc| !enc.is_empty())
+            .collect();
+        cfg.audio_device_id = cfg
+            .audio_device_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
 
         // 视频和音频共享同一可执行文件路径。
         cfg.ffmpeg_path = resolve_ffmpeg_binary(&cfg.ffmpeg_path);
@@ -595,6 +652,11 @@ fps = 60
         assert!(!legacy.require_consent);
         assert!(legacy.trusted_clients.is_empty());
         assert!(legacy.file_receive_dir.is_none());
+        assert!(legacy.prefer_gpu_nv12);
+        assert!(legacy.codec_policy_path.is_none());
+        assert!(legacy.disabled_encoders.is_empty());
+        assert!(legacy.disabled_codecs.is_empty());
+        assert!(legacy.audio_device_id.is_none());
 
         let configured: super::HostConfig = toml::from_str(
             r#"
@@ -602,6 +664,11 @@ host_id = "office-pc"
 require_consent = true
 trusted_clients = ["Laptop", "Tablet"]
 file_receive_dir = "D:\\Drops"
+prefer_gpu_nv12 = false
+codec_policy_path = "C:\\ProgramData\\Telekin\\codec-policy.json"
+disabled_encoders = ["amf", "hevc_nvenc"]
+disabled_codecs = ["h265", "av1"]
+audio_device_id = "{0.0.0.00000000}.{test-audio-endpoint}"
 "#,
         )
         .unwrap();
@@ -611,5 +678,48 @@ file_receive_dir = "D:\\Drops"
             configured.file_receive_dir.as_deref(),
             Some(std::path::Path::new(r"D:\Drops"))
         );
+        assert!(!configured.prefer_gpu_nv12);
+        assert_eq!(
+            configured.codec_policy_path.as_deref(),
+            Some(std::path::Path::new(
+                r"C:\ProgramData\Telekin\codec-policy.json"
+            ))
+        );
+        assert_eq!(configured.disabled_encoders, vec!["amf", "hevc_nvenc"]);
+        assert_eq!(
+            configured.disabled_codecs,
+            vec![
+                telekin_protocol::VideoCodec::H265,
+                telekin_protocol::VideoCodec::Av1,
+            ]
+        );
+        assert_eq!(
+            configured.audio_device_id.as_deref(),
+            Some("{0.0.0.00000000}.{test-audio-endpoint}")
+        );
+    }
+
+    #[test]
+    fn cli_flags_override_gpu_nv12_codec_policy_and_audio_device() {
+        let cli = HostCli::try_parse_from([
+            "telekin-host",
+            "--token",
+            "test-token",
+            "--host-id",
+            "gpu-policy-host",
+            "--no-gpu-nv12",
+            "--codec-policy",
+            "custom-policy.json",
+            "--audio-device-id",
+            "  wasapi-endpoint-1  ",
+        ])
+        .unwrap();
+        let cfg = super::HostConfig::load(&cli).unwrap();
+        assert!(!cfg.prefer_gpu_nv12);
+        assert_eq!(
+            cfg.codec_policy_path.as_deref(),
+            Some(std::path::Path::new("custom-policy.json"))
+        );
+        assert_eq!(cfg.audio_device_id.as_deref(), Some("wasapi-endpoint-1"));
     }
 }

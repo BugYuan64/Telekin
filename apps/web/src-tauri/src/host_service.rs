@@ -15,7 +15,8 @@ use {
             EncoderPreference, HostConfig, default_display_name_for_machine,
             default_host_id_for_machine, resolve_ffmpeg_binary,
         },
-        encoder::{ResolvedEncoder, probe_encoder},
+        encoder::{ResolvedEncoder, probe_encoder_excluding},
+        gpu_policy::detect_and_evaluate_policy,
         signaling::{
             ConsentHandler, HostAgentStatus, HostConsentDecision,
             run_host_agent_with_control_and_consent,
@@ -321,6 +322,7 @@ impl HostServiceManager {
                 .map(|dir| dir.trim().to_string())
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from),
+            ..HostConfig::default()
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let snapshot = {
@@ -525,7 +527,9 @@ fn probe_ffmpeg(
     preference: EncoderPreference,
 ) -> Result<(String, ResolvedEncoder), String> {
     let ffmpeg = resolve_ffmpeg_binary(ffmpeg_path.unwrap_or_default());
-    let encoder = probe_encoder(&ffmpeg, preference)?;
+    let policy = detect_and_evaluate_policy(None, &[], &[]);
+    let disabled = policy.disabled_h264_backends();
+    let encoder = probe_encoder_excluding(&ffmpeg, preference, &disabled)?;
     Ok((ffmpeg, encoder))
 }
 

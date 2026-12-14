@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::{Duration, Instant};
 
 use telekin_protocol::{
-    CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth, ConsentStatus,
-    ControlMessage, CursorShapeKind, FILE_CHANNEL_LABEL, HostFeatureState, IceServerConfig,
+    AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth,
+    ConsentStatus, ControlMessage, ControlOwnershipMode, CursorShapeKind, FILE_CHANNEL_LABEL,
+    GamepadState, HostFeatureState, IceServerConfig, MAX_GAMEPAD_SLOTS, MAX_TOUCH_POINTS,
     MAX_VIRTUAL_MONITORS, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode,
     MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, PrivilegeLevel, SignalingMessage,
-    StreamConfig, VideoCodec, VirtualDisplayCommand,
+    StreamConfig, TouchEventPhase, TouchPoint, VideoCodec, VirtualDisplayCommand,
 };
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -52,22 +53,29 @@ use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 use crate::agent_hub::{AgentControlHub, HostAgentEvent};
-use crate::audio::SystemAudioPipeline;
+use crate::audio::{
+    AudioPipelineOptions, SystemAudioPipeline, enumerate_audio_devices,
+    should_mute_physical_endpoint,
+};
 use crate::builtin_agent::start_builtin_agent_task;
 use crate::capture::{
-    CapturedFrameRef, FrameSource, HostCursorState, create_frame_source, enumerate_monitors,
+    CapturedFrameRef, FramePixelFormat, FrameSource, HostCursorState, create_frame_source,
+    enumerate_monitors,
 };
+use crate::clipboard::ClipboardPayload;
 use crate::config::{HostConfig, MAX_STREAM_BITRATE_KBPS, MAX_STREAM_FPS};
 use crate::desktop_controller::DesktopController;
 use crate::display::{DisplayTopologyManager, DwmPrivacyScreen, PrivacyScreenController};
 use crate::encoder::{
-    EncoderParams, ResolvedEncoder, VideoEncodeProfile, VideoEncoder, build_profile_ffmpeg_args,
-    compute_output_dimensions,
+    EncoderParams, InputPixelFormat, ResolvedEncoder, VideoEncodeProfile, VideoEncoder,
+    build_profile_ffmpeg_args, compute_output_dimensions, profile_supports_nv12_input,
 };
 use crate::file_transfer::{FileOfferResult, FileTransferReceiver, decode_file_chunk};
+use crate::gamepad::GamepadManager;
+use crate::gpu_policy::{EvaluatedCodecPolicy, detect_and_evaluate_policy};
 use crate::media_transport::{
-    EncodedVideoFrame, HostCodecCapabilities, MAX_DELTA_FRAME_AGE, probe_codec_capabilities,
-    send_frame_over_data_channel,
+    EncodedVideoFrame, HostCodecCapabilities, MAX_DELTA_FRAME_AGE,
+    probe_codec_capabilities_with_policy, send_frame_over_data_channel,
 };
 use crate::service::{
     detect_privilege_level, ensure_thread_on_input_desktop, query_service_status, trigger_send_sas,
@@ -251,6 +259,8 @@ struct PointerSlot {
     accum_rel: (f64, f64),
     accum_rel_seq: u32,
     accum_wheel: (f64, f64),
+    latest_touch_move: Option<(u32, Vec<TouchPoint>)>,
+    latest_gamepad: [Option<GamepadState>; MAX_GAMEPAD_SLOTS as usize],
     last_applied_seq: u32,
 }
 
@@ -258,6 +268,8 @@ struct CoalescedPointerBatch {
     abs: Option<(f64, f64)>,
     rel: (f64, f64),
     wheel: (f64, f64),
+    touch_move: Option<Vec<TouchPoint>>,
+    gamepads: Vec<GamepadState>,
 }
 
 impl PointerSlot {
@@ -285,6 +297,30 @@ impl PointerSlot {
         self.accum_wheel.0 += dx;
         self.accum_wheel.1 += dy;
     }
+    fn push_touch_move(&mut self, points: Vec<TouchPoint>, seq: u32) {
+        if !seq_is_newer(seq, self.last_applied_seq)
+            || self
+                .latest_touch_move
+                .as_ref()
+                .is_some_and(|(pending, _)| !seq_is_newer(seq, *pending))
+        {
+            return;
+        }
+        self.latest_touch_move = Some((seq, points));
+    }
+    fn push_gamepad(&mut self, state: GamepadState) {
+        let idx = usize::from(state.slot);
+        if idx >= self.latest_gamepad.len() {
+            return;
+        }
+        if self.latest_gamepad[idx]
+            .as_ref()
+            .is_some_and(|pending| !seq_is_newer(state.seq, pending.seq))
+        {
+            return;
+        }
+        self.latest_gamepad[idx] = Some(state);
+    }
     fn advance(&mut self, seq: u32) {
         if seq != 0 && seq_is_newer(seq, self.last_applied_seq) {
             self.last_applied_seq = seq;
@@ -296,17 +332,33 @@ impl PointerSlot {
         std::mem::take(&mut self.accum_rel)
     }
     fn drain(&mut self) -> Option<CoalescedPointerBatch> {
-        if self.latest_abs.is_none() && self.accum_rel == (0., 0.) && self.accum_wheel == (0., 0.) {
+        if self.latest_abs.is_none()
+            && self.accum_rel == (0., 0.)
+            && self.accum_wheel == (0., 0.)
+            && self.latest_touch_move.is_none()
+            && self.latest_gamepad.iter().all(Option::is_none)
+        {
             return None;
         }
         let abs = self.latest_abs.take().map(|(seq, x, y)| {
             self.advance(seq);
             (x, y)
         });
+        let touch_move = self.latest_touch_move.take().map(|(seq, points)| {
+            self.advance(seq);
+            points
+        });
+        let gamepads = self
+            .latest_gamepad
+            .iter_mut()
+            .filter_map(Option::take)
+            .collect();
         Some(CoalescedPointerBatch {
             abs,
             rel: self.take_rel(),
             wheel: std::mem::take(&mut self.accum_wheel),
+            touch_move,
+            gamepads,
         })
     }
     fn accept_button(&mut self, seq: Option<u32>, has_abs_coords: bool) -> (f64, f64) {
@@ -320,6 +372,18 @@ impl PointerSlot {
         }
         self.take_rel()
     }
+    fn accept_touch_event(&mut self, seq: u32) {
+        self.advance(seq);
+        if self
+            .latest_touch_move
+            .as_ref()
+            .is_some_and(|(pending, _)| {
+                *pending == 0 || !seq_is_newer(*pending, self.last_applied_seq)
+            })
+        {
+            self.latest_touch_move = None;
+        }
+    }
 }
 
 /// 运行期可热更新的串流参数。
@@ -331,6 +395,11 @@ struct LiveStreamState {
     max_width: u32,
     monitor_index: u32,
     audio_enabled: bool,
+    audio_device_id: Option<String>,
+    audio_processing_mode: AudioProcessingMode,
+    mute_host_audio: bool,
+    /// 音频设备、处理模式或物理静音策略变化时递增，供音频管线判断是否重建。
+    audio_generation: u64,
     codec: VideoCodec,
     chroma: ChromaSubsampling,
     color_depth: ColorDepth,
@@ -347,6 +416,15 @@ impl LiveStreamState {
             codec: self.codec,
             chroma: self.chroma,
             color_depth: self.color_depth,
+        }
+    }
+
+    /// 提取 WASAPI 系统音频采集与滤镜选项。
+    fn audio_options(&self) -> AudioPipelineOptions {
+        AudioPipelineOptions {
+            device_id: self.audio_device_id.clone(),
+            processing_mode: self.audio_processing_mode,
+            mute_host_output: self.mute_host_audio,
         }
     }
 
@@ -378,13 +456,21 @@ struct SessionFeatures {
     pointer_slot: Arc<SyncMutex<PointerSlot>>,
     capture: CaptureControl,
     codec_caps: HostCodecCapabilities,
+    gpu_policy: EvaluatedCodecPolicy,
+    gamepad_manager: Arc<SyncMutex<GamepadManager>>,
+    counters: Arc<TelemetryCounters>,
+    input_backend_name: &'static str,
     peer_available: AtomicBool,
     disable_input: bool,
 }
 
 impl SessionFeatures {
-    /// 恢复显示设置，并阻止断线期间仍在分发的控制消息重启隐私模式。
+    /// 恢复显示设置，释放虚拟手柄，并阻止断线期间仍在分发的控制消息重启隐私模式。
     fn restore(&self) {
+        self.gamepad_manager
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .release_all();
         let mut manager = self
             .display_manager
             .lock()
@@ -422,6 +508,42 @@ impl SessionFeatures {
         } else {
             0
         };
+        let supports_multi_touch = crate::input::host_supports_multi_touch();
+        let max_touch_points = if supports_multi_touch {
+            MAX_TOUCH_POINTS as u32
+        } else {
+            0
+        };
+        let gamepad_info = self
+            .gamepad_manager
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .driver_info();
+        let audio_devices = enumerate_audio_devices();
+        let default_audio_id = audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.id.as_str())
+            .unwrap_or("");
+        let captured_audio = state
+            .audio_device_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|wanted| {
+                audio_devices
+                    .iter()
+                    .find(|d| d.id.eq_ignore_ascii_case(wanted))
+            })
+            .or_else(|| audio_devices.iter().find(|d| d.is_default));
+        let host_audio_muted = state.audio_enabled
+            && captured_audio.is_some_and(|dev| {
+                should_mute_physical_endpoint(
+                    &dev.id,
+                    default_audio_id,
+                    dev.is_virtual,
+                    state.mute_host_audio,
+                )
+            });
         let snapshot = HostFeatureState {
             privilege_level: service.privilege_level,
             can_send_sas: service.can_send_sas,
@@ -437,6 +559,19 @@ impl SessionFeatures {
             supported_codecs: self.codec_caps.supported_codecs.clone(),
             supports_yuv444: self.codec_caps.supports_yuv444,
             supports_hdr10: self.codec_caps.supports_hdr10,
+            supports_multi_touch,
+            max_touch_points,
+            capture_pixel_format: self.counters.capture_pixel_format(),
+            input_backend: Some(self.input_backend_name.to_string()),
+            gpu_adapter: self.gpu_policy.primary_gpu.clone(),
+            codec_policy_notes: self.gpu_policy.notes.clone(),
+            supports_gamepad: gamepad_info.available,
+            max_gamepads: gamepad_info.max_slots,
+            gamepad_driver: gamepad_info.driver_name,
+            audio_devices,
+            active_audio_device_id: state.audio_device_id.clone(),
+            audio_processing_mode: state.audio_processing_mode,
+            host_audio_muted,
         };
         send_control(dc, ControlMessage::HostFeatureState(snapshot)).await;
     }
@@ -560,6 +695,7 @@ struct TelemetryCounters {
     bitrate_kbps: AtomicU32,
     audio_active: AtomicBool,
     encoder: SyncMutex<String>,
+    capture_pixel_format: SyncMutex<Option<String>>,
 }
 
 impl TelemetryCounters {
@@ -574,6 +710,7 @@ impl TelemetryCounters {
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
             audio_active: AtomicBool::new(false),
             encoder: SyncMutex::new(String::new()),
+            capture_pixel_format: SyncMutex::new(None),
         }
     }
 
@@ -584,6 +721,26 @@ impl TelemetryCounters {
 
     fn encoder(&self) -> String {
         self.encoder
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    /// 更新当前采集链路像素格式（如 `"nv12_gpu"` / `"bgra"` / `"gdi"`），变化时返回 `true`。
+    fn set_capture_pixel_format(&self, label: Option<String>) -> bool {
+        let mut guard = self
+            .capture_pixel_format
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if *guard == label {
+            return false;
+        }
+        *guard = label;
+        true
+    }
+
+    fn capture_pixel_format(&self) -> Option<String> {
+        self.capture_pixel_format
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone()
@@ -616,10 +773,20 @@ impl HostRtcSession {
         agent_hub: Arc<AgentControlHub>,
     ) -> Result<Self, String> {
         let ffmpeg_path = config.ffmpeg_path.clone();
-        let codec_caps =
-            tokio::task::spawn_blocking(move || probe_codec_capabilities(&ffmpeg_path))
-                .await
-                .unwrap_or_default();
+        let policy_path = config.codec_policy_path.clone();
+        let extra_encoders = config.disabled_encoders.clone();
+        let extra_codecs = config.disabled_codecs.clone();
+        let (gpu_policy, codec_caps) = tokio::task::spawn_blocking(move || {
+            let policy = detect_and_evaluate_policy(
+                policy_path.as_deref(),
+                &extra_encoders,
+                &extra_codecs,
+            );
+            let caps = probe_codec_capabilities_with_policy(&ffmpeg_path, &policy);
+            (policy, caps)
+        })
+        .await
+        .unwrap_or_default();
         Self::start_with_codec_capabilities(
             session_id,
             client_name,
@@ -630,6 +797,7 @@ impl HostRtcSession {
             signaling_tx,
             agent_hub,
             codec_caps,
+            gpu_policy,
             SessionConsentOptions::default(),
         )
         .await
@@ -647,6 +815,7 @@ impl HostRtcSession {
         signaling_tx: mpsc::Sender<SignalingMessage>,
         agent_hub: Arc<AgentControlHub>,
         codec_caps: HostCodecCapabilities,
+        gpu_policy: EvaluatedCodecPolicy,
         consent: SessionConsentOptions,
     ) -> Result<Self, String> {
         let mut media_engine = MediaEngine::default();
@@ -781,7 +950,11 @@ impl HostRtcSession {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let initial_monitor = select_monitor(&monitors, config.monitor_index);
         let input = agent_hub.controller();
-        input.lock().await.set_active_monitor(initial_monitor);
+        let input_backend_name = {
+            let mut guard = input.lock().await;
+            guard.set_active_monitor(initial_monitor);
+            guard.input_backend_name()
+        };
         let takeover_signal = agent_hub.takeover_signal();
         let counters = Arc::new(TelemetryCounters::new(&config));
         let control_dc_slot: DataChannelSlot = Arc::new(Mutex::new(None));
@@ -806,10 +979,19 @@ impl HostRtcSession {
             pointer_slot: Arc::new(SyncMutex::new(PointerSlot::default())),
             capture: CaptureControl::new(config.fps),
             codec_caps,
+            gpu_policy,
+            gamepad_manager: Arc::new(SyncMutex::new(GamepadManager::new(config.disable_input))),
+            counters: Arc::clone(&counters),
+            input_backend_name,
             peer_available: AtomicBool::new(true),
             disable_input: config.disable_input,
         });
 
+        let initial_audio_device_id = config
+            .audio_device_id
+            .clone()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
         let (stream_cfg_tx, stream_cfg_rx) = watch::channel(LiveStreamState {
             fps: config.fps,
             bitrate_kbps: config.bitrate_kbps,
@@ -817,6 +999,10 @@ impl HostRtcSession {
             max_width: config.max_width,
             monitor_index: config.monitor_index,
             audio_enabled: config.audio_enabled,
+            audio_device_id: initial_audio_device_id,
+            audio_processing_mode: AudioProcessingMode::default(),
+            mute_host_audio: false,
+            audio_generation: 0,
             codec: VideoCodec::H264,
             chroma: ChromaSubsampling::Yuv420,
             color_depth: ColorDepth::Bit8,
@@ -875,6 +1061,11 @@ impl HostRtcSession {
                             features.capture.request_keyframe(&cfg_tx, true);
                         }
                         RTCPeerConnectionState::Disconnected => {
+                            features
+                                .gamepad_manager
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .release_all();
                             input_ref.lock().await.human_release_all();
                         }
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
@@ -1080,10 +1271,11 @@ impl HostRtcSession {
             });
         }
 
-        // 网络回调只写指针槽，每个时钟周期最多注入一次各类运动。
+        // 网络回调只写指针槽，每个时钟周期最多注入一次各类运动与虚拟手柄帧。
         {
             let input = Arc::clone(&input);
             let slot = Arc::clone(&features.pointer_slot);
+            let gamepad_manager = Arc::clone(&features.gamepad_manager);
             let mut sd_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(8));
@@ -1094,10 +1286,26 @@ impl HostRtcSession {
                         _ = ticker.tick()=>{
                             let batch=slot.lock().unwrap().drain();
                             let Some(batch)=batch else {continue;};
-                            let mut controller=input.lock().await;
-                            if let Some((x,y))=batch.abs {controller.human_move_mouse(x,y);}
-                            if batch.rel!=(0.,0.) {controller.human_move_mouse_relative(batch.rel.0,batch.rel.1);}
-                            if batch.wheel!=(0.,0.) {controller.human_mouse_wheel(batch.wheel.0,batch.wheel.1);}
+                            let human_owns = {
+                                let mut controller=input.lock().await;
+                                if let Some((x,y))=batch.abs {controller.human_move_mouse(x,y);}
+                                if batch.rel!=(0.,0.) {controller.human_move_mouse_relative(batch.rel.0,batch.rel.1);}
+                                if batch.wheel!=(0.,0.) {controller.human_mouse_wheel(batch.wheel.0,batch.wheel.1);}
+                                if let Some(points)=batch.touch_move {
+                                    controller.human_touch_event(TouchEventPhase::Move, &points);
+                                }
+                                controller.ownership_state().mode == ControlOwnershipMode::Human
+                            };
+                            if human_owns && !batch.gamepads.is_empty() {
+                                let mut gm = gamepad_manager
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner());
+                                for gp in batch.gamepads {
+                                    if let Err(err) = gm.update_state(gp) {
+                                        debug!(error = %err, "忽略虚拟手柄状态帧");
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1224,6 +1432,12 @@ impl HostRtcSession {
                                     PointerMessage::MouseWheel { delta_x, delta_y } => {
                                         slot.push_wheel(delta_x, delta_y)
                                     }
+                                    PointerMessage::TouchMove { seq, points } => {
+                                        slot.push_touch_move(points, seq)
+                                    }
+                                    PointerMessage::GamepadState(state) => {
+                                        slot.push_gamepad(state)
+                                    }
                                 }
                             })
                         }));
@@ -1340,6 +1554,17 @@ impl HostRtcSession {
                                         }
                                         input.human_mouse_button(button, pressed, x, y);
                                     }
+                                    ControlMessage::TouchEvent { seq, phase, points } => {
+                                        features
+                                            .pointer_slot
+                                            .lock()
+                                            .unwrap()
+                                            .accept_touch_event(seq);
+                                        input_for_msg
+                                            .lock()
+                                            .await
+                                            .human_touch_event(phase, &points);
+                                    }
                                     ControlMessage::KeyEvent { code, pressed } => {
                                         input_for_msg.lock().await.human_key_event(&code, pressed);
                                     }
@@ -1363,9 +1588,21 @@ impl HostRtcSession {
                                     ControlMessage::TextInput { text } => {
                                         input_for_msg.lock().await.human_type_unicode(&text);
                                     }
-                                    ControlMessage::ClipboardSync { text, .. } => {
-                                        if let Err(err) =
-                                            input_for_msg.lock().await.human_clipboard_sync(&text)
+                                    ControlMessage::ClipboardSync {
+                                        text,
+                                        html,
+                                        image_png_base64,
+                                        ..
+                                    } => {
+                                        let payload = ClipboardPayload {
+                                            text,
+                                            html,
+                                            image_png_base64,
+                                        };
+                                        if let Err(err) = input_for_msg
+                                            .lock()
+                                            .await
+                                            .human_clipboard_sync_payload(&payload)
                                         {
                                             warn!(error = %err, "写入远程剪贴板失败");
                                         }
@@ -1509,7 +1746,9 @@ impl HostRtcSession {
                                         color_depth,
                                         transport_mode,
                                         embed_cursor,
-                                        ..
+                                        audio_device_id,
+                                        audio_processing_mode,
+                                        mute_host_audio,
                                     }) => {
                                         let next_fps = fps.clamp(5, MAX_STREAM_FPS);
                                         features
@@ -1530,6 +1769,7 @@ impl HostRtcSession {
                                             bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS);
                                         let mut input = input_for_msg.lock().await;
                                         let mut profile_changed = false;
+                                        let mut audio_config_changed = false;
                                         cfg_tx_for_msg.send_if_modified(|s| {
                                             let next_monitor = if let Some(index) = monitor_index {
                                                 let monitor = select_monitor(&s.monitors, index);
@@ -1542,6 +1782,15 @@ impl HostRtcSession {
                                             let next_width = max_width.unwrap_or(s.max_width);
                                             let next_audio =
                                                 audio_enabled.unwrap_or(s.audio_enabled);
+                                            let next_audio_device = match &audio_device_id {
+                                                Some(raw) if raw.trim().is_empty() => None,
+                                                Some(raw) => Some(raw.trim().to_string()),
+                                                None => s.audio_device_id.clone(),
+                                            };
+                                            let next_audio_mode = audio_processing_mode
+                                                .unwrap_or(s.audio_processing_mode);
+                                            let next_mute_host =
+                                                mute_host_audio.unwrap_or(s.mute_host_audio);
                                             let old_profile = s.profile();
                                             let old_transport = s.transport_mode;
                                             s.set_profile(
@@ -1565,12 +1814,27 @@ impl HostRtcSession {
                                                 || bitrate_changed
                                                 || s.max_width != next_width
                                                 || s.monitor_index != next_monitor;
-                                            let audio_changed = s.audio_enabled != next_audio;
+                                            let audio_opts_changed =
+                                                s.audio_device_id != next_audio_device
+                                                    || s.audio_processing_mode != next_audio_mode
+                                                    || s.mute_host_audio != next_mute_host;
+                                            let audio_changed = s.audio_enabled != next_audio
+                                                || audio_opts_changed;
+                                            audio_config_changed = audio_opts_changed
+                                                || (s.audio_enabled != next_audio
+                                                    && next_mute_host);
                                             let fps_changed = s.fps != next_fps;
                                             s.fps = next_fps;
                                             s.max_width = next_width;
                                             s.monitor_index = next_monitor;
                                             s.audio_enabled = next_audio;
+                                            s.audio_device_id = next_audio_device;
+                                            s.audio_processing_mode = next_audio_mode;
+                                            s.mute_host_audio = next_mute_host;
+                                            if audio_opts_changed {
+                                                s.audio_generation =
+                                                    s.audio_generation.wrapping_add(1);
+                                            }
                                             if video_changed {
                                                 if s.bitrate_kbps != next_bitrate {
                                                     s.bitrate_kbps = next_bitrate;
@@ -1581,7 +1845,7 @@ impl HostRtcSession {
                                             video_changed || audio_changed || fps_changed
                                         });
                                         drop(input);
-                                        if profile_changed {
+                                        if profile_changed || audio_config_changed {
                                             features
                                                 .send_snapshot(&dc_for_reply, &cfg_tx_for_msg)
                                                 .await;
@@ -1642,6 +1906,64 @@ impl HostRtcSession {
                                     ControlMessage::FileTransferCancel { transfer_id } => {
                                         file_receiver_for_msg.lock().await.cancel(&transfer_id);
                                     }
+                                    ControlMessage::FileTransferPause { transfer_id } => {
+                                        let reply = match file_receiver_for_msg
+                                            .lock()
+                                            .await
+                                            .pause(&transfer_id)
+                                        {
+                                            Ok(offset) => ControlMessage::FileTransferPaused {
+                                                transfer_id,
+                                                offset,
+                                            },
+                                            Err(reason) => ControlMessage::FileTransferError {
+                                                transfer_id,
+                                                reason,
+                                            },
+                                        };
+                                        send_control(&dc_for_reply, reply).await;
+                                    }
+                                    ControlMessage::FileTransferResume { transfer_id } => {
+                                        let reply = {
+                                            let mut receiver = file_receiver_for_msg.lock().await;
+                                            let resolved_name = receiver
+                                                .resolved_file_name(&transfer_id)
+                                                .unwrap_or_default();
+                                            let receive_dir = receiver
+                                                .receive_dir()
+                                                .to_string_lossy()
+                                                .into_owned();
+                                            match receiver.resume(&transfer_id) {
+                                                Ok(offset) => ControlMessage::FileTransferAccept {
+                                                    transfer_id,
+                                                    offset,
+                                                    resolved_name,
+                                                    receive_dir,
+                                                },
+                                                Err(reason) => ControlMessage::FileTransferError {
+                                                    transfer_id,
+                                                    reason,
+                                                },
+                                            }
+                                        };
+                                        send_control(&dc_for_reply, reply).await;
+                                    }
+                                    ControlMessage::GamepadConnect { slot, connected } => {
+                                        let result = features
+                                            .gamepad_manager
+                                            .lock()
+                                            .unwrap_or_else(|err| err.into_inner())
+                                            .set_slot_connected(slot, connected);
+                                        if let Err(err) = result {
+                                            send_feature_result(&dc_for_reply, "gamepad", Err(err))
+                                                .await;
+                                        }
+                                    }
+                                    ControlMessage::RefreshAudioDevices => {
+                                        features
+                                            .send_snapshot(&dc_for_reply, &cfg_tx_for_msg)
+                                            .await;
+                                    }
                                     ControlMessage::PingControl { ts_ms } => {
                                         if let Ok(raw) =
                                             serde_json::to_string(&ControlMessage::PongControl {
@@ -1663,6 +1985,8 @@ impl HostRtcSession {
                                     | ControlMessage::FileTransferAccept { .. }
                                     | ControlMessage::FileTransferComplete { .. }
                                     | ControlMessage::FileTransferError { .. }
+                                    | ControlMessage::FileTransferPaused { .. }
+                                    | ControlMessage::GamepadRumble { .. }
                                     | ControlMessage::SessionConsentState { .. } => {}
                                 }
                             })
@@ -1747,12 +2071,14 @@ impl HostRtcSession {
                         _ = ticker.tick() => {
                             let dc = dc_slot.lock().await.clone();
                             let Some(dc) = dc else { continue };
-                            let change = controller.lock().await.poll_human_clipboard();
-                            if let Some((seq, text)) = change {
+                            let change = controller.lock().await.poll_human_clipboard_payload();
+                            if let Some((seq, payload)) = change {
                                 send_control(&dc, ControlMessage::ClipboardSync {
-                                    text,
+                                    text: payload.text,
                                     seq,
                                     source: ClipboardSource::Host,
+                                    html: payload.html,
+                                    image_png_base64: payload.image_png_base64,
                                 }).await;
                             }
                         }
@@ -2058,11 +2384,30 @@ impl VideoRouting {
     }
 }
 
+/// 将采集器实际像素格式和后端名映射为控制端展示标签。
+fn capture_pixel_format_label(format: FramePixelFormat, backend: &str) -> &'static str {
+    match format {
+        FramePixelFormat::Nv12 => "nv12_gpu",
+        FramePixelFormat::Bgra => match backend {
+            "gdi" | "gdi-fallback" => "gdi",
+            "synthetic" => "synthetic",
+            _ => "bgra",
+        },
+    }
+}
+
 enum CaptureCommand {
-    AttachEncoder {
+    PrepareSource {
         monitor: MonitorInfo,
+        target_width: u32,
+        target_height: u32,
+        prefer_nv12: bool,
+        reply: oneshot::Sender<Result<(u32, u32, FramePixelFormat, &'static str), String>>,
+    },
+    AttachEncoder {
         src_width: u32,
         src_height: u32,
+        pixel_format: FramePixelFormat,
         pipe: VideoEncoder,
     },
     DetachEncoder,
@@ -2082,7 +2427,7 @@ fn run_capture_thread(
     let follow_input_desktop =
         !test_pattern && detect_privilege_level() != PrivilegeLevel::StandardUser;
     let mut capturer: Option<(MonitorInfo, Box<dyn FrameSource>)> = None;
-    let mut active_pipe: Option<(u32, u32, VideoEncoder)> = None;
+    let mut active_pipe: Option<(u32, u32, FramePixelFormat, VideoEncoder)> = None;
     let mut window_start = Instant::now();
     let mut frames_in_window = 0u32;
     let mut desktop_check = 0u32;
@@ -2108,13 +2453,15 @@ fn run_capture_thread(
                 active_pipe = None;
                 continue;
             }
-            Some(CaptureCommand::AttachEncoder {
+            Some(CaptureCommand::PrepareSource {
                 monitor,
-                src_width,
-                src_height,
-                pipe,
+                target_width,
+                target_height,
+                prefer_nv12,
+                reply,
             }) => {
                 capture_failed.store(false, Ordering::Relaxed);
+                active_pipe = None;
                 if capturer
                     .as_ref()
                     .is_none_or(|(cached, _)| *cached != monitor)
@@ -2127,12 +2474,31 @@ fn run_capture_thread(
                         Ok(source) => capturer = Some((monitor, source)),
                         Err(err) => {
                             capture_failed.store(true, Ordering::Relaxed);
-                            warn!(error=%err,"初始化屏幕采集器失败");
+                            warn!(error = %err, "初始化屏幕采集器失败");
+                            let _ = reply.send(Err(err));
                             continue;
                         }
                     }
                 }
-                active_pipe = Some((src_width, src_height, pipe));
+                if let Some((_, source)) = &mut capturer {
+                    let (actual_w, actual_h, actual_fmt) =
+                        source.configure_output(target_width, target_height, prefer_nv12);
+                    let backend = source.backend_name();
+                    let _ = reply.send(Ok((actual_w, actual_h, actual_fmt, backend)));
+                }
+                continue;
+            }
+            Some(CaptureCommand::AttachEncoder {
+                src_width,
+                src_height,
+                pixel_format,
+                pipe,
+            }) => {
+                if capturer.is_none() {
+                    capture_failed.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                active_pipe = Some((src_width, src_height, pixel_format, pipe));
                 // 硬件编码器（如 AMF/NVENC）首帧常需 2-4 帧流水线预热，静止桌面也连续补帧加速首屏出图。
                 warmup_frames = 4;
                 wake_burst_until = None;
@@ -2141,7 +2507,8 @@ fn run_capture_thread(
             }
             None => {}
         }
-        let (Some((_, source)), Some((src_w, src_h, pipe))) = (&mut capturer, &mut active_pipe)
+        let (Some((_, source)), Some((src_w, src_h, expected_fmt, pipe))) =
+            (&mut capturer, &mut active_pipe)
         else {
             continue;
         };
@@ -2158,12 +2525,22 @@ fn run_capture_thread(
             let _ = ensure_thread_on_input_desktop();
         }
         let frame = source.capture_frame_ref(embed, wait_ms);
+        let mut format_changed = false;
         let (pixels, fresh) = match frame {
             Ok(CapturedFrameRef::Frame {
                 width,
                 height,
                 bgra,
-            }) => (Ok(Some((width, height, bgra))), true),
+            }) => {
+                if InputPixelFormat::from(*expected_fmt).frame_byte_len(width, height)
+                    != Some(bgra.len())
+                {
+                    format_changed = true;
+                    (Ok(None), false)
+                } else {
+                    (Ok(Some((width, height, bgra))), true)
+                }
+            }
             Ok(CapturedFrameRef::Unchanged) => {
                 let now = Instant::now();
                 let wake_requested = control.force_capture_wake.load(Ordering::Relaxed);
@@ -2181,13 +2558,45 @@ fn run_capture_thread(
                     || wake_burst_until.is_some()
                     || last_frame_written_at.elapsed() >= Duration::from_millis(500);
                 if !need_repeat {
+                    if source.pixel_format() != *expected_fmt {
+                        info!(
+                            expected = ?expected_fmt,
+                            actual = ?source.pixel_format(),
+                            backend = source.backend_name(),
+                            "采集像素格式变化，重建编码器管线"
+                        );
+                        active_pipe = None;
+                    }
                     continue;
                 }
                 (source.repeat_last_frame_ref(embed), false)
             }
             Err(err) => (Err(err), false),
         };
+        if format_changed {
+            info!(
+                expected = ?expected_fmt,
+                actual = ?source.pixel_format(),
+                backend = source.backend_name(),
+                "采集像素格式变化（例如 DXGI 回退或恢复），重建编码器管线"
+            );
+            active_pipe = None;
+            continue;
+        }
         match pixels {
+            Ok(Some((w, h, bgra)))
+                if InputPixelFormat::from(*expected_fmt).frame_byte_len(w, h)
+                    != Some(bgra.len()) =>
+            {
+                info!(
+                    expected = ?expected_fmt,
+                    actual = ?source.pixel_format(),
+                    backend = source.backend_name(),
+                    "复用缓存帧像素格式变化，重建编码器管线"
+                );
+                active_pipe = None;
+                continue;
+            }
             Ok(Some((w, h, bgra))) if (w, h) == (*src_w, *src_h) => {
                 if let Err(err) = pipe.write_frame(bgra) {
                     debug!(error=%err,"编码器输入写入结束");
@@ -2226,7 +2635,7 @@ fn run_capture_thread(
     }
 }
 
-/// 独占阻塞线程采集 BGRA 并写入 FFmpeg，异步分发完整视频访问单元。
+/// 独占阻塞线程采集 BGRA / GPU NV12 并写入 FFmpeg，异步分发完整视频访问单元。
 /// 结构变化或关键帧恢复超时才重建编码器。启动失败等待一秒再试，关闭时等待采集线程退出。
 #[allow(clippy::too_many_arguments)]
 async fn run_video_pipeline(
@@ -2266,8 +2675,8 @@ async fn run_video_pipeline(
     while !*shutdown_rx.borrow() {
         let state = live_rx.borrow_and_update().clone();
         let monitor = select_monitor(&state.monitors, state.monitor_index);
-        let (src_w, src_h) = (monitor.width, monitor.height);
-        let (out_w, out_h) = compute_output_dimensions(src_w, src_h, state.max_width);
+        let (monitor_w, monitor_h) = (monitor.width, monitor.height);
+        let (out_w, out_h) = compute_output_dimensions(monitor_w, monitor_h, state.max_width);
 
         counters.out_width.store(out_w, Ordering::Relaxed);
         counters.out_height.store(out_h, Ordering::Relaxed);
@@ -2278,6 +2687,46 @@ async fn run_video_pipeline(
             .bitrate_kbps
             .store(state.bitrate_kbps, Ordering::Relaxed);
 
+        let profile = state.profile();
+        let want_nv12 = config.prefer_gpu_nv12 && profile_supports_nv12_input(profile);
+        let (prep_tx, prep_rx) = oneshot::channel();
+        if commands
+            .send(CaptureCommand::PrepareSource {
+                monitor,
+                target_width: out_w,
+                target_height: out_h,
+                prefer_nv12: want_nv12,
+                reply: prep_tx,
+            })
+            .is_err()
+        {
+            break;
+        }
+        let prep_result = tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() { break; }
+                continue;
+            }
+            res = prep_rx => res,
+        };
+        let (src_w, src_h, actual_fmt, backend) = match prep_result {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
+                warn!(error = %err, "准备采集源失败，1 秒后重试");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(_) => break,
+        };
+        let input_format = InputPixelFormat::from(actual_fmt);
+        let format_label = capture_pixel_format_label(actual_fmt, backend);
+        if counters.set_capture_pixel_format(Some(format_label.to_string())) {
+            let dc = routing.control_dc_slot.lock().await.clone();
+            if let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) {
+                routing.features.send_snapshot(&dc, &routing.cfg_tx).await;
+            }
+        }
+
         let params = EncoderParams {
             src_width: src_w,
             src_height: src_h,
@@ -2287,13 +2736,13 @@ async fn run_video_pipeline(
             bitrate_kbps: state.bitrate_kbps,
         };
 
-        let profile = state.profile();
-        let (encoder_pipe, mut au_rx) = match VideoEncoder::spawn_with_profile(
+        let (encoder_pipe, mut au_rx) = match VideoEncoder::spawn_with_profile_and_input(
             &config.ffmpeg_path,
             resolved_encoder,
             params,
             profile,
             &routing.features.codec_caps,
+            input_format,
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -2308,7 +2757,7 @@ async fn run_video_pipeline(
             }
         };
 
-        // 与 spawn_with_profile 共用编码器选择逻辑，避免单独推测高级配置的标签。
+        // 与 spawn_with_profile_and_input 共用编码器选择逻辑，避免单独推测高级配置的标签。
         let (label, _, _) = build_profile_ffmpeg_args(
             profile,
             resolved_encoder,
@@ -2320,9 +2769,9 @@ async fn run_video_pipeline(
 
         if commands
             .send(CaptureCommand::AttachEncoder {
-                monitor,
                 src_width: src_w,
                 src_height: src_h,
+                pixel_format: actual_fmt,
                 pipe: encoder_pipe,
             })
             .is_err()
@@ -2459,8 +2908,8 @@ async fn run_audio_pipeline(
         return;
     }
     while !*shutdown_rx.borrow() {
-        let enabled = live_rx.borrow_and_update().audio_enabled;
-        if !enabled {
+        let state = live_rx.borrow_and_update().clone();
+        if !state.audio_enabled {
             counters.audio_active.store(false, Ordering::Relaxed);
             tokio::select! {
                 _ = shutdown_rx.changed() => {}
@@ -2469,15 +2918,18 @@ async fn run_audio_pipeline(
             continue;
         }
 
-        let (_pipeline, mut opus_rx) = match SystemAudioPipeline::start(ffmpeg_path.clone()) {
-            Ok(p) => p,
-            Err(err) => {
-                warn!(error = %err, "启动系统音频采集失败");
-                counters.audio_active.store(false, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-        };
+        let audio_gen = state.audio_generation;
+        let (_pipeline, mut opus_rx) =
+            match SystemAudioPipeline::start_with_options(ffmpeg_path.clone(), state.audio_options())
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    warn!(error = %err, "启动系统音频采集失败");
+                    counters.audio_active.store(false, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            };
         counters.audio_active.store(true, Ordering::Relaxed);
 
         let opus_duration = Duration::from_millis(20);
@@ -2487,7 +2939,8 @@ async fn run_audio_pipeline(
                     if *shutdown_rx.borrow() { break; }
                 }
                 _ = live_rx.changed() => {
-                    if !live_rx.borrow().audio_enabled {
+                    let next = live_rx.borrow();
+                    if !next.audio_enabled || next.audio_generation != audio_gen {
                         break;
                     }
                 }
@@ -2584,6 +3037,48 @@ mod tests {
     }
 
     #[test]
+    fn pointer_coalesces_touch_moves_and_accept_touch_event_drops_stale() {
+        let pt = |id, x, y| TouchPoint {
+            id,
+            x,
+            y,
+            pressure: None,
+            radius_x: None,
+            radius_y: None,
+        };
+        let mut slot = PointerSlot::default();
+        slot.push_touch_move(vec![pt(1, 0.1, 0.2)], 5);
+        slot.push_touch_move(vec![pt(1, 0.3, 0.4), pt(2, 0.6, 0.7)], 7);
+        // Out-of-order older seq is ignored.
+        slot.push_touch_move(vec![pt(1, 0.9, 0.9)], 6);
+        let batch = slot.drain().unwrap();
+        assert_eq!(
+            batch.touch_move,
+            Some(vec![pt(1, 0.3, 0.4), pt(2, 0.6, 0.7)])
+        );
+        assert_eq!(slot.last_applied_seq, 7);
+        assert!(slot.drain().is_none());
+
+        // accept_touch_event advances seq and discards pending move <= seq.
+        slot.push_touch_move(vec![pt(1, 0.5, 0.5)], 10);
+        slot.accept_touch_event(11);
+        assert!(slot.drain().is_none());
+        // Late move with seq <= 11 is dropped.
+        slot.push_touch_move(vec![pt(1, 0.2, 0.2)], 11);
+        assert!(slot.drain().is_none());
+
+        // Pending move newer than accepted TouchEvent is retained.
+        slot.push_touch_move(vec![pt(1, 0.8, 0.8)], 13);
+        slot.accept_touch_event(12);
+        assert_eq!(slot.drain().unwrap().touch_move, Some(vec![pt(1, 0.8, 0.8)]));
+
+        // Unsequenced (seq = 0) pending move is discarded on TouchEvent.
+        slot.push_touch_move(vec![pt(1, 0.4, 0.4)], 0);
+        slot.accept_touch_event(0);
+        assert!(slot.drain().is_none());
+    }
+
+    #[test]
     fn keyframe_request_thresholds() {
         use KeyframeRequestAction::*;
         for (age, cooldown, initial, expected) in [
@@ -2658,5 +3153,70 @@ mod tests {
         tokio::task::yield_now().await;
         let _ = sd_tx.send(true);
         assert!(!waiter.await.unwrap());
+    }
+
+    #[test]
+    fn pointer_coalesces_gamepads_per_slot_and_drops_stale_seq() {
+        let mut slot = PointerSlot::default();
+        slot.push_gamepad(GamepadState {
+            slot: 0,
+            buttons: 0x1000,
+            seq: 10,
+            ..Default::default()
+        });
+        // Out-of-order older seq for slot 0 is dropped.
+        slot.push_gamepad(GamepadState {
+            slot: 0,
+            buttons: 0x2000,
+            seq: 9,
+            ..Default::default()
+        });
+        // Newer seq for slot 0 replaces pending frame; slot 1 is tracked independently.
+        slot.push_gamepad(GamepadState {
+            slot: 0,
+            buttons: 0x4000,
+            seq: 11,
+            ..Default::default()
+        });
+        slot.push_gamepad(GamepadState {
+            slot: 1,
+            buttons: 0x8000,
+            seq: 1,
+            ..Default::default()
+        });
+        // Out-of-range slot is safely ignored.
+        slot.push_gamepad(GamepadState {
+            slot: MAX_GAMEPAD_SLOTS,
+            buttons: 0xFFFF,
+            seq: 1,
+            ..Default::default()
+        });
+        let batch = slot.drain().unwrap();
+        assert_eq!(batch.gamepads.len(), 2);
+        assert_eq!(batch.gamepads[0].slot, 0);
+        assert_eq!(batch.gamepads[0].buttons, 0x4000);
+        assert_eq!(batch.gamepads[1].slot, 1);
+        assert_eq!(batch.gamepads[1].buttons, 0x8000);
+        assert!(slot.drain().is_none());
+    }
+
+    #[test]
+    fn capture_pixel_format_label_maps_nv12_gdi_synthetic_and_bgra() {
+        assert_eq!(
+            capture_pixel_format_label(FramePixelFormat::Nv12, "dxgi-nv12"),
+            "nv12_gpu"
+        );
+        assert_eq!(
+            capture_pixel_format_label(FramePixelFormat::Bgra, "dxgi-dd"),
+            "bgra"
+        );
+        assert_eq!(
+            capture_pixel_format_label(FramePixelFormat::Bgra, "gdi-fallback"),
+            "gdi"
+        );
+        assert_eq!(
+            capture_pixel_format_label(FramePixelFormat::Bgra, "synthetic"),
+            "synthetic"
+        );
     }
 }

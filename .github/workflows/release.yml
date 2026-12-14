@@ -206,8 +206,12 @@ jobs:
           kotlin = main_activity.read_text(encoding="utf-8")
           if "class TelekinAndroidBridge" not in kotlin:
               imports = (
+                  "android.content.Context",
                   "android.content.pm.ActivityInfo",
+                  "android.content.pm.PackageManager",
+                  "android.media.AudioManager",
                   "android.os.Build",
+                  "android.view.HapticFeedbackConstants",
                   "android.view.WindowManager",
                   "android.webkit.JavascriptInterface",
                   "android.webkit.WebView",
@@ -248,6 +252,43 @@ jobs:
                   }
 
                   @JavascriptInterface
+                  fun getDeviceTierInfo(): String {
+                      val sw = activity.resources.configuration.smallestScreenWidthDp
+                      val isTablet = sw >= 600
+                      val pm = activity.packageManager
+                      val maxTouch = when {
+                          pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN_MULTITOUCH_JAZZHAND) -> 10
+                          pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN_MULTITOUCH_DISTINCT) -> 5
+                          else -> 2
+                      }
+                      return "{\"sdkInt\":${Build.VERSION.SDK_INT},\"isTablet\":$isTablet,\"maxTouchPoints\":$maxTouch}"
+                  }
+
+                  @JavascriptInterface
+                  fun performHapticFeedback(kind: String) {
+                      activity.runOnUiThread {
+                          val constant = when (kind) {
+                              "heavy" -> HapticFeedbackConstants.LONG_PRESS
+                              "tick" -> HapticFeedbackConstants.CLOCK_TICK
+                              else -> HapticFeedbackConstants.KEYBOARD_TAP
+                          }
+                          activity.window.decorView.performHapticFeedback(constant)
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun setAudioCommunicationMode(voiceAec: Boolean) {
+                      activity.runOnUiThread {
+                          val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                          audioManager?.mode = if (voiceAec) {
+                              AudioManager.MODE_IN_COMMUNICATION
+                          } else {
+                              AudioManager.MODE_NORMAL
+                          }
+                      }
+                  }
+
+                  @JavascriptInterface
                   fun setScreenOrientation(mode: String) {
                       activity.runOnUiThread {
                           val window = activity.window
@@ -257,7 +298,7 @@ jobs:
                               "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                               else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                           }
-                          if (mode == "landscape") {
+                          if (mode == "landscape" || mode == "portrait") {
                               window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                               controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                               controller.hide(WindowInsetsCompat.Type.systemBars())

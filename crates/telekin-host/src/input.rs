@@ -11,9 +11,15 @@
 //! 使用 `telekin_protocol` 的键鼠数据和显示器描述，通过 Win32 `SendInput` 注入。
 //! DataChannel 的消息解析、输入路由和断连处理由 WebRTC 会话负责。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use telekin_protocol::{MonitorInfo, MouseButtonKind, clamp_normalized_coord};
+use telekin_protocol::{
+    MAX_TOUCH_POINTS, MonitorInfo, MouseButtonKind, TouchEventPhase, TouchPoint,
+    clamp_normalized_coord, sanitize_touch_points,
+};
+
+const DEFAULT_TOUCH_PRESSURE: u32 = 512;
+const DEFAULT_TOUCH_RADIUS: i32 = 8;
 
 /// 虚拟桌面边界矩形（多显示器环境下 `left`/`top` 可能为负数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +65,21 @@ pub fn map_normalized_to_virtual_desktop(
         (norm_x * 65535.0).round() as i32,
         (norm_y * 65535.0).round() as i32,
     )
+}
+
+/// 将目标显示器内的归一化坐标 `(nx, ny)` 映射为物理虚拟桌面像素坐标（兼容多屏负原点）。
+pub fn map_normalized_to_monitor_pixel(nx: f64, ny: f64, monitor: &MonitorInfo) -> (i32, i32) {
+    let cx = clamp_normalized_coord(nx);
+    let cy = clamp_normalized_coord(ny);
+    let mon_w = monitor.width.max(1) as f64;
+    let mon_h = monitor.height.max(1) as f64;
+    let pixel_x = monitor
+        .left
+        .saturating_add((cx * (mon_w - 1.0)).round() as i32);
+    let pixel_y = monitor
+        .top
+        .saturating_add((cy * (mon_h - 1.0)).round() as i32);
+    (pixel_x, pixel_y)
 }
 
 /// 将 Web `KeyboardEvent.code` 映射为 Win32 虚拟键码、扫描码和扩展键标记。未知键码返回 `None`。
@@ -201,8 +222,29 @@ pub fn lock_key_toggles_needed(
     .collect()
 }
 
-/// 单个输入事件。Unicode 单元一次提交按下和抬起。
+/// 单个多点触控接触点的注入状态阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchContactState {
+    Down,
+    Update,
+    Up,
+    Cancel,
+}
+
+/// 单个待注入的物理像素级多点触控接触点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchContact {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub state: TouchContactState,
+    pub pressure: u32,
+    pub radius_x: i32,
+    pub radius_y: i32,
+}
+
+/// 单个输入事件。Unicode 单元一次提交按下和抬起；多点触控以整帧接触点列表提交。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     AbsoluteMove(i32, i32),
     RelativeMove(i32, i32),
@@ -210,12 +252,32 @@ pub enum InputEvent {
     Wheel { horizontal: bool, amount: i32 },
     Key(WinKeyMapping, bool),
     Unicode(u16),
+    TouchFrame(Vec<TouchContact>),
+}
+
+/// 查询当前主机平台是否支持原生多点触控注入。
+pub fn host_supports_multi_touch() -> bool {
+    platform::supports_multi_touch()
+}
+
+/// 返回当前主机默认激活的键鼠输入后端名称（`"virtual_hid"` 或 `"send_input"`）。
+pub fn active_input_backend_name() -> &'static str {
+    if crate::vhid::probe_virtual_hid_driver().is_some() {
+        "virtual_hid"
+    } else {
+        "send_input"
+    }
 }
 
 /// 提供可替换的系统输入及状态查询，便于在无桌面副作用的环境中验证执行结果。
 pub trait InputBackend: Send {
     /// 返回平台实际接受的事件数。
     fn send(&mut self, event: InputEvent) -> u32;
+
+    /// 返回当前输入后端标识（如 `"virtual_hid"`、`"send_input"` 或 `"custom"`）。
+    fn backend_name(&self) -> &'static str {
+        "custom"
+    }
 
     fn virtual_desktop_bounds(&self) -> Option<VirtualDesktopBounds> {
         None
@@ -224,23 +286,93 @@ pub trait InputBackend: Send {
     fn lock_key_states(&self) -> Option<(bool, bool, bool)> {
         None
     }
+
+    fn supports_multi_touch(&self) -> bool {
+        false
+    }
 }
 
-struct SystemInputBackend;
+struct SystemInputBackend {
+    vhid: Option<crate::vhid::VirtualHidClient>,
+}
+
+impl SystemInputBackend {
+    fn new() -> Self {
+        Self {
+            vhid: crate::vhid::VirtualHidClient::try_open(),
+        }
+    }
+}
 
 impl InputBackend for SystemInputBackend {
+    fn backend_name(&self) -> &'static str {
+        if self.vhid.is_some() {
+            "virtual_hid"
+        } else {
+            "send_input"
+        }
+    }
+
     fn send(&mut self, event: InputEvent) -> u32 {
         match event {
-            InputEvent::AbsoluteMove(x, y) => platform::send_mouse_move(x, y),
-            InputEvent::RelativeMove(x, y) => platform::send_mouse_move_relative(x, y),
+            InputEvent::AbsoluteMove(x, y) => {
+                if let Some(client) = self.vhid.as_mut() {
+                    match client.send_mouse_move_absolute(x, y) {
+                        Ok(()) => return 1,
+                        Err(err) => {
+                            tracing::debug!(%err, "Virtual HID 绝对指针提交失败，回退至 SendInput");
+                        }
+                    }
+                }
+                platform::send_mouse_move(x, y)
+            }
+            InputEvent::RelativeMove(x, y) => {
+                if let Some(client) = self.vhid.as_mut() {
+                    match client.send_mouse_move_relative(x, y) {
+                        Ok(()) => return 1,
+                        Err(err) => {
+                            tracing::debug!(%err, "Virtual HID 相对位移提交失败，回退至 SendInput");
+                        }
+                    }
+                }
+                platform::send_mouse_move_relative(x, y)
+            }
             InputEvent::MouseButton(button, pressed) => {
+                if let Some(client) = self.vhid.as_mut() {
+                    match client.send_mouse_button(button, pressed) {
+                        Ok(()) => return 1,
+                        Err(err) => {
+                            tracing::debug!(%err, "Virtual HID 鼠标按键提交失败，回退至 SendInput");
+                        }
+                    }
+                }
                 platform::send_mouse_button(button, pressed)
             }
             InputEvent::Wheel { horizontal, amount } => {
+                if let Some(client) = self.vhid.as_mut() {
+                    match client.send_mouse_wheel(horizontal, amount) {
+                        Ok(()) => return 1,
+                        Err(err) => {
+                            tracing::debug!(%err, "Virtual HID 滚轮提交失败，回退至 SendInput");
+                        }
+                    }
+                }
                 platform::send_mouse_wheel(horizontal, amount)
             }
-            InputEvent::Key(mapping, pressed) => platform::send_key(mapping, pressed),
+            InputEvent::Key(mapping, pressed) => {
+                if let Some(client) = self.vhid.as_mut() {
+                    match client.send_key(mapping, pressed) {
+                        Ok(true) => return 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::debug!(%err, "Virtual HID 按键提交失败，回退至 SendInput");
+                        }
+                    }
+                }
+                platform::send_key(mapping, pressed)
+            }
             InputEvent::Unicode(unit) => platform::send_unicode_unit(unit),
+            InputEvent::TouchFrame(contacts) => platform::send_touch_frame(&contacts),
         }
     }
 
@@ -254,6 +386,10 @@ impl InputBackend for SystemInputBackend {
         #[cfg(not(windows))]
         None
     }
+
+    fn supports_multi_touch(&self) -> bool {
+        platform::supports_multi_touch()
+    }
 }
 
 /// 维护目标显示器与仍按下的输入，供所有权变更和析构时清理。
@@ -263,6 +399,7 @@ pub struct InputInjector {
     backend: Box<dyn InputBackend>,
     pressed_keys: HashSet<String>,
     pressed_buttons: HashSet<u8>,
+    active_touches: BTreeMap<u32, (i32, i32)>,
     rel_rem_x: f64,
     rel_rem_y: f64,
     failed_events: u64,
@@ -271,7 +408,7 @@ pub struct InputInjector {
 impl InputInjector {
     /// 创建绑定到指定显示器的系统输入注入器。
     pub fn new(active_monitor: MonitorInfo, disabled: bool) -> Self {
-        Self::with_backend(active_monitor, disabled, Box::new(SystemInputBackend))
+        Self::with_backend(active_monitor, disabled, Box::new(SystemInputBackend::new()))
     }
 
     /// 使用可替换后端，同时保留观摩模式和按下状态管理。
@@ -286,6 +423,7 @@ impl InputInjector {
             backend,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            active_touches: BTreeMap::new(),
             rel_rem_x: 0.0,
             rel_rem_y: 0.0,
             failed_events: 0,
@@ -305,16 +443,21 @@ impl InputInjector {
         self.disabled
     }
 
+    /// 返回当前注入器正在使用的输入后端名称。
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.backend_name()
+    }
+
     /// 累计未被平台接受的事件数，用于识别部分注入。
     pub(crate) fn failed_events(&self) -> u64 {
         self.failed_events
     }
 
     fn send(&mut self, event: InputEvent) -> u32 {
-        let expected: u32 = if matches!(event, InputEvent::Unicode(_)) {
-            2
-        } else {
-            1
+        let expected: u32 = match &event {
+            InputEvent::Unicode(_) => 2,
+            InputEvent::TouchFrame(contacts) => contacts.len() as u32,
+            _ => 1,
         };
         let accepted = self.backend.send(event);
         self.failed_events = self
@@ -544,7 +687,129 @@ impl InputInjector {
         moved + self.mouse_wheel(delta_x, delta_y)
     }
 
-    /// 补发抬起事件并清零位移余量，失败的释放保留以便重试。
+    /// 注入多点触控帧，并补齐全部活跃触点以满足 Win32 `InjectTouchInput` 整帧语义。
+    pub fn touch_event(&mut self, phase: TouchEventPhase, points: &[TouchPoint]) -> u32 {
+        if self.disabled {
+            return 0;
+        }
+        let sanitized = sanitize_touch_points(points);
+        let monitor = self.active_monitor.clone();
+        let mut frame = Vec::with_capacity(MAX_TOUCH_POINTS);
+
+        match phase {
+            TouchEventPhase::Down | TouchEventPhase::Move => {
+                if sanitized.is_empty() {
+                    return 0;
+                }
+                let mut payload_ids = HashSet::with_capacity(sanitized.len());
+                for point in &sanitized {
+                    let (x, y) = map_normalized_to_monitor_pixel(point.x, point.y, &monitor);
+                    let pressure = touch_point_pressure(point);
+                    let radius_x = touch_point_radius(point.radius_x);
+                    let radius_y = touch_point_radius(point.radius_y);
+
+                    if let Some(coords) = self.active_touches.get_mut(&point.id) {
+                        *coords = (x, y);
+                        payload_ids.insert(point.id);
+                        frame.push(TouchContact {
+                            id: point.id,
+                            x,
+                            y,
+                            state: TouchContactState::Update,
+                            pressure,
+                            radius_x,
+                            radius_y,
+                        });
+                    } else if self.active_touches.len() < MAX_TOUCH_POINTS {
+                        self.active_touches.insert(point.id, (x, y));
+                        payload_ids.insert(point.id);
+                        frame.push(TouchContact {
+                            id: point.id,
+                            x,
+                            y,
+                            state: TouchContactState::Down,
+                            pressure,
+                            radius_x,
+                            radius_y,
+                        });
+                    }
+                }
+                if !frame.is_empty() {
+                    for (&id, &(x, y)) in &self.active_touches {
+                        if !payload_ids.contains(&id) {
+                            frame.push(TouchContact {
+                                id,
+                                x,
+                                y,
+                                state: TouchContactState::Update,
+                                pressure: DEFAULT_TOUCH_PRESSURE,
+                                radius_x: DEFAULT_TOUCH_RADIUS,
+                                radius_y: DEFAULT_TOUCH_RADIUS,
+                            });
+                        }
+                    }
+                }
+            }
+            TouchEventPhase::Up | TouchEventPhase::Cancel => {
+                let end_state = match phase {
+                    TouchEventPhase::Up => TouchContactState::Up,
+                    TouchEventPhase::Cancel => TouchContactState::Cancel,
+                    _ => unreachable!(),
+                };
+                if sanitized.is_empty() {
+                    for (id, (x, y)) in std::mem::take(&mut self.active_touches) {
+                        frame.push(TouchContact {
+                            id,
+                            x,
+                            y,
+                            state: end_state,
+                            pressure: DEFAULT_TOUCH_PRESSURE,
+                            radius_x: DEFAULT_TOUCH_RADIUS,
+                            radius_y: DEFAULT_TOUCH_RADIUS,
+                        });
+                    }
+                } else {
+                    for point in &sanitized {
+                        if self.active_touches.remove(&point.id).is_some() {
+                            let (x, y) =
+                                map_normalized_to_monitor_pixel(point.x, point.y, &monitor);
+                            frame.push(TouchContact {
+                                id: point.id,
+                                x,
+                                y,
+                                state: end_state,
+                                pressure: touch_point_pressure(point),
+                                radius_x: touch_point_radius(point.radius_x),
+                                radius_y: touch_point_radius(point.radius_y),
+                            });
+                        }
+                    }
+                    if !frame.is_empty() {
+                        for (&id, &(x, y)) in &self.active_touches {
+                            frame.push(TouchContact {
+                                id,
+                                x,
+                                y,
+                                state: TouchContactState::Update,
+                                pressure: DEFAULT_TOUCH_PRESSURE,
+                                radius_x: DEFAULT_TOUCH_RADIUS,
+                                radius_y: DEFAULT_TOUCH_RADIUS,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        frame.sort_by_key(|contact| contact.id);
+        frame.truncate(MAX_TOUCH_POINTS);
+        if frame.is_empty() {
+            return 0;
+        }
+        self.send(InputEvent::TouchFrame(frame))
+    }
+
+    /// 补发抬起/取消事件并清零位移余量，失败的键鼠释放保留以便重试。
     pub fn release_all(&mut self) -> u32 {
         self.rel_rem_x = 0.0;
         self.rel_rem_y = 0.0;
@@ -552,13 +817,18 @@ impl InputInjector {
         keys.sort_unstable();
         let mut buttons: Vec<_> = self.pressed_buttons.iter().copied().collect();
         buttons.sort_unstable();
-        let count: u32 = keys.iter().map(|code| self.key_event(code, false)).sum();
-        count
-            + buttons
-                .into_iter()
-                .filter_map(button_from_id)
-                .map(|button| self.mouse_button(button, false, None, None))
-                .sum::<u32>()
+        let key_count: u32 = keys.iter().map(|code| self.key_event(code, false)).sum();
+        let button_count: u32 = buttons
+            .into_iter()
+            .filter_map(button_from_id)
+            .map(|button| self.mouse_button(button, false, None, None))
+            .sum();
+        let touch_count = if self.active_touches.is_empty() {
+            0
+        } else {
+            self.touch_event(TouchEventPhase::Cancel, &[])
+        };
+        key_count + button_count + touch_count
     }
 }
 
@@ -657,11 +927,30 @@ fn button_from_id(id: u8) -> Option<MouseButtonKind> {
     }
 }
 
+/// 将协议触控压力 `[0.0, 1.0]` 映射为 Win32 `[0, 1024]`，缺省使用 `512`。
+fn touch_point_pressure(point: &TouchPoint) -> u32 {
+    point
+        .pressure
+        .map_or(DEFAULT_TOUCH_PRESSURE, |p| {
+            (p.clamp(0.0, 1.0) * 1024.0).round() as u32
+        })
+        .clamp(0, 1024)
+}
+
+/// 将协议触控半径裁剪到 Win32 合理像素范围 `[2, 120]`。
+fn touch_point_radius(radius: Option<f32>) -> i32 {
+    radius
+        .map_or(DEFAULT_TOUCH_RADIUS, |r| r.round() as i32)
+        .clamp(2, 120)
+}
+
 #[cfg(windows)]
 mod platform {
     use std::mem::size_of;
+    use std::sync::OnceLock;
 
-    use telekin_protocol::MouseButtonKind;
+    use telekin_protocol::{MAX_TOUCH_POINTS, MouseButtonKind};
+    use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
@@ -670,12 +959,74 @@ mod platform {
         MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
         MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
     };
+    use windows::Win32::UI::Input::Pointer::{
+        InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
+        POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+        POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        GetSystemMetrics, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
     };
 
-    use super::{VirtualDesktopBounds, WinKeyMapping};
+    use super::{TouchContact, TouchContactState, VirtualDesktopBounds, WinKeyMapping};
+
+    static TOUCH_INJECTION_READY: OnceLock<bool> = OnceLock::new();
+
+    /// 惰性初始化 Win32 多点触控注入能力并返回是否可用。
+    pub fn supports_multi_touch() -> bool {
+        *TOUCH_INJECTION_READY.get_or_init(|| {
+            unsafe { InitializeTouchInjection(MAX_TOUCH_POINTS as u32, TOUCH_FEEDBACK_DEFAULT) }
+                .is_ok()
+        })
+    }
+
+    /// 通过 Win32 `InjectTouchInput` 一次提交整帧多点触控接触点，返回接受的触点数。
+    pub fn send_touch_frame(contacts: &[TouchContact]) -> u32 {
+        if !supports_multi_touch() || contacts.is_empty() {
+            return 0;
+        }
+        let win_contacts: Vec<POINTER_TOUCH_INFO> = contacts
+            .iter()
+            .take(MAX_TOUCH_POINTS)
+            .map(|contact| {
+                let mut info = POINTER_TOUCH_INFO::default();
+                info.pointerInfo.pointerType = PT_TOUCH;
+                info.pointerInfo.pointerId = contact.id;
+                info.pointerInfo.ptPixelLocation = POINT {
+                    x: contact.x,
+                    y: contact.y,
+                };
+                info.pointerInfo.pointerFlags = match contact.state {
+                    TouchContactState::Down => {
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    }
+                    TouchContactState::Update => {
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                    }
+                    TouchContactState::Up => POINTER_FLAG_UP,
+                    TouchContactState::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+                };
+                let rx = contact.radius_x.clamp(2, 120);
+                let ry = contact.radius_y.clamp(2, 120);
+                info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE;
+                info.rcContact = RECT {
+                    left: contact.x.saturating_sub(rx),
+                    top: contact.y.saturating_sub(ry),
+                    right: contact.x.saturating_add(rx),
+                    bottom: contact.y.saturating_add(ry),
+                };
+                info.pressure = contact.pressure.clamp(0, 1024);
+                info
+            })
+            .collect();
+
+        if unsafe { InjectTouchInput(&win_contacts) }.is_ok() {
+            win_contacts.len() as u32
+        } else {
+            0
+        }
+    }
 
     /// 从 Win32 系统指标取得虚拟桌面的物理像素边界，尺寸无效时返回 `None`。
     pub fn virtual_desktop_bounds() -> Option<VirtualDesktopBounds> {
@@ -831,7 +1182,16 @@ mod platform {
 mod platform {
     use telekin_protocol::MouseButtonKind;
 
-    use super::{VirtualDesktopBounds, WinKeyMapping};
+    use super::{TouchContact, VirtualDesktopBounds, WinKeyMapping};
+
+    /// 在非 Windows 平台返回不支持原生多点触控注入。
+    pub fn supports_multi_touch() -> bool {
+        false
+    }
+    /// 在非 Windows 平台忽略多点触控帧。
+    pub fn send_touch_frame(_contacts: &[TouchContact]) -> u32 {
+        0
+    }
 
     /// 在非 Windows 平台返回 `None`，由调用方使用目标显示器矩形。
     pub fn virtual_desktop_bounds() -> Option<VirtualDesktopBounds> {
@@ -872,12 +1232,13 @@ mod tests {
 
     impl InputBackend for RecordingInput {
         fn send(&mut self, event: InputEvent) -> u32 {
+            let accepted = match &event {
+                InputEvent::Unicode(_) => 2,
+                InputEvent::TouchFrame(contacts) => contacts.len() as u32,
+                _ => 1,
+            };
             self.0.lock().unwrap().push(event);
-            if matches!(event, InputEvent::Unicode(_)) {
-                2
-            } else {
-                1
-            }
+            accepted
         }
 
         fn virtual_desktop_bounds(&self) -> Option<VirtualDesktopBounds> {
@@ -1082,5 +1443,307 @@ mod tests {
         assert!(del.extended);
 
         assert!(map_web_code_to_win_key("UnknownCustomKey").is_none());
+    }
+
+    fn touch_point(id: u32, x: f64, y: f64) -> TouchPoint {
+        TouchPoint {
+            id,
+            x,
+            y,
+            pressure: None,
+            radius_x: None,
+            radius_y: None,
+        }
+    }
+
+    #[test]
+    fn maps_normalized_coords_to_monitor_pixels_with_negative_origin() {
+        let monitor = secondary_monitor();
+        assert_eq!(
+            map_normalized_to_monitor_pixel(0.0, 0.0, &monitor),
+            (-1920, -1080)
+        );
+        assert_eq!(
+            map_normalized_to_monitor_pixel(1.0, 1.0, &monitor),
+            (-1, -1)
+        );
+        assert_eq!(
+            map_normalized_to_monitor_pixel(0.5, 0.5, &monitor),
+            (-960, -540)
+        );
+        assert_eq!(
+            map_normalized_to_monitor_pixel(-0.5, 2.0, &monitor),
+            (-1920, -1)
+        );
+        assert_eq!(
+            map_normalized_to_monitor_pixel(f64::NAN, f64::INFINITY, &monitor),
+            (-1920, -1080)
+        );
+    }
+
+    #[test]
+    fn multi_touch_down_move_partial_up_and_final_up_lifecycle() {
+        let backend = RecordingInput::default();
+        let mut input =
+            InputInjector::with_backend(secondary_monitor(), false, Box::new(backend.clone()));
+
+        // Finger 1 down at top-left of negative-origin monitor.
+        let p1 = TouchPoint {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            pressure: Some(0.75),
+            radius_x: Some(15.0),
+            radius_y: Some(1.0),
+        };
+        assert_eq!(input.touch_event(TouchEventPhase::Down, &[p1]), 1);
+
+        // Finger 2 down while finger 1 stays down -> finger 1 must emit Update!
+        let p2 = touch_point(2, 1.0, 1.0);
+        assert_eq!(input.touch_event(TouchEventPhase::Down, &[p2]), 2);
+
+        // Move both fingers; finger 3 appears mid-stream and emits Down.
+        let p1_moved = touch_point(1, 0.5, 0.5);
+        let p3_mid = touch_point(3, 0.25, 0.25);
+        assert_eq!(
+            input.touch_event(TouchEventPhase::Move, &[p1_moved, p3_mid]),
+            3
+        );
+
+        // Partial Up lifts finger 2 and finger 3 -> remaining finger 1 emits Update!
+        assert_eq!(
+            input.touch_event(TouchEventPhase::Up, &[p2, p3_mid]),
+            3
+        );
+
+        // Final Up lifts finger 1 -> zero active contacts remain.
+        assert_eq!(input.touch_event(TouchEventPhase::Up, &[p1_moved]), 1);
+
+        // Duplicate Up after lift is ignored.
+        assert_eq!(input.touch_event(TouchEventPhase::Up, &[p1_moved]), 0);
+
+        let events = backend.0.lock().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(
+            events[0],
+            InputEvent::TouchFrame(vec![TouchContact {
+                id: 1,
+                x: -1920,
+                y: -1080,
+                state: TouchContactState::Down,
+                pressure: 768,
+                radius_x: 15,
+                radius_y: 2,
+            }])
+        );
+        assert_eq!(
+            events[1],
+            InputEvent::TouchFrame(vec![
+                TouchContact {
+                    id: 1,
+                    x: -1920,
+                    y: -1080,
+                    state: TouchContactState::Update,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+                TouchContact {
+                    id: 2,
+                    x: -1,
+                    y: -1,
+                    state: TouchContactState::Down,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+            ])
+        );
+        assert_eq!(
+            events[2],
+            InputEvent::TouchFrame(vec![
+                TouchContact {
+                    id: 1,
+                    x: -960,
+                    y: -540,
+                    state: TouchContactState::Update,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+                TouchContact {
+                    id: 2,
+                    x: -1,
+                    y: -1,
+                    state: TouchContactState::Update,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+                TouchContact {
+                    id: 3,
+                    x: -1440,
+                    y: -810,
+                    state: TouchContactState::Down,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+            ])
+        );
+        assert_eq!(
+            events[3],
+            InputEvent::TouchFrame(vec![
+                TouchContact {
+                    id: 1,
+                    x: -960,
+                    y: -540,
+                    state: TouchContactState::Update,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+                TouchContact {
+                    id: 2,
+                    x: -1,
+                    y: -1,
+                    state: TouchContactState::Up,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+                TouchContact {
+                    id: 3,
+                    x: -1440,
+                    y: -810,
+                    state: TouchContactState::Up,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+            ])
+        );
+        assert_eq!(
+            events[4],
+            InputEvent::TouchFrame(vec![TouchContact {
+                id: 1,
+                x: -960,
+                y: -540,
+                state: TouchContactState::Up,
+                pressure: DEFAULT_TOUCH_PRESSURE,
+                radius_x: DEFAULT_TOUCH_RADIUS,
+                radius_y: DEFAULT_TOUCH_RADIUS,
+            }])
+        );
+    }
+
+    #[test]
+    fn release_all_cancels_all_active_touches_without_stuck_contacts() {
+        let backend = RecordingInput::default();
+        let mut input =
+            InputInjector::with_backend(secondary_monitor(), false, Box::new(backend.clone()));
+
+        assert_eq!(
+            input.touch_event(
+                TouchEventPhase::Down,
+                &[touch_point(4, 0.0, 0.0), touch_point(9, 1.0, 1.0)]
+            ),
+            2
+        );
+        assert_eq!(input.release_all(), 2);
+        // Second release_all emits nothing because all touches were cleared.
+        assert_eq!(input.release_all(), 0);
+
+        let events = backend.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[1],
+            InputEvent::TouchFrame(vec![
+                TouchContact {
+                    id: 4,
+                    x: -1920,
+                    y: -1080,
+                    state: TouchContactState::Cancel,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+                TouchContact {
+                    id: 9,
+                    x: -1,
+                    y: -1,
+                    state: TouchContactState::Cancel,
+                    pressure: DEFAULT_TOUCH_PRESSURE,
+                    radius_x: DEFAULT_TOUCH_RADIUS,
+                    radius_y: DEFAULT_TOUCH_RADIUS,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn touch_enforces_max_touch_points_and_disabled_guard() {
+        let backend = RecordingInput::default();
+        let mut disabled_input =
+            InputInjector::with_backend(secondary_monitor(), true, Box::new(backend.clone()));
+        assert_eq!(
+            disabled_input.touch_event(TouchEventPhase::Down, &[touch_point(1, 0.5, 0.5)]),
+            0
+        );
+        assert!(backend.0.lock().unwrap().is_empty());
+
+        let mut input =
+            InputInjector::with_backend(secondary_monitor(), false, Box::new(backend.clone()));
+        let many: Vec<TouchPoint> = (1..=15).map(|id| touch_point(id, 0.5, 0.5)).collect();
+        assert_eq!(
+            input.touch_event(TouchEventPhase::Down, &many),
+            MAX_TOUCH_POINTS as u32
+        );
+        // Adding an 11th contact while at capacity is ignored.
+        assert_eq!(
+            input.touch_event(TouchEventPhase::Down, &[touch_point(99, 0.2, 0.2)]),
+            0
+        );
+        // Empty Up lifts all active contacts cleanly.
+        assert_eq!(
+            input.touch_event(TouchEventPhase::Up, &[]),
+            MAX_TOUCH_POINTS as u32
+        );
+        let events = backend.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            InputEvent::TouchFrame(contacts) => {
+                assert_eq!(contacts.len(), MAX_TOUCH_POINTS);
+                assert!(
+                    contacts
+                        .iter()
+                        .all(|c| c.state == TouchContactState::Down)
+                );
+            }
+            other => panic!("expected TouchFrame, got {other:?}"),
+        }
+        match &events[1] {
+            InputEvent::TouchFrame(contacts) => {
+                assert_eq!(contacts.len(), MAX_TOUCH_POINTS);
+                assert!(contacts.iter().all(|c| c.state == TouchContactState::Up));
+            }
+            other => panic!("expected TouchFrame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reports_input_backend_names_for_custom_and_system_backends() {
+        let custom = InputInjector::with_backend(
+            secondary_monitor(),
+            false,
+            Box::new(RecordingInput::default()),
+        );
+        assert_eq!(custom.backend_name(), "custom");
+
+        let fallback_system = SystemInputBackend { vhid: None };
+        assert_eq!(fallback_system.backend_name(), "send_input");
+
+        let active = active_input_backend_name();
+        assert!(matches!(active, "virtual_hid" | "send_input"));
     }
 }

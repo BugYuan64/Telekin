@@ -6,7 +6,8 @@ use clap::Parser;
 use telekin_host::capture::{enable_dpi_awareness, enumerate_monitors};
 use telekin_host::config::{HostCli, HostCommand, HostConfig, ServiceAction};
 use telekin_host::display::DisplayTopologyManager;
-use telekin_host::encoder::{ResolvedEncoder, probe_encoder};
+use telekin_host::encoder::{ResolvedEncoder, probe_encoder_excluding};
+use telekin_host::gpu_policy::detect_and_evaluate_policy;
 use telekin_host::service;
 use telekin_host::signaling::{run_host_agent, run_host_agent_with_control};
 use telekin_protocol::MonitorInfo;
@@ -89,7 +90,14 @@ async fn run(cli: HostCli) -> Result<(), String> {
 fn prepare_host(cli: &HostCli) -> Result<(HostConfig, Vec<MonitorInfo>, ResolvedEncoder), String> {
     let config = HostConfig::load(cli)?;
     let monitors = enumerate_monitors(config.test_pattern);
-    let resolved_encoder = probe_encoder(&config.ffmpeg_path, config.encoder)?;
+    let gpu_policy = detect_and_evaluate_policy(
+        config.codec_policy_path.as_deref(),
+        &config.disabled_encoders,
+        &config.disabled_codecs,
+    );
+    let disabled_h264 = gpu_policy.disabled_h264_backends();
+    let resolved_encoder =
+        probe_encoder_excluding(&config.ffmpeg_path, config.encoder, &disabled_h264)?;
 
     info!(
         host_id = %config.host_id,
@@ -97,6 +105,8 @@ fn prepare_host(cli: &HostCli) -> Result<(HostConfig, Vec<MonitorInfo>, Resolved
         email = ?config.email,
         signaling_url = %config.signaling_url,
         encoder = resolved_encoder.label(),
+        gpu = ?gpu_policy.primary_gpu,
+        prefer_gpu_nv12 = config.prefer_gpu_nv12,
         fps = config.fps,
         bitrate_kbps = config.bitrate_kbps,
         monitors = monitors.len(),

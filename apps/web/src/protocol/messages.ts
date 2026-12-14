@@ -17,6 +17,51 @@ export const MEDIA_CHANNEL_LABEL = 'media_raw';
 export const MEDIA_KEYFRAME_CHANNEL_LABEL = 'media_key';
 export const FILE_CHANNEL_LABEL = 'file_transfer';
 export const MAX_VIRTUAL_MONITORS = 4;
+export const MAX_TOUCH_POINTS = 10;
+export const MAX_GAMEPAD_SLOTS = 4;
+export const MAX_CLIPBOARD_HTML_BYTES = 512 * 1024;
+export const MAX_CLIPBOARD_IMAGE_BASE64_BYTES = 3 * 1024 * 1024;
+
+export type AudioProcessingMode = 'raw_stereo' | 'voice_aec' | 'night_normalize';
+export type SecondScreenOrientation = 'landscape' | 'portrait';
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  is_default?: boolean;
+  is_virtual?: boolean;
+}
+
+export interface GamepadState {
+  slot: number;
+  seq?: number;
+  buttons: number;
+  left_trigger: number;
+  right_trigger: number;
+  thumb_lx: number;
+  thumb_ly: number;
+  thumb_rx: number;
+  thumb_ry: number;
+}
+
+export interface ClipboardSyncPayload {
+  text: string;
+  html?: string;
+  image_png_base64?: string;
+}
+
+export type TouchEventPhase = 'down' | 'move' | 'up' | 'cancel';
+
+export interface TouchPoint {
+  id: number;
+  x: number;
+  y: number;
+  pressure?: number;
+  radius_x?: number;
+  radius_y?: number;
+}
+
+export type TouchMode = 'immersive' | 'trackpad' | 'direct' | 'tablet_touch';
 
 export interface UserProfile {
   user_id: string;
@@ -455,6 +500,19 @@ export interface HostFeatureState {
   supported_codecs: VideoCodec[];
   supports_yuv444: boolean;
   supports_hdr10: boolean;
+  supports_multi_touch?: boolean;
+  max_touch_points?: number;
+  capture_pixel_format?: string | null;
+  input_backend?: string | null;
+  gpu_adapter?: string | null;
+  codec_policy_notes?: string[];
+  supports_gamepad?: boolean;
+  max_gamepads?: number;
+  gamepad_driver?: string | null;
+  audio_devices?: AudioDeviceInfo[];
+  active_audio_device_id?: string | null;
+  audio_processing_mode?: AudioProcessingMode;
+  host_audio_muted?: boolean;
 }
 
 export interface FeatureActionResult {
@@ -474,6 +532,9 @@ export interface StreamConfig {
   chroma?: ChromaSubsampling;
   color_depth?: ColorDepth;
   transport_mode?: MediaTransportMode;
+  audio_device_id?: string;
+  audio_processing_mode?: AudioProcessingMode;
+  mute_host_audio?: boolean;
 }
 
 export interface RemoteCursorState {
@@ -487,7 +548,9 @@ export type PointerMessage =
   | ({ type: 'cursor_state' } & RemoteCursorState)
   | { type: 'mouse_move'; seq?: number; x: number; y: number }
   | { type: 'mouse_move_relative'; seq?: number; dx: number; dy: number }
-  | { type: 'mouse_wheel'; delta_x: number; delta_y: number };
+  | { type: 'mouse_wheel'; delta_x: number; delta_y: number }
+  | { type: 'touch_move'; seq?: number; points: TouchPoint[] }
+  | ({ type: 'gamepad_state' } & GamepadState);
 
 export interface HostTelemetry {
   capture_fps: number;
@@ -509,6 +572,12 @@ export type ControlMessage =
       x?: number;
       y?: number;
     }
+  | {
+      type: 'touch_event';
+      seq?: number;
+      phase: TouchEventPhase;
+      points: TouchPoint[];
+    }
   | { type: 'key_event'; code: string; pressed: boolean }
   | { type: 'release_all_keys' }
   | { type: 'shortcut'; codes: string[] }
@@ -520,7 +589,14 @@ export type ControlMessage =
       scroll_lock: boolean;
     }
   | { type: 'cursor_shape'; shape: CursorShapeKind }
-  | { type: 'clipboard_sync'; text: string; seq: number; source: ClipboardSource }
+  | {
+      type: 'clipboard_sync';
+      text: string;
+      seq: number;
+      source: ClipboardSource;
+      html?: string;
+      image_png_base64?: string;
+    }
   | ({ type: 'stream_config' } & StreamConfig)
   | { type: 'request_keyframe' }
   | { type: 'send_sas' }
@@ -562,6 +638,12 @@ export type ControlMessage =
     }
   | { type: 'file_transfer_error'; transfer_id: string; reason: string }
   | { type: 'file_transfer_cancel'; transfer_id: string }
+  | { type: 'file_transfer_pause'; transfer_id: string }
+  | { type: 'file_transfer_resume'; transfer_id: string }
+  | { type: 'file_transfer_paused'; transfer_id: string; offset: number }
+  | { type: 'gamepad_connect'; slot: number; connected: boolean }
+  | { type: 'gamepad_rumble'; slot: number; large_motor: number; small_motor: number }
+  | { type: 'refresh_audio_devices' }
   | ({ type: 'session_consent_state' } & SessionConsentState)
   | { type: 'ping_control'; ts_ms: number }
   | { type: 'pong_control'; ts_ms: number };
@@ -601,6 +683,9 @@ export interface HostSecurityPrefs {
   fileReceiveDir: string;
 }
 
+/** 跨系统快捷键按键映射策略（如 macOS Command <-> Windows Ctrl）。 */
+export type OsKeyMapMode = 'off' | 'mac_to_win';
+
 /** 持久化在本地的远程键鼠手感、光标和弱网自适应偏好。 */
 export interface RemoteInputPreferences {
   /** 指针/相对鼠标/触控板灵敏度倍率（0.4 ~ 3.0）。 */
@@ -615,6 +700,8 @@ export interface RemoteInputPreferences {
   adaptiveQuality: boolean;
   /** 全屏收起悬浮工具栏时，鼠标触及顶部热区是否自动唤出工具栏。 */
   fullscreenEdgeReveal: boolean;
+  /** 跨系统按键映射（默认关闭；开启 mac_to_win 时将 Command 与 Ctrl 互换，便于 macOS 控 Windows）。 */
+  osKeyMapMode?: OsKeyMapMode;
 }
 
 /** 持久化在本地的 v0.7.0 鼠标模式、游戏灵敏度、本地快捷键与文件冲突策略。 */
@@ -625,16 +712,47 @@ export interface RemoteControlPrefs {
   fileConflictPolicy: FileConflictPolicy;
 }
 
+/** 持久化在本地的 v0.8.0 移动端触控手势、键位映射与悬浮监控偏好。 */
+export interface MobileControlPrefs {
+  touchMode: TouchMode;
+  showFloatingMouse: boolean;
+  showTelemetryPill: boolean;
+  adaptivePointerCurve: boolean;
+  inertialScroll: boolean;
+  hapticFeedback: boolean;
+  keyMappingEnabled: boolean;
+  activeKeyMappingProfileId: string;
+  keyMappingOpacity: number;
+}
+
+/** 持久化在本地的虚拟手柄与客户端音频策略偏好。 */
+export interface GamepadPrefs {
+  enabled: boolean;
+  deadzone: number;
+  rumbleEnabled: boolean;
+}
+
+export interface AudioClientPrefs {
+  processingMode: AudioProcessingMode;
+  muteHostAudio: boolean;
+  outputSinkId: string;
+}
+
 const LOCAL_HOST_STORAGE_KEY = 'telekin.localHost.v1';
 const HOST_SECURITY_STORAGE_KEY = 'telekin.hostSecurity.v1';
 const FAVORITE_HOSTS_STORAGE_KEY = 'telekin.favoriteHosts.v1';
 const RECENT_HOSTS_STORAGE_KEY = 'telekin.recentHosts.v1';
+const HOST_MONITORS_STORAGE_KEY = 'telekin.hostMonitors.v1';
+const GAMEPAD_PREFS_STORAGE_KEY = 'telekin.gamepadPrefs.v1';
+const AUDIO_CLIENT_PREFS_STORAGE_KEY = 'telekin.audioClientPrefs.v1';
 const SETTINGS_STORAGE_KEY = 'telekin.settings.v1';
 const AUTH_STORAGE_KEY = 'telekin.auth.v1';
 const REMOTE_INPUT_STORAGE_KEY = 'telekin.remoteInput.v1';
 const REMOTE_CONTROL_STORAGE_KEY = 'telekin.remoteControl.v1';
+const MOBILE_CONTROL_STORAGE_KEY = 'telekin.mobileControl.v1';
 const DEVICE_ID_STORAGE_KEY = 'telekin.deviceId.v1';
 const MAX_RECENT_HOSTS = 10;
+const MAX_REMEMBERED_HOST_MONITORS = 64;
 let fallbackDeviceId: string | undefined;
 
 /** 返回内置或构建环境变量指定的默认信令 WebSocket 地址。 */
@@ -976,6 +1094,9 @@ export function loadRemoteInputPreferences(
         typeof parsed.fullscreenEdgeReveal === 'boolean'
           ? parsed.fullscreenEdgeReveal
           : defaults.fullscreenEdgeReveal,
+      ...(parsed.osKeyMapMode === 'off' || parsed.osKeyMapMode === 'mac_to_win'
+        ? { osKeyMapMode: parsed.osKeyMapMode }
+        : {}),
     };
   } catch {
     return defaults;
@@ -1185,4 +1306,243 @@ export function saveRemoteControlPrefs(
 export function clampNormalized(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(1, Math.max(0, value));
+}
+
+/** 返回默认的移动端触控、键位映射与手势增强配置。 */
+export function createDefaultMobileControlPrefs(): MobileControlPrefs {
+  return {
+    touchMode: 'trackpad',
+    showFloatingMouse: true,
+    showTelemetryPill: true,
+    adaptivePointerCurve: true,
+    inertialScroll: true,
+    hapticFeedback: true,
+    keyMappingEnabled: false,
+    activeKeyMappingProfileId: 'preset-fps-action',
+    keyMappingOpacity: 0.72,
+  };
+}
+
+const VALID_TOUCH_MODES = new Set<TouchMode>(['immersive', 'trackpad', 'direct', 'tablet_touch']);
+
+/** 安全加载本地持久化的移动端触控与键位映射偏好，自动校正冲突组合。 */
+export function loadMobileControlPrefs(storage?: Pick<Storage, 'getItem'>): MobileControlPrefs {
+  const defaults = createDefaultMobileControlPrefs();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(MOBILE_CONTROL_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<MobileControlPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+
+    const touchMode: TouchMode =
+      typeof parsed.touchMode === 'string' && VALID_TOUCH_MODES.has(parsed.touchMode as TouchMode)
+        ? (parsed.touchMode as TouchMode)
+        : defaults.touchMode;
+    // 防御持久化损坏：平板多点触控与按键映射互斥，加载时自动保证不会同时开启。
+    const rawKeyMappingEnabled = typeof parsed.keyMappingEnabled === 'boolean'
+      ? parsed.keyMappingEnabled
+      : defaults.keyMappingEnabled;
+    const keyMappingEnabled = touchMode === 'tablet_touch' ? false : rawKeyMappingEnabled;
+
+    return {
+      touchMode,
+      showFloatingMouse:
+        typeof parsed.showFloatingMouse === 'boolean' ? parsed.showFloatingMouse : defaults.showFloatingMouse,
+      showTelemetryPill:
+        typeof parsed.showTelemetryPill === 'boolean' ? parsed.showTelemetryPill : defaults.showTelemetryPill,
+      adaptivePointerCurve:
+        typeof parsed.adaptivePointerCurve === 'boolean' ? parsed.adaptivePointerCurve : defaults.adaptivePointerCurve,
+      inertialScroll:
+        typeof parsed.inertialScroll === 'boolean' ? parsed.inertialScroll : defaults.inertialScroll,
+      hapticFeedback:
+        typeof parsed.hapticFeedback === 'boolean' ? parsed.hapticFeedback : defaults.hapticFeedback,
+      keyMappingEnabled,
+      activeKeyMappingProfileId:
+        typeof parsed.activeKeyMappingProfileId === 'string' && parsed.activeKeyMappingProfileId.trim()
+          ? parsed.activeKeyMappingProfileId.trim()
+          : defaults.activeKeyMappingProfileId,
+      keyMappingOpacity: readPreferenceMultiplier(parsed.keyMappingOpacity, defaults.keyMappingOpacity, 0.25, 0.95),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 持久化移动端触控与键位映射偏好。 */
+export function saveMobileControlPrefs(
+  prefs: MobileControlPrefs,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const touchMode: TouchMode = VALID_TOUCH_MODES.has(prefs.touchMode) ? prefs.touchMode : 'trackpad';
+    const sanitized: MobileControlPrefs = {
+      touchMode,
+      showFloatingMouse: Boolean(prefs.showFloatingMouse),
+      showTelemetryPill: Boolean(prefs.showTelemetryPill),
+      adaptivePointerCurve: Boolean(prefs.adaptivePointerCurve),
+      inertialScroll: Boolean(prefs.inertialScroll),
+      hapticFeedback: Boolean(prefs.hapticFeedback),
+      keyMappingEnabled: touchMode === 'tablet_touch' ? false : Boolean(prefs.keyMappingEnabled),
+      activeKeyMappingProfileId:
+        typeof prefs.activeKeyMappingProfileId === 'string' && prefs.activeKeyMappingProfileId.trim()
+          ? prefs.activeKeyMappingProfileId.trim()
+          : 'preset-fps-action',
+      keyMappingOpacity: readPreferenceMultiplier(prefs.keyMappingOpacity, 0.72, 0.25, 0.95),
+    };
+    store?.setItem(MOBILE_CONTROL_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+/** 读取按远端主机 ID 记忆的上次所选显示器映射表。 */
+export function loadRememberedMonitors(storage?: Pick<Storage, 'getItem'>): Record<string, number> {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(HOST_MONITORS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, number> = {};
+    for (const [hostId, value] of Object.entries(parsed)) {
+      const trimmed = hostId.trim();
+      if (!trimmed) continue;
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 64) {
+        result[trimmed] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+/** 查询指定主机上次选择的有效显示器索引；若该显示器已不存在则返回 undefined。 */
+export function getRememberedMonitorIndex(
+  hostId: string | null | undefined,
+  monitors: readonly MonitorInfo[] | undefined,
+  storage?: Pick<Storage, 'getItem'>,
+): number | undefined {
+  const trimmed = hostId?.trim();
+  if (!trimmed) return undefined;
+  const map = loadRememberedMonitors(storage);
+  const remembered = map[trimmed];
+  if (remembered === undefined) return undefined;
+  if (monitors && monitors.length > 0 && !monitors.some((m) => m.index === remembered)) {
+    return undefined;
+  }
+  return remembered;
+}
+
+/** 按主机 ID 持久化当前选择的显示器索引（保留最近 64 台主机记录）。 */
+export function saveRememberedMonitorIndex(
+  hostId: string | null | undefined,
+  monitorIndex: number,
+  storage?: Pick<Storage, 'getItem' | 'setItem'>,
+): void {
+  const trimmed = hostId?.trim();
+  if (!trimmed || !Number.isInteger(monitorIndex) || monitorIndex < 0 || monitorIndex > 64) return;
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const current = loadRememberedMonitors(store);
+    const entries = Object.entries(current).filter(([key]) => key !== trimmed);
+    entries.push([trimmed, monitorIndex]);
+    const bounded = entries.slice(-MAX_REMEMBERED_HOST_MONITORS);
+    store?.setItem(HOST_MONITORS_STORAGE_KEY, JSON.stringify(Object.fromEntries(bounded)));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+/** 返回默认手柄转发偏好。 */
+export function createDefaultGamepadPrefs(): GamepadPrefs {
+  return {
+    enabled: true,
+    deadzone: 0.12,
+    rumbleEnabled: true,
+  };
+}
+
+/** 加载本地手柄转发偏好。 */
+export function loadGamepadPrefs(storage?: Pick<Storage, 'getItem'>): GamepadPrefs {
+  const defaults = createDefaultGamepadPrefs();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(GAMEPAD_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<GamepadPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : defaults.enabled,
+      deadzone: readPreferenceMultiplier(parsed.deadzone, defaults.deadzone, 0.0, 0.45),
+      rumbleEnabled: typeof parsed.rumbleEnabled === 'boolean' ? parsed.rumbleEnabled : defaults.rumbleEnabled,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 保存本地手柄转发偏好。 */
+export function saveGamepadPrefs(prefs: GamepadPrefs, storage?: Pick<Storage, 'setItem'>): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const sanitized: GamepadPrefs = {
+      enabled: Boolean(prefs.enabled),
+      deadzone: readPreferenceMultiplier(prefs.deadzone, 0.12, 0.0, 0.45),
+      rumbleEnabled: Boolean(prefs.rumbleEnabled),
+    };
+    store?.setItem(GAMEPAD_PREFS_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+const VALID_AUDIO_MODES = new Set<AudioProcessingMode>(['raw_stereo', 'voice_aec', 'night_normalize']);
+
+/** 返回默认客户端音频策略偏好。 */
+export function createDefaultAudioClientPrefs(): AudioClientPrefs {
+  return {
+    processingMode: 'raw_stereo',
+    muteHostAudio: false,
+    outputSinkId: '',
+  };
+}
+
+/** 加载客户端音频策略偏好。 */
+export function loadAudioClientPrefs(storage?: Pick<Storage, 'getItem'>): AudioClientPrefs {
+  const defaults = createDefaultAudioClientPrefs();
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(AUDIO_CLIENT_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<AudioClientPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      processingMode:
+        typeof parsed.processingMode === 'string' && VALID_AUDIO_MODES.has(parsed.processingMode as AudioProcessingMode)
+          ? (parsed.processingMode as AudioProcessingMode)
+          : defaults.processingMode,
+      muteHostAudio: typeof parsed.muteHostAudio === 'boolean' ? parsed.muteHostAudio : defaults.muteHostAudio,
+      outputSinkId: typeof parsed.outputSinkId === 'string' ? parsed.outputSinkId.trim() : defaults.outputSinkId,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 保存客户端音频策略偏好。 */
+export function saveAudioClientPrefs(prefs: AudioClientPrefs, storage?: Pick<Storage, 'setItem'>): void {
+  try {
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const sanitized: AudioClientPrefs = {
+      processingMode: VALID_AUDIO_MODES.has(prefs.processingMode) ? prefs.processingMode : 'raw_stereo',
+      muteHostAudio: Boolean(prefs.muteHostAudio),
+      outputSinkId: typeof prefs.outputSinkId === 'string' ? prefs.outputSinkId.trim() : '',
+    };
+    store?.setItem(AUDIO_CLIENT_PREFS_STORAGE_KEY, JSON.stringify(sanitized));
+  } catch {
+    // 忽略受限存储异常
+  }
 }

@@ -16,7 +16,9 @@ import {
   Eye,
   EyeOff,
   FolderUp,
+  Gamepad2,
   Keyboard,
+  Pencil,
   PhoneOff,
   RefreshCw,
   Send,
@@ -27,11 +29,21 @@ import {
 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { HostSummary, MouseButtonKind, RemoteInputPreferences } from '../../protocol/messages';
+import type {
+  HostSummary,
+  MediaTransportMode,
+  MouseButtonKind,
+  RemoteInputPreferences,
+  SecondScreenOrientation,
+  TouchMode,
+} from '../../protocol/messages';
 import type { ConnectionStats } from '../../rtc/remoteSession';
+import type { KeyMappingProfile } from './MobileKeyMapping';
+import { DEFAULT_NAMED_SHORTCUTS, type NamedRemoteShortcut } from './MobileMacros';
+import { MobilePcKeyboard } from './MobilePcKeyboard';
+import { NamedShortcutsSection } from './NamedShortcutsSection';
 import type { RemoteDrawer } from './RemoteDrawers';
 import { QUALITY_PRESETS, type QualityPreset, type QualityPresetId } from './RemoteInputMath';
-import type { TouchMode } from './RemoteTouchBar';
 
 const DOCK_COPY = COPY.remote.mobileDock;
 
@@ -326,6 +338,98 @@ export const MobileMouseOverlay: React.FC<MobileMouseOverlayProps> = ({
   );
 };
 
+const MOBILE_TOUCH_MODES: ReadonlyArray<{ mode: TouchMode; label: string; desc: string }> = [
+  { mode: 'immersive', label: DOCK_COPY.touchModeImmersive, desc: DOCK_COPY.touchModeImmersiveDesc },
+  { mode: 'trackpad', label: DOCK_COPY.touchModeRelative, desc: DOCK_COPY.touchModeRelativeDesc },
+  { mode: 'direct', label: DOCK_COPY.touchModeDirect, desc: DOCK_COPY.touchModeDirectDesc },
+  { mode: 'tablet_touch', label: DOCK_COPY.touchModeTablet, desc: DOCK_COPY.touchModeTabletDesc },
+];
+
+function touchModeShortLabel(mode: TouchMode): string {
+  switch (mode) {
+    case 'immersive':
+      return DOCK_COPY.touchModeImmersive;
+    case 'tablet_touch':
+      return DOCK_COPY.touchModeTablet;
+    case 'direct':
+      return DOCK_COPY.touchModeDirect;
+    default:
+      return DOCK_COPY.touchModeRelative;
+  }
+}
+
+export interface MobileModeConflictBannerState {
+  message: string;
+  resolutionLabel?: string;
+  onResolve?: () => void;
+}
+
+export interface MobileTelemetryPillProps {
+  visible: boolean;
+  sessionState: keyof typeof COPY.sessionState;
+  stats: ConnectionStats | null;
+  touchMode: TouchMode;
+  keyMappingEnabled: boolean;
+  transportMode?: MediaTransportMode;
+  webCodecsFps?: number;
+  onOpenOps: () => void;
+}
+
+/** 移动端左上角半透明性能与模式监控胶囊（点击快速展开操作面板）。 */
+export const MobileTelemetryPill: React.FC<MobileTelemetryPillProps> = ({
+  visible,
+  sessionState,
+  stats,
+  touchMode,
+  keyMappingEnabled,
+  transportMode,
+  webCodecsFps,
+  onOpenOps,
+}) => {
+  if (!visible) return null;
+  const displayFps = transportMode === 'webcodecs_dc'
+    ? webCodecsFps || Math.round(stats?.hostTelemetry?.encode_fps ?? 0)
+    : stats?.videoFps ?? 0;
+  const width = stats?.videoWidth ?? stats?.hostTelemetry?.width ?? 0;
+  const height = stats?.videoHeight ?? stats?.hostTelemetry?.height ?? 0;
+  const icePath = stats?.icePath ?? 'unknown';
+  const iceShort = icePath === 'relay' ? 'TURN' : icePath === 'unknown' ? '...' : 'P2P';
+
+  return (
+    <button
+      type="button"
+      className="mobile-telemetry-pill mono"
+      data-testid="mobile-telemetry-pill"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenOps();
+      }}
+      onTouchStart={(e) => e.stopPropagation()}
+      onTouchEnd={(e) => e.stopPropagation()}
+    >
+      <span
+        className="status-dot"
+        data-tone={sessionState === 'connected' ? 'ok' : 'warn'}
+        aria-hidden="true"
+      />
+      <span>{stats?.rttMs != null ? `${stats.rttMs}ms` : '--ms'}</span>
+      <span>·</span>
+      <span>{displayFps} FPS</span>
+      {width > 0 && height > 0 && (
+        <>
+          <span>·</span>
+          <span>{width}×{height}</span>
+        </>
+      )}
+      <span>·</span>
+      <span>{iceShort}</span>
+      <span className="mobile-telemetry-mode-tag">
+        {keyMappingEnabled ? DOCK_COPY.keyMapping : touchModeShortLabel(touchMode)}
+      </span>
+    </button>
+  );
+};
+
 export type MobilePanelTab = 'none' | 'ops' | 'keyboard';
 
 export interface MobileRightDockProps {
@@ -333,14 +437,18 @@ export interface MobileRightDockProps {
   onTogglePanel: (panel: Exclude<MobilePanelTab, 'none'>) => void;
   onShowDesktop: () => void;
   onShowTaskView: () => void;
+  keyMappingEnabled?: boolean;
+  onToggleKeyMapping?: () => void;
 }
 
-/** 安卓横屏右侧固定极简深色操作栏（操作 / 键盘 / 显示桌面 / 展示所有窗口）。 */
+/** 安卓横屏右侧固定极简深色操作栏（操作 / 键盘 / 键位 / 显示桌面 / 展示所有窗口）。 */
 export const MobileRightDock: React.FC<MobileRightDockProps> = ({
   activePanel,
   onTogglePanel,
   onShowDesktop,
   onShowTaskView,
+  keyMappingEnabled = false,
+  onToggleKeyMapping,
 }) => (
   <aside className="mobile-right-dock" aria-label={DOCK_COPY.opsPanelTitle} data-testid="mobile-right-dock">
     <button
@@ -364,6 +472,19 @@ export const MobileRightDock: React.FC<MobileRightDockProps> = ({
       <Keyboard size={22} />
       <span>{DOCK_COPY.keyboard}</span>
     </button>
+
+    {onToggleKeyMapping && (
+      <button
+        type="button"
+        className="mobile-dock-btn"
+        data-active={keyMappingEnabled ? 'true' : 'false'}
+        onClick={onToggleKeyMapping}
+        data-testid="mobile-dock-keymapping"
+      >
+        <Gamepad2 size={22} />
+        <span>{DOCK_COPY.keyMapping}</span>
+      </button>
+    )}
 
     <button
       type="button"
@@ -399,6 +520,25 @@ export interface MobileRemotePanelsProps {
   onTouchModeChange: (mode: TouchMode) => void;
   showFloatingMouse: boolean;
   onToggleFloatingMouse: (visible: boolean) => void;
+  showTelemetryPill?: boolean;
+  onToggleTelemetryPill?: (visible: boolean) => void;
+  adaptivePointerCurve?: boolean;
+  onToggleAdaptivePointerCurve?: (enabled: boolean) => void;
+  inertialScroll?: boolean;
+  onToggleInertialScroll?: (enabled: boolean) => void;
+  hapticFeedback?: boolean;
+  onToggleHapticFeedback?: (enabled: boolean) => void;
+  hostSupportsMultiTouch?: boolean;
+  hostMaxTouchPoints?: number;
+  modeConflictNotice?: MobileModeConflictBannerState | null;
+  keyMappingEnabled?: boolean;
+  onToggleKeyMapping?: (enabled: boolean) => void;
+  keyMappingProfiles?: readonly KeyMappingProfile[];
+  activeKeyMappingProfileId?: string;
+  onSelectKeyMappingProfile?: (profileId: string) => void;
+  keyMappingOpacity?: number;
+  onKeyMappingOpacityChange?: (opacity: number) => void;
+  onOpenKeyMappingEditor?: () => void;
   emulatedCursor?: boolean;
   onToggleEmulatedCursor?: (enabled: boolean) => void;
   audioMuted: boolean;
@@ -415,6 +555,7 @@ export interface MobileRemotePanelsProps {
   onDisconnect: () => void;
   stickyModifiers: ReadonlySet<string>;
   onToggleStickyModifier: (code: string) => void;
+  onKeyEvent?: (code: string, pressed: boolean) => void;
   onSendShortcut: (codes: string[]) => void;
   onSendSas: () => void;
   onReleaseInputs: () => void;
@@ -422,6 +563,18 @@ export interface MobileRemotePanelsProps {
   onMobileTextDraftChange: (value: string) => void;
   onDirectTextSubmit: React.FormEventHandler<HTMLFormElement>;
   onMobilePasteText: () => void;
+  namedShortcuts?: readonly NamedRemoteShortcut[];
+  runningMacroName?: string | null;
+  onTriggerNamedShortcut?: (item: NamedRemoteShortcut) => void;
+  onStopMacro?: () => void;
+  onUpsertNamedShortcut?: (draft: NamedRemoteShortcut) => { ok: true } | { ok: false; error: string };
+  onDeleteNamedShortcut?: (id: string) => void;
+  onRestoreNamedShortcuts?: () => void;
+  onOpenFloatingPcKeyboard?: () => void;
+  secondScreenActive?: boolean;
+  secondScreenOrientation?: SecondScreenOrientation;
+  onSecondScreenOrientationChange?: (orientation: SecondScreenOrientation) => void;
+  onToggleSecondScreen?: () => void;
 }
 
 /** 移动端「操作」和「键盘」滑出浮层面板。 */
@@ -437,6 +590,25 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   onTouchModeChange,
   showFloatingMouse,
   onToggleFloatingMouse,
+  showTelemetryPill = true,
+  onToggleTelemetryPill,
+  adaptivePointerCurve = true,
+  onToggleAdaptivePointerCurve,
+  inertialScroll = true,
+  onToggleInertialScroll,
+  hapticFeedback = true,
+  onToggleHapticFeedback,
+  hostSupportsMultiTouch,
+  hostMaxTouchPoints = 10,
+  modeConflictNotice = null,
+  keyMappingEnabled = false,
+  onToggleKeyMapping,
+  keyMappingProfiles = [],
+  activeKeyMappingProfileId,
+  onSelectKeyMappingProfile,
+  keyMappingOpacity = 0.72,
+  onKeyMappingOpacityChange,
+  onOpenKeyMappingEditor,
   emulatedCursor = false,
   onToggleEmulatedCursor,
   audioMuted,
@@ -453,6 +625,7 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   onDisconnect,
   stickyModifiers,
   onToggleStickyModifier,
+  onKeyEvent,
   onSendShortcut,
   onSendSas,
   onReleaseInputs,
@@ -460,20 +633,43 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   onMobileTextDraftChange,
   onDirectTextSubmit,
   onMobilePasteText,
+  namedShortcuts = DEFAULT_NAMED_SHORTCUTS,
+  runningMacroName = null,
+  onTriggerNamedShortcut,
+  onStopMacro,
+  onUpsertNamedShortcut,
+  onDeleteNamedShortcut,
+  onRestoreNamedShortcuts,
+  onOpenFloatingPcKeyboard,
+  secondScreenActive = false,
+  secondScreenOrientation = 'landscape',
+  onSecondScreenOrientationChange,
+  onToggleSecondScreen,
 }) => {
   const textInputRef = useRef<HTMLInputElement>(null);
+  const [keyboardSubTab, setKeyboardSubTab] = useState<'shortcuts' | 'pc'>('shortcuts');
 
   useEffect(() => {
-    if (activePanel === 'keyboard') {
+    if (activePanel === 'keyboard' && keyboardSubTab === 'shortcuts') {
       const timer = window.setTimeout(() => textInputRef.current?.focus({ preventScroll: true }), 40);
       return () => window.clearTimeout(timer);
     }
     return undefined;
-  }, [activePanel]);
+  }, [activePanel, keyboardSubTab]);
 
   if (activePanel === 'none') return null;
 
   const icePath = stats?.icePath ?? 'unknown';
+  const activeTouchModeMeta = MOBILE_TOUCH_MODES.find((item) => item.mode === touchMode) ?? MOBILE_TOUCH_MODES[1];
+  const handleFallbackTriggerShortcut = (item: NamedRemoteShortcut) => {
+    if (onTriggerNamedShortcut) {
+      onTriggerNamedShortcut(item);
+      return;
+    }
+    if (item.kind === 'shortcut' && item.codes?.length) {
+      onSendShortcut(item.codes);
+    }
+  };
 
   return (
     <div
@@ -499,7 +695,9 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
               <div className="mobile-panel-subtitle mono">
                 {COPY.sessionState[sessionState]} · {stats?.rttMs != null ? `${stats.rttMs}ms` : '--'} ·{' '}
                 {stats?.videoFps ?? 0} FPS · {COPY.icePath[icePath]}
-                {touchMode === 'trackpad' && <span className="mobile-cursor-badge">{COPY.remote.decoupledCursorBadge}</span>}
+                {(touchMode === 'trackpad' || touchMode === 'immersive') && (
+                  <span className="mobile-cursor-badge">{COPY.remote.decoupledCursorBadge}</span>
+                )}
               </div>
             )}
           </div>
@@ -518,26 +716,120 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
             <>
               <div className="mobile-panel-section">
                 <div className="mobile-panel-label">{COPY.remote.touchModeGroupAria}</div>
-                <div className="segmented" style={{ width: '100%' }}>
-                  <button
-                    type="button"
-                    className="segmented-btn"
-                    style={{ flex: 1 }}
-                    data-selected={touchMode === 'trackpad' ? 'true' : 'false'}
-                    onClick={() => onTouchModeChange('trackpad')}
-                  >
-                    {DOCK_COPY.touchModeRelative}
-                  </button>
-                  <button
-                    type="button"
-                    className="segmented-btn"
-                    style={{ flex: 1 }}
-                    data-selected={touchMode === 'direct' ? 'true' : 'false'}
-                    onClick={() => onTouchModeChange('direct')}
-                  >
-                    {DOCK_COPY.touchModeDirect}
-                  </button>
+                <div className="mobile-mode-grid" role="group" aria-label={COPY.remote.touchModeGroupAria}>
+                  {MOBILE_TOUCH_MODES.map(({ mode, label }) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className="mobile-mode-card"
+                      data-selected={touchMode === mode ? 'true' : 'false'}
+                      aria-pressed={touchMode === mode}
+                      data-testid={`mobile-touch-mode-${mode}`}
+                      onClick={() => onTouchModeChange(mode)}
+                    >
+                      <span>{label}</span>
+                    </button>
+                  ))}
                 </div>
+                <div className="mobile-panel-hint">{activeTouchModeMeta.desc}</div>
+
+                {touchMode === 'tablet_touch' && (
+                  <div
+                    className="alert-banner mobile-panel-alert"
+                    data-tone={hostSupportsMultiTouch === false ? 'warn' : 'ok'}
+                    role="status"
+                    data-testid="mobile-multitouch-status"
+                  >
+                    <span>
+                      {hostSupportsMultiTouch === false
+                        ? DOCK_COPY.tabletMultiTouchFallback
+                        : DOCK_COPY.tabletMultiTouchSupported(hostMaxTouchPoints || 10)}
+                    </span>
+                  </div>
+                )}
+
+                {modeConflictNotice && (
+                  <div
+                    className="alert-banner mobile-panel-alert"
+                    data-tone="warn"
+                    role="alert"
+                    data-testid="mobile-mode-conflict-banner"
+                  >
+                    <span>{modeConflictNotice.message}</span>
+                    {modeConflictNotice.onResolve && modeConflictNotice.resolutionLabel && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        data-testid="mobile-mode-conflict-resolve"
+                        onClick={modeConflictNotice.onResolve}
+                      >
+                        {modeConflictNotice.resolutionLabel}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {onToggleKeyMapping && (
+                  <div className="mobile-keymapping-card" data-testid="mobile-keymapping-card">
+                    <div className="mobile-panel-label">{DOCK_COPY.keyMappingSectionTitle}</div>
+                    <label className="toggle-row mobile-panel-toggle">
+                      <span>{DOCK_COPY.keyMappingToggle}</span>
+                      <input
+                        type="checkbox"
+                        checked={keyMappingEnabled}
+                        onChange={(e) => onToggleKeyMapping(e.target.checked)}
+                        data-testid="mobile-keymapping-toggle"
+                      />
+                    </label>
+                    {keyMappingProfiles.length > 0 && onSelectKeyMappingProfile && (
+                      <label className="mobile-panel-select-row">
+                        <span>{DOCK_COPY.keyMappingProfileLabel}</span>
+                        <select
+                          className="select"
+                          value={activeKeyMappingProfileId ?? keyMappingProfiles[0]?.id ?? ''}
+                          onChange={(e) => onSelectKeyMappingProfile(e.target.value)}
+                          data-testid="mobile-keymapping-profile-select"
+                        >
+                          {keyMappingProfiles.map((profile) => (
+                            <option key={profile.id} value={profile.id}>
+                              {profile.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    {onKeyMappingOpacityChange && (
+                      <label className="input-prefs-slider">
+                        <span className="field-label" style={{ marginBottom: 0 }}>
+                          {DOCK_COPY.keyMappingOpacityLabel}: {Math.round(keyMappingOpacity * 100)}%
+                        </span>
+                        <input
+                          type="range"
+                          min={0.25}
+                          max={0.95}
+                          step={0.05}
+                          value={keyMappingOpacity}
+                          onChange={(e) => onKeyMappingOpacityChange(Number(e.target.value))}
+                          data-testid="mobile-keymapping-opacity"
+                        />
+                      </label>
+                    )}
+                    {onOpenKeyMappingEditor && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        data-testid="mobile-keymapping-edit-btn"
+                        onClick={() => {
+                          onClose();
+                          onOpenKeyMappingEditor();
+                        }}
+                      >
+                        <Pencil size={13} aria-hidden="true" />
+                        <span>{DOCK_COPY.keyMappingEditLayout}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <label className="toggle-row mobile-panel-toggle">
                   <span>{DOCK_COPY.floatingMouseToggle}</span>
@@ -549,6 +841,18 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                   />
                 </label>
 
+                {onToggleTelemetryPill && (
+                  <label className="toggle-row mobile-panel-toggle">
+                    <span>{DOCK_COPY.telemetryPillToggle}</span>
+                    <input
+                      type="checkbox"
+                      checked={showTelemetryPill}
+                      onChange={(e) => onToggleTelemetryPill(e.target.checked)}
+                      data-testid="mobile-telemetry-pill-toggle"
+                    />
+                  </label>
+                )}
+
                 {onToggleEmulatedCursor && (
                   <label className="toggle-row mobile-panel-toggle">
                     <span>显示被控端原光标（仿真）</span>
@@ -557,6 +861,42 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                       checked={emulatedCursor}
                       onChange={(e) => onToggleEmulatedCursor(e.target.checked)}
                       data-testid="mobile-emulated-cursor-toggle"
+                    />
+                  </label>
+                )}
+
+                {onToggleAdaptivePointerCurve && (
+                  <label className="toggle-row mobile-panel-toggle">
+                    <span>{DOCK_COPY.adaptiveCurveToggle}</span>
+                    <input
+                      type="checkbox"
+                      checked={adaptivePointerCurve}
+                      onChange={(e) => onToggleAdaptivePointerCurve(e.target.checked)}
+                      data-testid="mobile-adaptive-curve-toggle"
+                    />
+                  </label>
+                )}
+
+                {onToggleInertialScroll && (
+                  <label className="toggle-row mobile-panel-toggle">
+                    <span>{DOCK_COPY.inertialScrollToggle}</span>
+                    <input
+                      type="checkbox"
+                      checked={inertialScroll}
+                      onChange={(e) => onToggleInertialScroll(e.target.checked)}
+                      data-testid="mobile-inertial-scroll-toggle"
+                    />
+                  </label>
+                )}
+
+                {onToggleHapticFeedback && (
+                  <label className="toggle-row mobile-panel-toggle">
+                    <span>{DOCK_COPY.hapticFeedbackToggle}</span>
+                    <input
+                      type="checkbox"
+                      checked={hapticFeedback}
+                      onChange={(e) => onToggleHapticFeedback(e.target.checked)}
+                      data-testid="mobile-haptic-toggle"
                     />
                   </label>
                 )}
@@ -605,6 +945,46 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                   </div>
                 )}
               </div>
+
+              {onToggleSecondScreen && (
+                <div className="mobile-panel-section" data-testid="mobile-second-screen-card">
+                  <div className="mobile-panel-label">
+                    {COPY.remote.secondScreenTitle}
+                    {secondScreenActive && (
+                      <span className="pill" data-tone="ok" style={{ marginLeft: 8 }}>
+                        {COPY.remote.secondScreenActiveBadge}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mobile-panel-hint">{COPY.remote.secondScreenDesc}</div>
+                  <div className="mobile-panel-chips" style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm${secondScreenOrientation === 'landscape' ? ' btn-primary' : ''}`}
+                      data-testid="mobile-second-screen-landscape"
+                      onClick={() => onSecondScreenOrientationChange?.('landscape')}
+                    >
+                      {COPY.remote.secondScreenLandscape}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm${secondScreenOrientation === 'portrait' ? ' btn-primary' : ''}`}
+                      data-testid="mobile-second-screen-portrait"
+                      onClick={() => onSecondScreenOrientationChange?.('portrait')}
+                    >
+                      {COPY.remote.secondScreenPortrait}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm${secondScreenActive ? ' btn-danger' : ' btn-primary'}`}
+                      data-testid="mobile-second-screen-toggle"
+                      onClick={onToggleSecondScreen}
+                    >
+                      {secondScreenActive ? COPY.remote.secondScreenExit : COPY.remote.secondScreenEnter}
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="mobile-panel-section">
                 <div className="mobile-panel-label">{DOCK_COPY.moreTools}</div>
@@ -706,83 +1086,154 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
             </>
           ) : (
             <>
-              <form className="mobile-keyboard-form" onSubmit={onDirectTextSubmit}>
-                <input
-                  ref={textInputRef}
-                  type="text"
-                  className="input"
-                  value={mobileTextDraft}
-                  onChange={(e) => onMobileTextDraftChange(e.target.value)}
-                  placeholder={COPY.remote.sendTextPlaceholder}
-                  data-testid="mobile-keyboard-input"
-                />
-                <div className="mobile-panel-chips">
-                  <button type="submit" className="btn btn-sm btn-primary" disabled={!mobileTextDraft}>
-                    <Send size={13} />
-                    <span>{COPY.remote.sendDirectText}</span>
+              <div className="mobile-kb-tab-bar">
+                <div className="segmented" role="tablist" style={{ flex: 1 }}>
+                  <button
+                    type="button"
+                    role="tab"
+                    className="segmented-btn"
+                    style={{ flex: 1 }}
+                    aria-selected={keyboardSubTab === 'shortcuts'}
+                    data-selected={keyboardSubTab === 'shortcuts' ? 'true' : 'false'}
+                    data-testid="mobile-kb-tab-shortcuts"
+                    onClick={() => setKeyboardSubTab('shortcuts')}
+                  >
+                    {DOCK_COPY.keyboardTabShortcuts}
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    disabled={!mobileTextDraft}
-                    onClick={onMobilePasteText}
+                    role="tab"
+                    className="segmented-btn"
+                    style={{ flex: 1 }}
+                    aria-selected={keyboardSubTab === 'pc'}
+                    data-selected={keyboardSubTab === 'pc' ? 'true' : 'false'}
+                    data-testid="mobile-kb-tab-pc"
+                    onClick={() => setKeyboardSubTab('pc')}
                   >
-                    {COPY.remote.sendAndPaste}
-                  </button>
-                  <button type="button" className="btn btn-sm" onClick={onReleaseInputs}>
-                    {COPY.remote.releaseKeys}
+                    {DOCK_COPY.keyboardTabPcFull}
                   </button>
                 </div>
-              </form>
+                {onOpenFloatingPcKeyboard && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-testid="mobile-kb-dock-floating"
+                    onClick={() => {
+                      onClose();
+                      onOpenFloatingPcKeyboard();
+                    }}
+                  >
+                    {DOCK_COPY.keyboardDockPcFloating}
+                  </button>
+                )}
+              </div>
 
-              <div className="mobile-panel-section">
-                <div className="mobile-panel-label">{COPY.remote.stickyModifiersAria}</div>
-                <div className="mobile-panel-chips">
-                  {STICKY_MODIFIERS.map(({ label, code }) => {
-                    const active = stickyModifiers.has(code);
-                    return (
-                      <button
-                        key={code}
-                        type="button"
-                        className={`btn btn-sm${active ? ' btn-primary' : ''}`}
-                        aria-pressed={active}
-                        onClick={() => onToggleStickyModifier(code)}
-                      >
-                        {label}
+              {keyboardSubTab === 'pc' ? (
+                <MobilePcKeyboard
+                  variant="panel"
+                  stickyModifiers={stickyModifiers}
+                  hapticEnabled={hapticFeedback}
+                  onToggleStickyModifier={onToggleStickyModifier}
+                  onKeyEvent={(code, pressed) => {
+                    if (onKeyEvent) onKeyEvent(code, pressed);
+                    else if (pressed) onSendShortcut([code]);
+                  }}
+                  onReleaseInputs={onReleaseInputs}
+                />
+              ) : (
+                <>
+                  <form className="mobile-keyboard-form" onSubmit={onDirectTextSubmit}>
+                    <input
+                      ref={textInputRef}
+                      type="text"
+                      className="input"
+                      value={mobileTextDraft}
+                      onChange={(e) => onMobileTextDraftChange(e.target.value)}
+                      placeholder={COPY.remote.sendTextPlaceholder}
+                      data-testid="mobile-keyboard-input"
+                    />
+                    <div className="mobile-panel-chips">
+                      <button type="submit" className="btn btn-sm btn-primary" disabled={!mobileTextDraft}>
+                        <Send size={13} />
+                        <span>{COPY.remote.sendDirectText}</span>
                       </button>
-                    );
-                  })}
-                  {MOBILE_QUICK_KEYS.map(({ label, codes }) => (
-                    <button
-                      key={label}
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => onSendShortcut([...codes])}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!mobileTextDraft}
+                        onClick={onMobilePasteText}
+                      >
+                        {COPY.remote.sendAndPaste}
+                      </button>
+                      <button type="button" className="btn btn-sm" onClick={onReleaseInputs}>
+                        {COPY.remote.releaseKeys}
+                      </button>
+                    </div>
+                  </form>
 
-              <div className="mobile-panel-section">
-                <div className="mobile-panel-label">{COPY.remote.shortcutsTitle}</div>
-                <div className="mobile-panel-chips">
-                  {MOBILE_COMBOS.map(({ label, codes }) => (
-                    <button
-                      key={label}
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => onSendShortcut([...codes])}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                  <button type="button" className="btn btn-sm" onClick={onSendSas}>
-                    {COPY.remote.sendSas}
-                  </button>
-                </div>
-              </div>
+                  <div className="mobile-panel-section">
+                    <div className="mobile-panel-label">{COPY.remote.stickyModifiersAria}</div>
+                    <div className="mobile-panel-chips">
+                      {STICKY_MODIFIERS.map(({ label, code }) => {
+                        const active = stickyModifiers.has(code);
+                        return (
+                          <button
+                            key={code}
+                            type="button"
+                            className={`btn btn-sm${active ? ' btn-primary' : ''}`}
+                            aria-pressed={active}
+                            onClick={() => onToggleStickyModifier(code)}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                      {MOBILE_QUICK_KEYS.map(({ label, codes }) => (
+                        <button
+                          key={label}
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onSendShortcut([...codes])}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mobile-panel-section">
+                    <NamedShortcutsSection
+                      shortcuts={namedShortcuts}
+                      runningMacroName={runningMacroName}
+                      onTriggerShortcut={handleFallbackTriggerShortcut}
+                      onStopMacro={onStopMacro}
+                      onUpsertShortcut={onUpsertNamedShortcut}
+                      onDeleteShortcut={onDeleteNamedShortcut}
+                      onRestoreDefaults={onRestoreNamedShortcuts}
+                      compact
+                    />
+                  </div>
+
+                  <div className="mobile-panel-section">
+                    <div className="mobile-panel-label">{COPY.remote.shortcutsTitle}</div>
+                    <div className="mobile-panel-chips">
+                      {MOBILE_COMBOS.map(({ label, codes }) => (
+                        <button
+                          key={label}
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onSendShortcut([...codes])}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      <button type="button" className="btn btn-sm" onClick={onSendSas}>
+                        {COPY.remote.sendSas}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </>
           )}
         </div>

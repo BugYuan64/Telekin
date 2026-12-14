@@ -28,6 +28,81 @@ pub const FILE_CHANNEL_LABEL: &str = "file_transfer";
 /// 单台主机允许挂载的虚拟显示器上限。
 pub const MAX_VIRTUAL_MONITORS: u32 = 4;
 
+/// 单帧多点触控协议允许携带的最大并发触点数（与 Windows 触控注入上限对齐）。
+pub const MAX_TOUCH_POINTS: usize = 10;
+
+/// 单台主机同时允许挂载的虚拟 XInput 手柄槽位上限（与 XInput 4 手柄规范对齐）。
+pub const MAX_GAMEPAD_SLOTS: u8 = 4;
+
+/// 剪贴板富文本 HTML 最大 UTF-8 字节数（512 KiB）。
+pub const MAX_CLIPBOARD_HTML_BYTES: usize = 512 * 1024;
+
+/// 剪贴板 PNG 图片 Base64 编码后最大长度（约 3 MiB，对应约 2.25 MiB 原始 PNG）。
+pub const MAX_CLIPBOARD_IMAGE_BASE64_BYTES: usize = 3 * 1024 * 1024;
+
+/// 主机端可用音频播放/虚拟声卡设备信息。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_virtual: bool,
+}
+
+/// 远程音频回采与回声/响度处理策略。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioProcessingMode {
+    /// 原声立体声直通（适合音乐与游戏，关闭降噪与动态压缩）。
+    #[default]
+    RawStereo,
+    /// 语音清晰与防回声策略（高通滤波 + 频域降噪 + 防回啸限制）。
+    VoiceAec,
+    /// 夜间动态响度均衡（压缩极端音量波动，避免突发爆音）。
+    NightNormalize,
+}
+
+/// 标准 XInput 虚拟手柄瞬时状态快照（对应 `XUSB_REPORT` 位掩码与轴范围）。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GamepadState {
+    pub slot: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub seq: u32,
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub thumb_lx: i16,
+    pub thumb_ly: i16,
+    pub thumb_rx: i16,
+    pub thumb_ry: i16,
+}
+
+/// 多点触控帧的状态阶段。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchEventPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// 单个归一化多点触控点描述（坐标 `0.0..=1.0`，压力与接触半径可选）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_y: Option<f32>,
+}
+
 /// 远程文件传输遇到目标同名文件时的冲突处理策略。
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +225,32 @@ pub struct HostFeatureState {
     pub supported_codecs: Vec<VideoCodec>,
     pub supports_yuv444: bool,
     pub supports_hdr10: bool,
+    #[serde(default)]
+    pub supports_multi_touch: bool,
+    #[serde(default)]
+    pub max_touch_points: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_pixel_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codec_policy_notes: Vec<String>,
+    #[serde(default)]
+    pub supports_gamepad: bool,
+    #[serde(default)]
+    pub max_gamepads: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamepad_driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_devices: Vec<AudioDeviceInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_audio_device_id: Option<String>,
+    #[serde(default)]
+    pub audio_processing_mode: AudioProcessingMode,
+    #[serde(default)]
+    pub host_audio_muted: bool,
 }
 
 /// 鼠标按键枚举。
@@ -221,6 +322,15 @@ pub struct StreamConfig {
     /// 是否将 Windows 光标画入视频。false 由客户端绘制，避免每帧复制约 8MB 的全高清画面。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_cursor: Option<bool>,
+    /// 指定被控端音频回采设备 ID（空字符串表示恢复系统默认播放设备，省略则保持当前设备）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_device_id: Option<String>,
+    /// 指定音频处理/防回声策略（省略则保持当前策略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_processing_mode: Option<AudioProcessingMode>,
+    /// 是否静音被控端本地物理扬声器输出（配合虚拟声卡或静音守卫，断开后自动恢复）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_host_audio: Option<bool>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -256,6 +366,14 @@ pub enum PointerMessage {
     },
     /// 滚轮滚动增量（正值向下/向右，遵循标准像素增量并在被控端映射为 Win32 方向）。
     MouseWheel { delta_x: f64, delta_y: f64 },
+    /// 高频多点触控移动帧（无序零重传，主机端按 `seq` 合并至最新多指快照）。
+    TouchMove {
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        seq: u32,
+        points: Vec<TouchPoint>,
+    },
+    /// 高频 XInput 手柄状态帧（无序零重传，主机端按槽位与 `seq` 合并最新摇杆/按键状态）。
+    GamepadState(GamepadState),
 }
 
 /// 可靠有序 `control` DataChannel 消息。
@@ -273,6 +391,13 @@ pub enum ControlMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq: Option<u32>,
     },
+    /// 可靠有序多点触控状态转换事件（按下、抬起、取消等，避免丢包造成触点卡死）。
+    TouchEvent {
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        seq: u32,
+        phase: TouchEventPhase,
+        points: Vec<TouchPoint>,
+    },
     /// 单个键盘按键按下或抬起（使用 Web 标准 `KeyboardEvent.code` 物理键码）。
     KeyEvent { code: String, pressed: bool },
     /// 释放当前所有按住的按键（失焦或断连时调用防止卡键）。
@@ -289,11 +414,15 @@ pub enum ControlMessage {
     },
     /// 被控端推送当前 Windows 系统光标形态变化。
     CursorShape { shape: CursorShapeKind },
-    /// 双向剪贴板纯文本同步。
+    /// 双向剪贴板同步（支持纯文本、HTML 富文本及 PNG 图片）。
     ClipboardSync {
         text: String,
         seq: u64,
         source: ClipboardSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_png_base64: Option<String>,
     },
     /// 动态更新串流帧率、码率、显示器、编解码与色度参数。
     StreamConfig(StreamConfig),
@@ -379,6 +508,32 @@ pub enum ControlMessage {
     FileTransferCancel {
         transfer_id: String,
     },
+    /// 控制端请求暂停正在进行的文件传输（保留 `.telekin.part` 与已写偏移）。
+    FileTransferPause {
+        transfer_id: String,
+    },
+    /// 控制端请求从已落盘偏移恢复暂停的文件传输。
+    FileTransferResume {
+        transfer_id: String,
+    },
+    /// 被控端确认文件传输已暂停，并返回权威已落盘字节偏移。
+    FileTransferPaused {
+        transfer_id: String,
+        offset: u64,
+    },
+    /// 控制端请求插入或拔出指定槽位（0..4）的虚拟 XInput 手柄。
+    GamepadConnect {
+        slot: u8,
+        connected: bool,
+    },
+    /// 被控端回传游戏触发的手柄双马达震动强度（0..=255）。
+    GamepadRumble {
+        slot: u8,
+        large_motor: u8,
+        small_motor: u8,
+    },
+    /// 控制端请求被控端重新枚举可用音频设备并刷新 `HostFeatureState`。
+    RefreshAudioDevices,
     /// 被控端推送本机用户接入确认状态。
     SessionConsentState {
         status: ConsentStatus,
@@ -399,6 +554,36 @@ pub fn clamp_normalized_coord(value: f64) -> f64 {
         return 0.0;
     }
     value.clamp(0.0, 1.0)
+}
+
+/// 清洗并去重多点触控列表：保留每个 `id` 的最新点，裁剪坐标/压力/半径并限制上限为 `MAX_TOUCH_POINTS`。
+pub fn sanitize_touch_points(points: &[TouchPoint]) -> Vec<TouchPoint> {
+    let mut sanitized: Vec<TouchPoint> = Vec::with_capacity(points.len().min(MAX_TOUCH_POINTS));
+    for point in points {
+        let cleaned = TouchPoint {
+            id: point.id,
+            x: clamp_normalized_coord(point.x),
+            y: clamp_normalized_coord(point.y),
+            pressure: point
+                .pressure
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 1.0)),
+            radius_x: point
+                .radius_x
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 200.0)),
+            radius_y: point
+                .radius_y
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 200.0)),
+        };
+        if let Some(existing) = sanitized.iter_mut().find(|item| item.id == cleaned.id) {
+            *existing = cleaned;
+        } else if sanitized.len() < MAX_TOUCH_POINTS {
+            sanitized.push(cleaned);
+        }
+    }
+    sanitized
 }
 
 #[cfg(test)]
@@ -469,6 +654,8 @@ mod tests {
             text: "hello telekin".to_string(),
             seq: 3,
             source: ClipboardSource::Client,
+            html: None,
+            image_png_base64: None,
         };
         let encoded = serde_json::to_string(&clip).expect("serialize");
         let decoded: ControlMessage = serde_json::from_str(&encoded).expect("deserialize");
@@ -550,6 +737,24 @@ mod tests {
             supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
             supports_yuv444: true,
             supports_hdr10: true,
+            supports_multi_touch: true,
+            max_touch_points: MAX_TOUCH_POINTS as u32,
+            capture_pixel_format: Some("nv12_gpu".to_string()),
+            input_backend: Some("virtual_hid".to_string()),
+            gpu_adapter: Some("AMD Radeon(TM) 780M".to_string()),
+            codec_policy_notes: vec!["av1_disabled_by_policy".to_string()],
+            supports_gamepad: true,
+            max_gamepads: MAX_GAMEPAD_SLOTS,
+            gamepad_driver: Some("ViGEmBus".to_string()),
+            audio_devices: vec![AudioDeviceInfo {
+                id: "dev-1".to_string(),
+                name: "Telekin Virtual Audio".to_string(),
+                is_default: true,
+                is_virtual: true,
+            }],
+            active_audio_device_id: Some("dev-1".to_string()),
+            audio_processing_mode: AudioProcessingMode::RawStereo,
+            host_audio_muted: false,
         });
         let fs_decoded: ControlMessage = serde_json::from_str(
             &serde_json::to_string(&feature_state).expect("serialize feature_state"),
@@ -710,5 +915,180 @@ mod tests {
         assert_eq!(parsed.max_virtual_monitors, 0);
         assert!(!parsed.auto_restore_display_on_disconnect);
         assert_eq!(parsed.virtual_display_driver, None);
+        assert!(!parsed.supports_multi_touch);
+        assert_eq!(parsed.max_touch_points, 0);
+    }
+
+    #[test]
+    fn v080_touch_messages_and_sanitization_round_trip() {
+        assert_eq!(crate::MAX_TOUCH_POINTS, 10);
+        let point = TouchPoint {
+            id: 7,
+            x: 0.25,
+            y: 0.75,
+            pressure: Some(0.6),
+            radius_x: Some(12.0),
+            radius_y: None,
+        };
+        let move_msg = PointerMessage::TouchMove {
+            seq: 11,
+            points: vec![point],
+        };
+        let move_val = to_value(&move_msg).unwrap();
+        assert_eq!(move_val["type"], "touch_move");
+        assert_eq!(move_val["seq"], 11);
+        assert!(move_val["points"][0].get("radius_y").is_none());
+        assert_eq!(from_value::<PointerMessage>(move_val).unwrap(), move_msg);
+
+        for phase in [
+            TouchEventPhase::Down,
+            TouchEventPhase::Move,
+            TouchEventPhase::Up,
+            TouchEventPhase::Cancel,
+        ] {
+            let ev = ControlMessage::TouchEvent {
+                seq: 0,
+                phase,
+                points: vec![point],
+            };
+            let val = to_value(&ev).unwrap();
+            assert_eq!(val["type"], "touch_event");
+            assert!(val.get("seq").is_none());
+            assert_eq!(from_value::<ControlMessage>(val).unwrap(), ev);
+        }
+
+        // Sanitization deduplicates IDs (keeping latest), clamps values, and enforces MAX_TOUCH_POINTS.
+        let mut raw = vec![
+            TouchPoint {
+                id: 1,
+                x: -0.5,
+                y: 1.5,
+                pressure: Some(2.5),
+                radius_x: Some(f32::NAN),
+                radius_y: Some(-4.0),
+            },
+            TouchPoint {
+                id: 1,
+                x: 0.4,
+                y: 0.6,
+                pressure: Some(0.5),
+                radius_x: Some(500.0),
+                radius_y: Some(10.0),
+            },
+        ];
+        for id in 2..20 {
+            raw.push(TouchPoint {
+                id,
+                x: 0.5,
+                y: 0.5,
+                pressure: None,
+                radius_x: None,
+                radius_y: None,
+            });
+        }
+        let cleaned = sanitize_touch_points(&raw);
+        assert_eq!(cleaned.len(), MAX_TOUCH_POINTS);
+        assert_eq!(cleaned[0].id, 1);
+        assert_eq!(cleaned[0].x, 0.4);
+        assert_eq!(cleaned[0].y, 0.6);
+        assert_eq!(cleaned[0].pressure, Some(0.5));
+        assert_eq!(cleaned[0].radius_x, Some(200.0));
+        assert_eq!(cleaned[0].radius_y, Some(10.0));
+    }
+
+    #[test]
+    fn v090_gamepad_audio_rich_clipboard_and_pause_resume_round_trip() {
+        assert_eq!(crate::MAX_GAMEPAD_SLOTS, 4);
+
+        // Legacy ClipboardSync without html/image fields deserializes cleanly.
+        let legacy_clip = json!({
+            "type": "clipboard_sync",
+            "text": "plain",
+            "seq": 1,
+            "source": "client"
+        });
+        assert_eq!(
+            from_value::<ControlMessage>(legacy_clip).unwrap(),
+            ControlMessage::ClipboardSync {
+                text: "plain".into(),
+                seq: 1,
+                source: ClipboardSource::Client,
+                html: None,
+                image_png_base64: None,
+            }
+        );
+
+        let rich_clip = ControlMessage::ClipboardSync {
+            text: "hello".into(),
+            seq: 2,
+            source: ClipboardSource::Host,
+            html: Some("<b>hello</b>".into()),
+            image_png_base64: Some("iVBORw0KGgo=".into()),
+        };
+        assert_eq!(
+            from_value::<ControlMessage>(to_value(&rich_clip).unwrap()).unwrap(),
+            rich_clip
+        );
+
+        let gp = PointerMessage::GamepadState(GamepadState {
+            slot: 0,
+            seq: 19,
+            buttons: 0x1001,
+            left_trigger: 128,
+            right_trigger: 255,
+            thumb_lx: -12000,
+            thumb_ly: 24000,
+            thumb_rx: 500,
+            thumb_ry: -500,
+        });
+        let gp_val = to_value(&gp).unwrap();
+        assert_eq!(gp_val["type"], "gamepad_state");
+        assert_eq!(from_value::<PointerMessage>(gp_val).unwrap(), gp);
+
+        for msg in [
+            ControlMessage::FileTransferPause {
+                transfer_id: "ft-1".into(),
+            },
+            ControlMessage::FileTransferResume {
+                transfer_id: "ft-1".into(),
+            },
+            ControlMessage::FileTransferPaused {
+                transfer_id: "ft-1".into(),
+                offset: 65536,
+            },
+            ControlMessage::GamepadConnect {
+                slot: 1,
+                connected: true,
+            },
+            ControlMessage::GamepadRumble {
+                slot: 1,
+                large_motor: 200,
+                small_motor: 80,
+            },
+            ControlMessage::RefreshAudioDevices,
+        ] {
+            let val = to_value(&msg).unwrap();
+            assert_eq!(from_value::<ControlMessage>(val).unwrap(), msg);
+        }
+
+        let stream_cfg = StreamConfig {
+            fps: 60,
+            bitrate_kbps: 8000,
+            monitor_index: Some(1),
+            audio_enabled: Some(true),
+            max_width: Some(1920),
+            codec: Some(VideoCodec::H264),
+            chroma: None,
+            color_depth: None,
+            transport_mode: None,
+            embed_cursor: Some(false),
+            audio_device_id: Some("wasapi-id".into()),
+            audio_processing_mode: Some(AudioProcessingMode::VoiceAec),
+            mute_host_audio: Some(true),
+        };
+        assert_eq!(
+            from_value::<StreamConfig>(to_value(&stream_cfg).unwrap()).unwrap(),
+            stream_cfg
+        );
     }
 }

@@ -4,9 +4,10 @@ import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 import { Bot, Ellipsis } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
+import type { TouchMode } from '../../protocol/messages';
 
 interface RemoteDraggableBallProps {
-  touchMode: 'direct' | 'trackpad';
+  touchMode: TouchMode;
   rightClickMode: boolean;
   dragLocked: boolean;
   privacyScreenActive?: boolean;

@@ -1,6 +1,8 @@
 /** 探测浏览器视频解码与显示能力，供媒体配置协商使用。 */
 import type { ChromaSubsampling, ColorDepth, VideoCodec } from '../protocol/messages';
 
+export type ClientPlatformHint = 'android_webview' | 'mobile_web' | 'desktop';
+
 export interface ClientMediaCapabilities {
   webCodecsAvailable: boolean;
   h264_420: boolean;
@@ -11,6 +13,27 @@ export interface ClientMediaCapabilities {
   av1_10bit: boolean;
   displayHdr: boolean;
   displayP3: boolean;
+  platformHint?: ClientPlatformHint;
+  recommendedMaxFps?: number;
+}
+
+/** 识别客户端运行环境（Android WebView、移动端浏览器或桌面端），供编码与帧率推荐参考。 */
+export function detectClientPlatformHint(
+  userAgent?: string,
+): ClientPlatformHint {
+  const ua =
+    typeof userAgent === 'string'
+      ? userAgent
+      : typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  if (/;\s*wv\b/i.test(ua) || (/Android/i.test(ua) && /\bVersion\//i.test(ua))) {
+    return 'android_webview';
+  }
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {
+    return 'mobile_web';
+  }
+  return 'desktop';
 }
 
 /** 将协议中的视频配置转换为 WebCodecs 编解码器标识。 */
@@ -51,6 +74,42 @@ export function isProfileSupportedByClient(
   }
 }
 
+/** 当目标视频配置不受客户端支持时返回明确的中文原因说明；支持时返回 `null`。 */
+export function getUnsupportedProfileReason(
+  caps: ClientMediaCapabilities,
+  codec: VideoCodec,
+  chroma: ChromaSubsampling,
+  colorDepth: ColorDepth,
+): string | null {
+  if (isProfileSupportedByClient(caps, codec, chroma, colorDepth)) {
+    return null;
+  }
+  if (codec === 'h264' && chroma === 'yuv420' && colorDepth === 'bit8') {
+    return '当前设备暂不支持 H.264 4:2:0 基础解码。';
+  }
+  if (!caps.webCodecsAvailable) {
+    const envLabel =
+      caps.platformHint === 'android_webview'
+        ? '当前 Android WebView'
+        : '当前浏览器或 Android WebView';
+    return `${envLabel} 缺少 WebCodecs API 支持，建议使用 H.264 4:2:0（WebRTC 硬件通道）。`;
+  }
+  if (chroma === 'yuv444' && (codec !== 'h264' || !caps.h264_444)) {
+    return '当前 GPU / WebView 解码器不支持 4:4:4 色度采样，建议切换为 4:2:0。';
+  }
+  if (colorDepth === 'bit10_hdr10') {
+    const codecLabel = codec === 'h265' ? 'H.265' : codec === 'av1' ? 'AV1' : 'H.264';
+    return `当前设备解码器不支持 ${codecLabel} 10-bit HDR10 解码，建议切回 SDR 8-bit。`;
+  }
+  if (codec === 'h265') {
+    return '当前设备解码器不支持 H.265 / HEVC 解码，建议切回 H.264 4:2:0。';
+  }
+  if (codec === 'av1') {
+    return '当前设备解码器不支持 AV1 解码，建议切回 H.264 4:2:0。';
+  }
+  return '当前设备解码器不支持所选视频配置，建议切回 H.264 4:2:0。';
+}
+
 /** 硬件探测失败或不支持时，允许浏览器选择软件解码。 */
 async function probeProfile(codec: string): Promise<boolean> {
   for (const hardwareAcceleration of ['prefer-hardware', 'no-preference'] as const) {
@@ -77,6 +136,14 @@ function matchesDisplay(query: string): boolean {
 /** 并行探测扩展配置，并始终保留 WebRTC 的 H.264 基础能力。 */
 export async function probeClientMediaCapabilities(): Promise<ClientMediaCapabilities> {
   const webCodecsAvailable = typeof VideoDecoder !== 'undefined';
+  const hasClientEnvironment =
+    typeof window !== 'undefined' ||
+    webCodecsAvailable ||
+    (typeof navigator !== 'undefined' &&
+      typeof navigator.userAgent === 'string' &&
+      navigator.userAgent.length > 0 &&
+      !/^Node\.js/i.test(navigator.userAgent));
+  const platformHint = hasClientEnvironment ? detectClientPlatformHint() : undefined;
   const caps: ClientMediaCapabilities = {
     webCodecsAvailable,
     h264_420: true,
@@ -87,6 +154,12 @@ export async function probeClientMediaCapabilities(): Promise<ClientMediaCapabil
     av1_10bit: false,
     displayHdr: matchesDisplay('(dynamic-range: high)'),
     displayP3: matchesDisplay('(color-gamut: p3)'),
+    ...(platformHint !== undefined
+      ? {
+          platformHint,
+          recommendedMaxFps: platformHint === 'desktop' ? 120 : 60,
+        }
+      : {}),
   };
   if (!webCodecsAvailable) return caps;
 

@@ -33,7 +33,8 @@ mod platform {
     use super::{ServiceActionResult, Stage3CapabilitiesSnapshot};
     use telekin_host::{
         display::DisplayTopologyManager,
-        media_transport::probe_codec_capabilities,
+        gpu_policy::detect_and_evaluate_policy,
+        media_transport::probe_codec_capabilities_with_policy,
         service::{
             ServiceStatusSnapshot, install_windows_service_for_exe, query_service_status,
             uninstall_windows_service,
@@ -43,7 +44,8 @@ mod platform {
 
     fn snapshot(service: ServiceStatusSnapshot, ffmpeg_path: &str) -> Stage3CapabilitiesSnapshot {
         let display = DisplayTopologyManager::probe_virtual_display();
-        let codecs = probe_codec_capabilities(ffmpeg_path);
+        let gpu_policy = detect_and_evaluate_policy(None, &[], &[]);
+        let codecs = probe_codec_capabilities_with_policy(ffmpeg_path, &gpu_policy);
         Stage3CapabilitiesSnapshot {
             privilege_level: match service.privilege_level {
                 PrivilegeLevel::StandardUser => "standard_user",

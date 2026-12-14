@@ -4,31 +4,53 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Crosshair, FolderUp, Maximize2, Pin, PinOff, PictureInPicture2, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import { enterRemoteLandscapeMode, exitRemoteLandscapeMode, setMiniWindowMode } from '../../desktop/tauriBridge';
+import {
+  enterRemoteLandscapeMode,
+  exitRemoteLandscapeMode,
+  setAndroidAudioCommunicationMode,
+  setMiniWindowMode,
+  setRemoteScreenOrientation,
+  triggerMobileHaptic,
+} from '../../desktop/tauriBridge';
 import { probeClientMediaCapabilities, isProfileSupportedByClient, type ClientMediaCapabilities } from '../../media/MediaCodecProbe';
 import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
+  MAX_CLIPBOARD_IMAGE_BASE64_BYTES,
   MAX_VIRTUAL_MONITORS,
+  getRememberedMonitorIndex,
   isAgentOwnershipMode,
+  loadAudioClientPrefs,
+  loadGamepadPrefs,
+  loadMobileControlPrefs,
   loadRemoteControlPrefs,
   loadRemoteInputPreferences,
+  saveAudioClientPrefs,
+  saveGamepadPrefs,
+  saveMobileControlPrefs,
+  saveRememberedMonitorIndex,
   saveRemoteControlPrefs,
   saveRemoteInputPreferences,
   type AgentTaskReport,
+  type AudioClientPrefs,
+  type AudioProcessingMode,
   type ChromaSubsampling,
+  type ClipboardSyncPayload,
   type ColorDepth,
   type ControlOwnershipState,
   type CursorShapeKind,
   type FeatureActionResult,
+  type GamepadPrefs,
   type HostFeatureState,
   type HostSummary,
   type LocalShortcutBinding,
   type MediaTransportMode,
+  type MobileControlPrefs,
   type MouseButtonKind,
   type MouseMode,
   type PrivacyScreenMode,
   type RemoteControlPrefs,
   type RemoteInputPreferences,
+  type SecondScreenOrientation,
   type SessionConsentState,
   type StreamConfig,
   type VideoCodec,
@@ -36,12 +58,44 @@ import {
 } from '../../protocol/messages';
 import type { ConnectionStats, FileTransferItem, RemoteSessionController } from '../../rtc/remoteSession';
 import { StatePanel, type StatePanelStep } from '../common/StatePanel';
+import { WebGamepadPoller } from './GamepadController';
+import { remapKeyCodeForOs } from './OsKeyMap';
+import { evaluateAdvancedProfileStepDown, evaluateVirtualDisplayMismatch } from './QualitySemantics';
+import { computeSecondScreenDisplayPlan, findNewlyCreatedVirtualMonitor } from './SecondScreenMode';
+import {
+  loadKeyMappingProfiles,
+  restoreDefaultKeyMappingProfiles,
+  saveKeyMappingProfiles,
+  type KeyMappingProfile,
+} from './MobileKeyMapping';
+import { MobileKeyMappingOverlay } from './MobileKeyMappingOverlay';
+import {
+  deleteNamedShortcut,
+  executeNamedShortcut,
+  loadNamedShortcuts,
+  restoreDefaultNamedShortcuts,
+  saveNamedShortcuts,
+  upsertNamedShortcut,
+  type NamedRemoteShortcut,
+} from './MobileMacros';
+import { MobilePcKeyboard } from './MobilePcKeyboard';
 import {
   MobileMouseOverlay,
   MobileRemotePanels,
   MobileRightDock,
+  MobileTelemetryPill,
+  type MobileModeConflictBannerState,
   type MobilePanelTab,
 } from './MobileRemoteControls';
+import {
+  InertialScrollController,
+  buildNormalizedTouchPoints,
+  computeAdaptivePointerDelta,
+  shouldStartTapDrag,
+  validateKeyMappingToggle,
+  validateTouchModeSwitch,
+  type TapDragMemory,
+} from './MobileTouchGestures';
 import { RemoteAgentTakeoverBanner } from './RemoteAgentDrawer';
 import { RemoteDraggableBall } from './RemoteDraggableBall';
 import { RemoteDrawers, RemoteFeatureNotice, type DisplayModePreset, type RemoteDrawer } from './RemoteDrawers';
@@ -74,8 +128,10 @@ type ViewTransform = { zoom: number; pan: Point };
 type TouchTrack = {
   start: Point;
   last: Point;
+  lastAtMs: number;
   moved: boolean;
   fingerCount: number;
+  twoFingerScrolled?: boolean;
   longPressTimer?: number;
   pinch?: { initialDistance: number; distance: number; active: boolean };
 };
@@ -164,6 +220,7 @@ interface RemoteViewportProps {
   mediaStream: MediaStream | null;
   stats: ConnectionStats | null;
   remoteClipboardText: string;
+  remoteClipboardPayload?: ClipboardSyncPayload | null;
   remoteClipboardNotice: string | null;
   defaultStreamConfig: StreamConfig;
   errorMessage: string | null;
@@ -202,6 +259,61 @@ function dragEventHasFiles(event: React.DragEvent): boolean {
   return Array.from(types).includes('Files');
 }
 
+/** 将字节数组安全编码为 Base64 字符串（分块避免参数栈溢出）。 */
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** 将 Base64 PNG 字符串还原为 PNG Blob，用于写入本机系统剪贴板。 */
+function base64ToPngBlob(base64: string): Blob {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: 'image/png' });
+}
+
+/** 将任意图片 Blob 转换为 Base64 PNG 字符串，超出协议上限时返回 `'too_large'`。 */
+async function blobToPngBase64(blob: Blob): Promise<string | 'too_large' | null> {
+  try {
+    if (blob.type === 'image/png') {
+      const base64 = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+      return base64.length <= MAX_CLIPBOARD_IMAGE_BASE64_BYTES ? base64 : 'too_large';
+    }
+    if (typeof document === 'undefined' || typeof URL === 'undefined') return null;
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = objectUrl;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx || canvas.width === 0 || canvas.height === 0) return null;
+      ctx.drawImage(img, 0, 0);
+      const dataUrl = canvas.toDataURL('image/png');
+      const prefix = 'data:image/png;base64,';
+      if (!dataUrl.startsWith(prefix)) return null;
+      const base64 = dataUrl.slice(prefix.length);
+      return base64.length <= MAX_CLIPBOARD_IMAGE_BASE64_BYTES ? base64 : 'too_large';
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    return null;
+  }
+}
+
 /** Renders the stream and forwards stage input through the active session controller. */
 export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   host,
@@ -210,6 +322,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   mediaStream,
   stats,
   remoteClipboardText,
+  remoteClipboardPayload = null,
   remoteClipboardNotice,
   defaultStreamConfig,
   errorMessage,
@@ -284,9 +397,25 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   miniWindowActiveRef.current = miniWindowActive;
   const miniDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
   const [mobilePanel, setMobilePanel] = useState<MobilePanelTab>('none');
-  const [showFloatingMouse, setShowFloatingMouse] = useState(true);
+  const [mobilePrefs, setMobilePrefs] = useState<MobileControlPrefs>(loadMobileControlPrefs);
+  const showFloatingMouse = mobilePrefs.showFloatingMouse;
+  const setShowFloatingMouse = useCallback((visible: boolean) => {
+    setMobilePrefs((current) => ({ ...current, showFloatingMouse: visible }));
+  }, []);
+  const [keyMappingProfiles, setKeyMappingProfiles] = useState<KeyMappingProfile[]>(loadKeyMappingProfiles);
+  const [keyMappingEditMode, setKeyMappingEditMode] = useState(false);
+  const [floatingPcKeyboardOpen, setFloatingPcKeyboardOpen] = useState(false);
+  const [modeConflictNotice, setModeConflictNotice] = useState<MobileModeConflictBannerState | null>(null);
+  const [namedShortcuts, setNamedShortcuts] = useState<NamedRemoteShortcut[]>(loadNamedShortcuts);
+  const [runningMacroName, setRunningMacroName] = useState<string | null>(null);
+  const macroAbortRef = useRef<AbortController | null>(null);
+  const tapDragMemoryRef = useRef<TapDragMemory | null>(null);
+  const tapDragActiveRef = useRef(false);
+  const multiTouchActiveRef = useRef(false);
+  const wheelDispatchRef = useRef<(dx: number, dy: number) => void>(() => undefined);
+  const inertialScrollRef = useRef<InertialScrollController | null>(null);
   const touchModeUserSetRef = useRef(false);
-  const [touchMode, setTouchModeState] = useState<TouchMode>(isMobileRemote ? 'trackpad' : 'direct');
+  const [touchMode, setTouchModeState] = useState<TouchMode>(isMobileRemote ? mobilePrefs.touchMode : 'direct');
   const setTouchMode = useCallback((next: TouchMode | ((current: TouchMode) => TouchMode)) => {
     touchModeUserSetRef.current = true;
     setTouchModeState(next);
@@ -312,8 +441,29 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const [displayMode, setDisplayMode] = useState<DisplayModePreset>('1920x1080@60');
 
   const [clipboardDraft, setClipboardDraft] = useState('');
+  const [clipboardHtml, setClipboardHtml] = useState<string | null>(null);
+  const [clipboardImageBase64, setClipboardImageBase64] = useState<string | null>(null);
   const [clipboardStatus, setClipboardStatus] = useState<string | null>(null);
   const [mobileTextDraft, setMobileTextDraft] = useState('');
+  const [audioPrefs, setAudioPrefs] = useState<AudioClientPrefs>(loadAudioClientPrefs);
+  const [outputAudioDevices, setOutputAudioDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [gamepadPrefs, setGamepadPrefs] = useState<GamepadPrefs>(loadGamepadPrefs);
+  const [connectedGamepadCount, setConnectedGamepadCount] = useState(0);
+  const [secondScreenActive, setSecondScreenActive] = useState(false);
+  const [secondScreenOrientation, setSecondScreenOrientation] = useState<SecondScreenOrientation>('landscape');
+  const [advancedDegradedNotice, setAdvancedDegradedNotice] = useState<string | null>(null);
+  const [mismatchDismissed, setMismatchDismissed] = useState(false);
+  const degradedProfileBackupRef = useRef<{
+    codec: VideoCodec;
+    chroma: ChromaSubsampling;
+    colorDepth: ColorDepth;
+    transportMode: MediaTransportMode;
+  } | null>(null);
+  const secondScreenPrevMonitorRef = useRef<number | null>(null);
+  const secondScreenCreatedMonitorRef = useRef<number | null>(null);
+  const secondScreenMonitorsBeforeRef = useRef<HostSummary['monitors']>([]);
+  const secondScreenAwaitingVirtualRef = useRef(false);
+  const gamepadPollerRef = useRef<WebGamepadPoller | null>(null);
 
   const [fps, setFps] = useState(defaultStreamConfig.fps);
   const [bitrateKbps, setBitrateKbps] = useState(defaultStreamConfig.bitrate_kbps);
@@ -328,7 +478,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const isGameMouse = isPointerLocked || controlPrefs.mouseMode === 'game';
   const hideLocalCursor = isGameMouse || controlPrefs.mouseMode === 'emulated' || inputPrefs.hideLocalCursor;
   const desiredEmbedCursor = isMobileRemote
-    ? (touchMode === 'direct' || controlPrefs.mouseMode === 'emulated')
+    ? (touchMode === 'direct' || touchMode === 'tablet_touch' || controlPrefs.mouseMode === 'emulated')
     : hideLocalCursor;
   const streamConfigRef = useRef<StreamConfig>({
     fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, embed_cursor: desiredEmbedCursor,
@@ -367,13 +517,13 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   useEffect(() => {
     if (isMobileRemote && !touchModeUserSetRef.current) {
-      setTouchModeState('trackpad');
+      setTouchModeState(mobilePrefs.touchMode);
     }
-  }, [isMobileRemote]);
+  }, [isMobileRemote, mobilePrefs.touchMode]);
 
-  // 移动端相对触控连接就绪时，主动将远端鼠标对齐到当前常驻虚拟光标位置。
+  // 移动端相对触控 / 沉浸鼠标连接就绪时，主动将远端鼠标对齐到当前常驻虚拟光标位置。
   useEffect(() => {
-    if (!isMobileRemote || touchMode !== 'trackpad' || sessionState !== 'connected' || !sessionController) return;
+    if (!isMobileRemote || (touchMode !== 'trackpad' && touchMode !== 'immersive') || sessionState !== 'connected' || !sessionController) return;
     const pos = virtualCursorRef.current;
     sessionController.sendMouseMove(pos.x, pos.y);
   }, [isMobileRemote, sessionController, sessionState, touchMode]);
@@ -385,6 +535,109 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   useEffect(() => {
     saveRemoteControlPrefs(controlPrefs);
   }, [controlPrefs]);
+
+  useEffect(() => {
+    saveMobileControlPrefs(mobilePrefs);
+  }, [mobilePrefs]);
+
+  useEffect(() => {
+    saveKeyMappingProfiles(keyMappingProfiles);
+  }, [keyMappingProfiles]);
+
+  useEffect(() => {
+    saveNamedShortcuts(namedShortcuts);
+  }, [namedShortcuts]);
+
+  useEffect(() => {
+    saveAudioClientPrefs(audioPrefs);
+    setAndroidAudioCommunicationMode(audioPrefs.processingMode === 'voice_aec');
+  }, [audioPrefs]);
+
+  useEffect(() => {
+    saveGamepadPrefs(gamepadPrefs);
+    gamepadPollerRef.current?.setOptions({
+      deadzone: gamepadPrefs.deadzone,
+      rumbleEnabled: gamepadPrefs.rumbleEnabled,
+    });
+  }, [gamepadPrefs]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+    let active = true;
+    const refreshOutputs = () => {
+      void navigator.mediaDevices.enumerateDevices().then((devices) => {
+        if (!active) return;
+        const outputs = devices
+          .filter((d) => d.kind === 'audiooutput' && d.deviceId)
+          .map((d, idx) => ({
+            deviceId: d.deviceId,
+            label: d.label || `音频输出 ${idx + 1}`,
+          }));
+        setOutputAudioDevices(outputs);
+      }).catch(() => undefined);
+    };
+    refreshOutputs();
+    navigator.mediaDevices.addEventListener?.('devicechange', refreshOutputs);
+    return () => {
+      active = false;
+      navigator.mediaDevices.removeEventListener?.('devicechange', refreshOutputs);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (sessionState !== 'connected' || !sessionController || !gamepadPrefs.enabled) {
+      gamepadPollerRef.current?.stop();
+      gamepadPollerRef.current = null;
+      setConnectedGamepadCount(0);
+      return;
+    }
+    const poller = new WebGamepadPoller(
+      {
+        onConnectChange: (slot, connected) => {
+          sessionController.sendGamepadConnect(slot, connected);
+        },
+        onState: (state) => {
+          sessionController.sendGamepadState(state);
+        },
+        onSlotsChanged: (slots) => {
+          setConnectedGamepadCount(slots.length);
+        },
+      },
+      {
+        deadzone: gamepadPrefs.deadzone,
+        rumbleEnabled: gamepadPrefs.rumbleEnabled,
+      },
+    );
+    gamepadPollerRef.current = poller;
+    sessionController.setGamepadRumbleListener((rumble) => {
+      poller.applyRumble(rumble.slot, rumble.large_motor, rumble.small_motor);
+    });
+    poller.start();
+    return () => {
+      sessionController.setGamepadRumbleListener(null);
+      poller.stop();
+      if (gamepadPollerRef.current === poller) {
+        gamepadPollerRef.current = null;
+      }
+    };
+  }, [gamepadPrefs.enabled, sessionController, sessionState]);
+
+  wheelDispatchRef.current = (deltaX: number, deltaY: number) => {
+    if (!sessionController) return;
+    const { deltaX: scaledX, deltaY: scaledY } = applyWheelPreferences(deltaX, deltaY, 0, inputPrefs);
+    sessionController.sendMouseWheel(scaledX, scaledY);
+  };
+
+  useEffect(() => {
+    const controller = new InertialScrollController((dx, dy) => {
+      wheelDispatchRef.current(dx, dy);
+    });
+    inertialScrollRef.current = controller;
+    return () => {
+      controller.stop();
+      inertialScrollRef.current = null;
+    };
+  }, []);
 
   const onInputPrefChange = <K extends keyof RemoteInputPreferences>(key: K, value: RemoteInputPreferences[K]) => {
     setInputPrefs((current) => ({ ...current, [key]: value }));
@@ -415,7 +668,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   useEffect(() => {
     if (!sessionController) return;
-    const followAgent = isMobileRemote && touchMode === 'trackpad' && isAgentOwnershipMode(ownershipState?.mode);
+    const followAgent = isMobileRemote
+      && (touchMode === 'trackpad' || touchMode === 'immersive')
+      && isAgentOwnershipMode(ownershipState?.mode);
     sessionController.setCursorStateListener((state) => {
       setRemoteCursorShape(state.shape);
       // A delayed host position must never override a local gesture or drag.
@@ -565,11 +820,13 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   }, [hasStage, useWebCodecsCanvas]);
 
   useEffect(() => {
+    const initialMonitor = defaultStreamConfig.monitor_index
+      ?? getRememberedMonitorIndex(host?.host_id, host?.monitors);
     const config = {
       fps: defaultStreamConfig.fps,
       bitrate_kbps: defaultStreamConfig.bitrate_kbps,
       max_width: defaultStreamConfig.max_width ?? 1920,
-      monitor_index: defaultStreamConfig.monitor_index,
+      monitor_index: initialMonitor,
       codec: defaultStreamConfig.codec,
       chroma: defaultStreamConfig.chroma,
       color_depth: defaultStreamConfig.color_depth,
@@ -589,10 +846,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     setCodec(config.codec ?? WEBRTC_PROFILE.codec);
     setChroma(config.chroma ?? WEBRTC_PROFILE.chroma);
     setColorDepth(config.color_depth ?? WEBRTC_PROFILE.color_depth);
-  }, [sessionController, sessionEnded, defaultStreamConfig.fps, defaultStreamConfig.bitrate_kbps,
-    defaultStreamConfig.max_width, defaultStreamConfig.monitor_index, defaultStreamConfig.codec,
-    defaultStreamConfig.chroma, defaultStreamConfig.color_depth, defaultStreamConfig.transport_mode,
-    resetAdaptiveQuality]);
+  }, [sessionController, sessionEnded, host?.host_id, host?.monitors, defaultStreamConfig.fps,
+    defaultStreamConfig.bitrate_kbps, defaultStreamConfig.max_width, defaultStreamConfig.monitor_index,
+    defaultStreamConfig.codec, defaultStreamConfig.chroma, defaultStreamConfig.color_depth,
+    defaultStreamConfig.transport_mode, resetAdaptiveQuality]);
   const surfaceSize = useWebCodecsCanvas ? videoSize : rtcVideoSize;
   const videoWidth = surfaceSize.width || stats?.videoWidth || 1920;
   const videoHeight = surfaceSize.height || stats?.videoHeight || 1080;
@@ -601,8 +858,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   ))?.id;
 
   useEffect(() => {
+    if (remoteClipboardPayload) {
+      setClipboardDraft(remoteClipboardPayload.text);
+      setClipboardHtml(remoteClipboardPayload.html ?? null);
+      setClipboardImageBase64(remoteClipboardPayload.image_png_base64 ?? null);
+      return;
+    }
     if (remoteClipboardText) setClipboardDraft(remoteClipboardText);
-  }, [remoteClipboardText]);
+  }, [remoteClipboardPayload, remoteClipboardText]);
 
   /** 在媒体源仍有效时重试播放，自动播放受限则先静音显示画面。 */
   const retryVideoPlayback = useCallback(async (video: HTMLVideoElement, stream: MediaStream) => {
@@ -640,11 +903,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   };
 
   useEffect(() => {
-    const video = videoRef.current;
+    const video = videoRef.current as (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> }) | null;
     if (!video) return;
     video.muted = audioMuted;
     video.volume = audioVolume;
-  }, [audioMuted, audioVolume, hasStage]);
+    if (typeof video.setSinkId === 'function' && audioPrefs.outputSinkId) {
+      void video.setSinkId(audioPrefs.outputSinkId).catch(() => undefined);
+    }
+  }, [audioMuted, audioPrefs.outputSinkId, audioVolume, hasStage]);
 
   /** Updates zoom and pan together so pointer math sees the latest gesture sample. */
   const updateTransform = useCallback((nextZoom: number, nextPan: Point) => {
@@ -693,8 +959,28 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     pressedMouseButtonsRef.current.clear();
   }, [sessionController]);
 
+  /** 中止正在执行的宏并释放可能残留的按键。 */
+  const stopRunningMacro = useCallback(() => {
+    if (macroAbortRef.current) {
+      macroAbortRef.current.abort();
+      macroAbortRef.current = null;
+    }
+    setRunningMacroName(null);
+  }, []);
+
   /** Clears local sticky/drag state and releases all remotely held inputs. */
   const releaseInputs = useCallback(() => {
+    inertialScrollRef.current?.cancel();
+    stopRunningMacro();
+    if (tapDragActiveRef.current) {
+      tapDragActiveRef.current = false;
+      const pos = virtualCursorRef.current;
+      sessionController?.sendMouseButton('left', false, pos.x, pos.y);
+    }
+    if (multiTouchActiveRef.current) {
+      multiTouchActiveRef.current = false;
+      sessionController?.sendTouchEvent('cancel', []);
+    }
     if (dragLockedRef.current && !pressedMouseButtonsRef.current.has('left')) {
       sessionController?.sendMouseButton('left', false);
     }
@@ -708,8 +994,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     suppressedKeysRef.current.clear();
     window.clearTimeout(touchTrackRef.current?.longPressTimer);
     touchTrackRef.current = null;
+    tapDragMemoryRef.current = null;
     lockKeysSyncedForFocusRef.current = false;
-  }, [releaseMouseButtons, sessionController]);
+  }, [releaseMouseButtons, sessionController, stopRunningMacro]);
 
   /** Exits pointer lock only when the current workspace owns it. */
   const exitPointerLock = useCallback(() => {
@@ -797,6 +1084,13 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       }
       setCssImmersive(false);
       setImeActive(false);
+      setKeyMappingEditMode(false);
+      setFloatingPcKeyboardOpen(false);
+      setModeConflictNotice(null);
+      setSecondScreenActive(false);
+      secondScreenAwaitingVirtualRef.current = false;
+      secondScreenCreatedMonitorRef.current = null;
+      secondScreenPrevMonitorRef.current = null;
     }
   }, [exitMiniWindow, exitPointerLock, releaseInputs, sessionEnded]);
 
@@ -1097,8 +1391,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       return;
     }
     if (!suppressedKeysRef.current.has(e.code)) {
-      pressedKeysRef.current.add(e.code);
-      sessionController.sendKeyEvent(e.code, true);
+      const mappedCode = remapKeyCodeForOs(e.code, inputPrefs.osKeyMapMode ?? 'off');
+      pressedKeysRef.current.add(mappedCode);
+      sessionController.sendKeyEvent(mappedCode, true);
     }
   };
 
@@ -1106,7 +1401,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!sessionController || e.target !== e.currentTarget) return;
     e.preventDefault();
-    if (pressedKeysRef.current.delete(e.code) && !stickyModifiersRef.current.has(e.code)) {
+    const mappedCode = remapKeyCodeForOs(e.code, inputPrefs.osKeyMapMode ?? 'off');
+    if (pressedKeysRef.current.delete(mappedCode) && !stickyModifiersRef.current.has(mappedCode)) {
+      sessionController.sendKeyEvent(mappedCode, false);
+    } else if (mappedCode !== e.code && pressedKeysRef.current.delete(e.code) && !stickyModifiersRef.current.has(e.code)) {
       sessionController.sendKeyEvent(e.code, false);
     }
     suppressedKeysRef.current.delete(e.code);
@@ -1135,22 +1433,202 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     sessionController?.sendMouseButton(button, false, point.x, point.y);
   };
 
+  /** 判断当前是否启用 Windows 原生多点触控直通（若主机显式不支持则安全回退为直触模式）。 */
+  const useNativeMultiTouch = touchMode === 'tablet_touch' && hostFeatureState?.supports_multi_touch !== false;
+
+  /** 执行移动端触控模式切换并校验与按键映射浮层的显式互斥规则。 */
+  const handleMobileTouchModeChange = useCallback((nextMode: TouchMode) => {
+    const validation = validateTouchModeSwitch(nextMode, mobilePrefs.keyMappingEnabled);
+    if (!validation.allowed) {
+      triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
+      setModeConflictNotice({
+        message: validation.message ?? COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
+        resolutionLabel: validation.resolutionLabel,
+        onResolve: () => {
+          setModeConflictNotice(null);
+          setKeyMappingEditMode(false);
+          setMobilePrefs((current) => ({ ...current, keyMappingEnabled: false, touchMode: nextMode }));
+          setTouchMode(nextMode);
+        },
+      });
+      return;
+    }
+    setModeConflictNotice(null);
+    if (touchMode === 'tablet_touch' && nextMode !== 'tablet_touch' && multiTouchActiveRef.current) {
+      multiTouchActiveRef.current = false;
+      sessionController?.sendTouchEvent('cancel', []);
+    }
+    setTouchMode(nextMode);
+    setMobilePrefs((current) => ({ ...current, touchMode: nextMode }));
+  }, [mobilePrefs.hapticFeedback, mobilePrefs.keyMappingEnabled, sessionController, setTouchMode, touchMode]);
+
+  /** 切换按键映射浮层开关，并在处于平板多点触控或无线副屏模式时弹出显式互斥提示与一键切换方案。 */
+  const handleToggleKeyMapping = useCallback((nextEnabled: boolean) => {
+    if (nextEnabled && secondScreenActive) {
+      triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
+      setModeConflictNotice({
+        message: COPY.remote.secondScreenModeConflictKeyMap,
+        resolutionLabel: COPY.remote.secondScreenExitAndEnableKeyMap,
+        onResolve: () => {
+          setModeConflictNotice(null);
+          setSecondScreenActive(false);
+          secondScreenAwaitingVirtualRef.current = false;
+          const createdIdx = secondScreenCreatedMonitorRef.current;
+          secondScreenCreatedMonitorRef.current = null;
+          if (createdIdx !== null) {
+            sessionController?.sendVirtualDisplayCommand({ op: 'remove_virtual_display', monitor_index: createdIdx });
+          }
+          if (isMobileRemote) void setRemoteScreenOrientation('landscape');
+          setMobilePrefs((current) => ({ ...current, keyMappingEnabled: true }));
+        },
+      });
+      return;
+    }
+    const validation = validateKeyMappingToggle(nextEnabled, touchMode);
+    if (!validation.allowed) {
+      triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
+      setModeConflictNotice({
+        message: validation.message ?? COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
+        resolutionLabel: validation.resolutionLabel,
+        onResolve: () => {
+          setModeConflictNotice(null);
+          if (multiTouchActiveRef.current) {
+            multiTouchActiveRef.current = false;
+            sessionController?.sendTouchEvent('cancel', []);
+          }
+          setTouchMode('immersive');
+          setMobilePrefs((current) => ({ ...current, touchMode: 'immersive', keyMappingEnabled: true }));
+        },
+      });
+      return;
+    }
+    setModeConflictNotice(null);
+    if (!nextEnabled) setKeyMappingEditMode(false);
+    setMobilePrefs((current) => ({ ...current, keyMappingEnabled: nextEnabled }));
+  }, [isMobileRemote, mobilePrefs.hapticFeedback, secondScreenActive, sessionController, setTouchMode, touchMode]);
+
+  /** 打开按键映射可视化拖拽编辑器（同样受平板多点触控互斥保护）。 */
+  const handleOpenKeyMappingEditor = useCallback(() => {
+    const validation = validateKeyMappingToggle(true, touchMode);
+    if (!validation.allowed) {
+      handleToggleKeyMapping(true);
+      return;
+    }
+    setModeConflictNotice(null);
+    setFloatingPcKeyboardOpen(false);
+    setMobilePrefs((current) => ({ ...current, keyMappingEnabled: true }));
+    setKeyMappingEditMode(true);
+  }, [handleToggleKeyMapping, touchMode]);
+
+  /** 触发命名快捷键或可中断多步宏（移动端与桌面端共用）。 */
+  const handleTriggerNamedShortcut = useCallback((item: NamedRemoteShortcut) => {
+    if (!sessionController) return;
+    if (item.kind === 'shortcut') {
+      if (item.codes?.length) {
+        triggerMobileHaptic('tick', mobilePrefs.hapticFeedback);
+        sendShortcut(item.codes);
+      }
+      return;
+    }
+    stopRunningMacro();
+    const abortController = new AbortController();
+    macroAbortRef.current = abortController;
+    setRunningMacroName(item.name);
+    triggerMobileHaptic('click', mobilePrefs.hapticFeedback);
+    void executeNamedShortcut(
+      item,
+      {
+        sendKeyEvent: (code, pressed) => sessionController.sendKeyEvent(code, pressed),
+        sendShortcut: (codes) => sendShortcut(codes),
+        sendTextInput: (text) => {
+          sessionController.sendTextInput(text);
+        },
+        releaseAllKeys: () => sessionController.releaseAllKeys(),
+      },
+      abortController.signal,
+    ).finally(() => {
+      if (macroAbortRef.current === abortController) {
+        macroAbortRef.current = null;
+        setRunningMacroName(null);
+      }
+    });
+  }, [mobilePrefs.hapticFeedback, sessionController, stopRunningMacro]);
+
+  const handleRunMacroById = useCallback((macroId: string) => {
+    const target = namedShortcuts.find((item) => item.id === macroId);
+    if (target) handleTriggerNamedShortcut(target);
+  }, [handleTriggerNamedShortcut, namedShortcuts]);
+
+  const handleUpsertNamedShortcut = useCallback((draft: NamedRemoteShortcut) => {
+    const result = upsertNamedShortcut(namedShortcuts, draft);
+    if (!result.ok) return result;
+    setNamedShortcuts(result.items);
+    return { ok: true as const };
+  }, [namedShortcuts]);
+
+  const handleDeleteNamedShortcut = useCallback((id: string) => {
+    setNamedShortcuts((current) => deleteNamedShortcut(current, id));
+  }, []);
+
+  const handleRestoreNamedShortcuts = useCallback(() => {
+    setNamedShortcuts(restoreDefaultNamedShortcuts());
+  }, []);
+
   /** Begins a touch sequence or upgrades it to a two-finger gesture (scoped to stage touches). */
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     const touches = e.targetTouches.length > 0 ? e.targetTouches : e.touches;
     if (!sessionController || touches.length === 0) return;
+    inertialScrollRef.current?.cancel();
+
+    if (useNativeMultiTouch) {
+      const points = buildNormalizedTouchPoints(touches, computeCoords);
+      if (points.length > 0) {
+        multiTouchActiveRef.current = true;
+        sessionController.sendTouchEvent('down', points);
+      }
+      return;
+    }
+
+    const now = performance.now();
     const previous = touchTrackRef.current;
     window.clearTimeout(previous?.longPressTimer);
     const { point, distance } = measureTouches(touches);
     const track: TouchTrack = {
       start: point,
       last: point,
+      lastAtMs: now,
       moved: previous?.moved ?? false,
       fingerCount: touches.length,
+      twoFingerScrolled: false,
       pinch: touches.length >= 2 ? { initialDistance: distance, distance, active: false } : undefined,
     };
     touchTrackRef.current = track;
-    if (touchMode !== 'direct' || track.fingerCount !== 1) return;
+
+    const isRelativeTouchMode = touchMode === 'trackpad' || touchMode === 'immersive';
+    if (isRelativeTouchMode && track.fingerCount === 1) {
+      if (!dragLockedRef.current && shouldStartTapDrag(tapDragMemoryRef.current, point, now)) {
+        tapDragMemoryRef.current = null;
+        tapDragActiveRef.current = true;
+        track.moved = true;
+        const pos = virtualCursorRef.current;
+        sessionController.sendMouseButton('left', true, pos.x, pos.y);
+        triggerMobileHaptic('tick', mobilePrefs.hapticFeedback);
+        return;
+      }
+      if (!dragLockedRef.current) {
+        const longPressDelay = touchMode === 'immersive' ? 380 : 450;
+        track.longPressTimer = window.setTimeout(() => {
+          if (touchTrackRef.current !== track || track.moved || dragLockedRef.current || tapDragActiveRef.current) return;
+          sendClick('right', virtualCursorRef.current);
+          triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
+          track.moved = true;
+        }, longPressDelay);
+      }
+      return;
+    }
+
+    if (touchMode !== 'direct' && touchMode !== 'tablet_touch') return;
+    if (track.fingerCount !== 1) return;
     const pos = computeCoords(point.x, point.y);
     lastDirectPointRef.current = pos;
     sessionController.sendMouseMove(pos.x, pos.y);
@@ -1158,13 +1636,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       track.longPressTimer = window.setTimeout(() => {
         if (touchTrackRef.current !== track || track.moved || dragLockedRef.current) return;
         sendClick('right', pos);
+        triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
         track.moved = true;
       }, 450);
     }
   };
 
-  /** Anchors pinch zoom to the previous midpoint and uses parallel motion for pan or wheel. */
-  const moveTwoFingers = (track: TouchTrack, point: Point, distance: number) => {
+  /** Anchors pinch zoom to the previous midpoint and uses parallel motion for pan or inertial wheel. */
+  const moveTwoFingers = (track: TouchTrack, point: Point, distance: number, now: number) => {
     const stage = stageRef.current;
     const pinch = track.pinch;
     if (!stage || !pinch) return;
@@ -1184,44 +1663,67 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         y: dy + anchorY - (anchorY - current.pan.y) * ratio,
       });
       pinch.active = true;
+      track.twoFingerScrolled = false;
       track.moved = true;
     } else if (track.moved || Math.hypot(point.x - track.start.x, point.y - track.start.y) > 8) {
       track.moved = true;
       if (current.zoom > 1.05) {
+        track.twoFingerScrolled = false;
         updateTransform(current.zoom, { x: current.pan.x + dx, y: current.pan.y + dy });
       } else {
-        const { deltaX, deltaY } = applyWheelPreferences(-dx * 2.5, -dy * 2.5, 0, inputPrefs);
+        const rawDeltaX = -dx * 2.5;
+        const rawDeltaY = -dy * 2.5;
+        track.twoFingerScrolled = true;
+        inertialScrollRef.current?.feed(rawDeltaX, rawDeltaY, now);
+        const { deltaX, deltaY } = applyWheelPreferences(rawDeltaX, rawDeltaY, 0, inputPrefs);
         sessionController?.sendMouseWheel(deltaX, deltaY);
       }
     }
     pinch.distance = distance;
   };
 
-  /** Forwards one-finger motion against the same video geometry used for clicks (1:1 relative in trackpad mode). */
+  /** Forwards one-finger motion (with optional adaptive precision curve) or native multi-touch frames. */
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    const track = touchTrackRef.current;
     const stage = stageRef.current;
     const touches = e.targetTouches.length > 0 ? e.targetTouches : e.touches;
-    if (!sessionController || !stage || !track || !touches.length || touches.length !== track.fingerCount) return;
+    if (!sessionController || !stage || !touches.length) return;
+
+    if (useNativeMultiTouch) {
+      const points = buildNormalizedTouchPoints(touches, computeCoords);
+      if (points.length > 0) {
+        multiTouchActiveRef.current = true;
+        sessionController.sendTouchMove(points);
+      }
+      return;
+    }
+
+    const track = touchTrackRef.current;
+    if (!track || touches.length !== track.fingerCount) return;
+    const now = performance.now();
+    const dtMs = Math.max(4, now - track.lastAtMs);
     const { point, distance } = measureTouches(touches);
     if (track.pinch) {
-      moveTwoFingers(track, point, distance);
+      moveTwoFingers(track, point, distance, now);
     } else {
-      const moveThreshold = touchMode === 'trackpad' ? 4 : 8;
+      const isRelativeTouchMode = touchMode === 'trackpad' || touchMode === 'immersive';
+      const moveThreshold = isRelativeTouchMode ? 4 : 8;
       if (Math.hypot(point.x - track.start.x, point.y - track.start.y) > moveThreshold) {
         track.moved = true;
         window.clearTimeout(track.longPressTimer);
       }
-      if (touchMode === 'direct') {
+      if (!isRelativeTouchMode) {
         const pos = computeCoords(point.x, point.y);
         lastDirectPointRef.current = pos;
         sessionController.sendMouseMove(pos.x, pos.y);
       } else {
+        const rawDx = point.x - track.last.x;
+        const rawDy = point.y - track.last.y;
+        const adjusted = computeAdaptivePointerDelta(rawDx, rawDy, dtMs, mobilePrefs.adaptivePointerCurve);
         const box = computeScaledVideoRect(stage.clientWidth, stage.clientHeight, videoWidth, videoHeight, viewScaleMode);
         const next = computeTrackpadCursorStep(
           virtualCursorRef.current,
-          point.x - track.last.x,
-          point.y - track.last.y,
+          adjusted.dx,
+          adjusted.dy,
           box,
           transformRef.current.zoom,
           inputPrefs.pointerSensitivity,
@@ -1232,22 +1734,64 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       }
     }
     track.last = point;
+    track.lastAtMs = now;
   };
 
-  /** Completes a tap only when all fingers lift, or cancels without synthesizing a click. */
-  const finishTouch = (remainingFingers: number, cancelled: boolean) => {
+  /** Completes a tap/drag/scroll or lifts multi-touch contacts cleanly without ghost fingers. */
+  const finishTouch = (e: React.TouchEvent<HTMLDivElement>, remainingFingers: number, cancelled: boolean) => {
+    if (useNativeMultiTouch && sessionController) {
+      if (cancelled) {
+        multiTouchActiveRef.current = false;
+        sessionController.sendTouchEvent('cancel', []);
+      } else {
+        const lifted = buildNormalizedTouchPoints(e.changedTouches, computeCoords);
+        sessionController.sendTouchEvent('up', lifted);
+        multiTouchActiveRef.current = remainingFingers > 0;
+      }
+      return;
+    }
+
     const track = touchTrackRef.current;
     if (!track) return;
     window.clearTimeout(track.longPressTimer);
     if (remainingFingers && !cancelled) return;
     touchTrackRef.current = null;
     if (cancelled) {
+      inertialScrollRef.current?.cancel();
+      if (tapDragActiveRef.current) {
+        tapDragActiveRef.current = false;
+        const pos = virtualCursorRef.current;
+        sessionController?.sendMouseButton('left', false, pos.x, pos.y);
+      }
       if (dragLockedRef.current) releaseInputs();
       return;
     }
+    if (tapDragActiveRef.current) {
+      tapDragActiveRef.current = false;
+      const pos = virtualCursorRef.current;
+      sessionController?.sendMouseButton('left', false, pos.x, pos.y);
+      return;
+    }
+    if (track.twoFingerScrolled) {
+      inertialScrollRef.current?.release(mobilePrefs.inertialScroll);
+      return;
+    }
     if (track.moved || dragLockedRef.current) return;
-    const point = touchMode === 'direct' ? computeCoords(track.start.x, track.start.y) : virtualCursorRef.current;
-    sendClick(track.fingerCount >= 2 || rightClickMode ? 'right' : 'left', point);
+    const isRelativeTouchMode = touchMode === 'trackpad' || touchMode === 'immersive';
+    const point = isRelativeTouchMode ? virtualCursorRef.current : computeCoords(track.start.x, track.start.y);
+    if (isRelativeTouchMode && track.fingerCount >= 3) {
+      sendClick('middle', point);
+      triggerMobileHaptic('click', mobilePrefs.hapticFeedback);
+      return;
+    }
+    const button: MouseButtonKind = track.fingerCount >= 2 || rightClickMode ? 'right' : 'left';
+    sendClick(button, point);
+    if (isRelativeTouchMode && button === 'left') {
+      tapDragMemoryRef.current = { lastTapAtMs: performance.now(), lastTapPoint: track.start };
+      triggerMobileHaptic('tick', mobilePrefs.hapticFeedback);
+    } else if (button === 'right') {
+      triggerMobileHaptic('click', mobilePrefs.hapticFeedback);
+    }
   };
 
   /** Keeps the workspace controls available when the browser lacks native fullscreen. */
@@ -1293,31 +1837,138 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
   };
 
-  /** Confirms when the control channel accepts a nonempty clipboard draft. */
+  /** Confirms when the control channel accepts a nonempty text/HTML/image clipboard draft. */
   const handlePushClipboard = () => {
-    if (!sessionController || !clipboardDraft) return;
-    if (sessionController.sendClipboard(clipboardDraft)) {
+    if (!sessionController || (!clipboardDraft && !clipboardHtml && !clipboardImageBase64)) return;
+    if (
+      sessionController.sendClipboardPayload({
+        text: clipboardDraft,
+        ...(clipboardHtml ? { html: clipboardHtml } : {}),
+        ...(clipboardImageBase64 ? { image_png_base64: clipboardImageBase64 } : {}),
+      })
+    ) {
       setClipboardStatus(COPY.remote.clipboardSyncedToHost);
     }
   };
 
-  /** Copies the draft to the local clipboard and reports a permission failure. */
+  /** Copies the draft (preserving HTML when present) to the local clipboard. */
   const handleCopyLocal = async () => {
-    if (!clipboardDraft) return;
+    if (!clipboardDraft && !clipboardHtml) return;
     try {
-      await navigator.clipboard.writeText(clipboardDraft);
+      if (clipboardHtml && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const items: Record<string, Blob> = {
+          'text/html': new Blob([clipboardHtml], { type: 'text/html' }),
+          'text/plain': new Blob([clipboardDraft || clipboardHtml], { type: 'text/plain' }),
+        };
+        await navigator.clipboard.write([new ClipboardItem(items)]);
+      } else {
+        await navigator.clipboard.writeText(clipboardDraft);
+      }
       setClipboardStatus(COPY.remote.clipboardCopiedHint);
+    } catch {
+      try {
+        await navigator.clipboard.writeText(clipboardDraft);
+        setClipboardStatus(COPY.remote.clipboardCopiedHint);
+      } catch {
+        setClipboardStatus(COPY.remote.clipboardReadError);
+      }
+    }
+  };
+
+  /** Copies the synced PNG image preview to the local clipboard. */
+  const handleCopyImageLocal = async () => {
+    if (!clipboardImageBase64) return;
+    try {
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const blob = base64ToPngBlob(clipboardImageBase64);
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        setClipboardStatus(COPY.remote.clipboardCopiedHint);
+      } else {
+        setClipboardStatus(COPY.remote.clipboardReadError);
+      }
     } catch {
       setClipboardStatus(COPY.remote.clipboardReadError);
     }
   };
 
-  /** Reads the local clipboard before pushing it to the host. */
+  /** Converts a picked image file to PNG base64 and pushes it to the remote host clipboard. */
+  const handlePickClipboardImage = async (file: File) => {
+    if (!sessionController) return;
+    const encoded = await blobToPngBase64(file);
+    if (encoded === 'too_large') {
+      setClipboardStatus(COPY.remote.clipboardImageTooLarge);
+      return;
+    }
+    if (!encoded) {
+      setClipboardStatus(COPY.remote.clipboardReadError);
+      return;
+    }
+    setClipboardImageBase64(encoded);
+    if (sessionController.sendClipboardPayload({ text: clipboardDraft, image_png_base64: encoded })) {
+      setClipboardStatus(COPY.remote.clipboardSyncedToHost);
+    }
+  };
+
+  /** Captures pasted HTML or screenshot images inside the clipboard textarea and syncs them immediately. */
+  const handlePasteRichClipboard = async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = event.clipboardData;
+    if (!dt) return;
+    const html = dt.getData('text/html');
+    if (html) {
+      setClipboardHtml(html);
+    }
+    const imageItem = Array.from(dt.items ?? []).find((item) => item.type.startsWith('image/'));
+    const imageFile = imageItem?.getAsFile();
+    if (imageFile) {
+      event.preventDefault();
+      await handlePickClipboardImage(imageFile);
+    }
+  };
+
+  /** Reads rich content (image/HTML/text) from the local clipboard before pushing it to the host. */
   const handleReadLocalAndPush = async () => {
     if (!sessionController) return;
     try {
+      if (typeof navigator.clipboard?.read === 'function') {
+        const items = await navigator.clipboard.read();
+        let text = '';
+        let html: string | undefined;
+        let imagePngBase64: string | undefined;
+        for (const item of items) {
+          if (!imagePngBase64 && item.types.some((t) => t.startsWith('image/'))) {
+            const imgType = item.types.find((t) => t === 'image/png') ?? item.types.find((t) => t.startsWith('image/'));
+            if (imgType) {
+              const encoded = await blobToPngBase64(await item.getType(imgType));
+              if (encoded === 'too_large') {
+                setClipboardStatus(COPY.remote.clipboardImageTooLarge);
+                return;
+              }
+              if (encoded) imagePngBase64 = encoded;
+            }
+          }
+          if (!html && item.types.includes('text/html')) {
+            html = await (await item.getType('text/html')).text();
+          }
+          if (!text && item.types.includes('text/plain')) {
+            text = await (await item.getType('text/plain')).text();
+          }
+        }
+        if (text || html || imagePngBase64) {
+          setClipboardDraft(text);
+          setClipboardHtml(html ?? null);
+          setClipboardImageBase64(imagePngBase64 ?? null);
+          sessionController.sendClipboardPayload({
+            text,
+            ...(html ? { html } : {}),
+            ...(imagePngBase64 ? { image_png_base64: imagePngBase64 } : {}),
+          });
+          setClipboardStatus(COPY.remote.clipboardSyncedToHost);
+          return;
+        }
+      }
       const text = await navigator.clipboard.readText();
       setClipboardDraft(text);
+      setClipboardHtml(null);
       sessionController.sendClipboard(text);
       setClipboardStatus(COPY.remote.clipboardSyncedToHost);
     } catch {
@@ -1372,6 +2023,23 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     if (!stats || adaptiveSampleRef.current === stats) return;
     adaptiveSampleRef.current = stats;
     const sample = transportMode === 'webcodecs_dc' ? { ...stats, videoFps: renderedFps } : stats;
+    const advStep = evaluateAdvancedProfileStepDown(chroma, colorDepth, sample, userTargetRef.current.fps);
+    if (advStep.shouldStepDown && advStep.notice) {
+      degradedProfileBackupRef.current = { codec, chroma, colorDepth, transportMode };
+      const nextTransport: MediaTransportMode = codec === 'h264' ? 'webrtc_rtp' : 'webcodecs_dc';
+      setChroma(advStep.nextChroma);
+      setColorDepth(advStep.nextColorDepth);
+      setAdvancedDegradedNotice(advStep.notice);
+      setDegradationDismissed(false);
+      applyStreamConfig({
+        ...streamConfigRef.current,
+        codec,
+        chroma: advStep.nextChroma,
+        color_depth: advStep.nextColorDepth,
+        transport_mode: nextTransport,
+      });
+      return;
+    }
     const decision = evaluateAdaptiveQuality(current, sample, userTargetRef.current, Date.now());
     if (decision.changed && !applyTarget(decision.target)) return;
     adaptiveStateRef.current = decision.nextState;
@@ -1405,6 +2073,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   /** Applies the drawer form, including edits made since the last quick selection. */
   const handleApplyQuality = (e: React.FormEvent) => {
     e.preventDefault();
+    saveRememberedMonitorIndex(host?.host_id, monitorIndex);
     const desiredTransport: MediaTransportMode = codec !== 'h264' || chroma === 'yuv444' || colorDepth === 'bit10_hdr10'
       ? 'webcodecs_dc' : 'webrtc_rtp';
     const target = { fps, bitrateKbps, maxWidth };
@@ -1438,7 +2107,93 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   /** Switches the monitor without implicitly submitting unrelated quality edits. */
   const selectMonitor = (index: number) => {
     setMonitorDraft(index);
+    saveRememberedMonitorIndex(host?.host_id, index);
     applyStreamConfig({ ...streamConfigRef.current, monitor_index: index });
+  };
+
+  const handleSelectAudioDevice = (deviceId: string) => {
+    applyStreamConfig({ ...streamConfigRef.current, audio_device_id: deviceId });
+  };
+
+  const handleAudioProcessingModeChange = (mode: AudioProcessingMode) => {
+    setAudioPrefs((current) => ({ ...current, processingMode: mode }));
+    applyStreamConfig({ ...streamConfigRef.current, audio_processing_mode: mode });
+  };
+
+  const handleHostAudioMuteChange = (muted: boolean) => {
+    setAudioPrefs((current) => ({ ...current, muteHostAudio: muted }));
+    applyStreamConfig({ ...streamConfigRef.current, mute_host_audio: muted });
+  };
+
+  // Switch automatically to a newly created virtual display when entering Second Screen Mode.
+  useEffect(() => {
+    if (!secondScreenActive || !secondScreenAwaitingVirtualRef.current || !host?.monitors?.length) return;
+    const created = findNewlyCreatedVirtualMonitor(secondScreenMonitorsBeforeRef.current, host.monitors);
+    if (!created) return;
+    secondScreenAwaitingVirtualRef.current = false;
+    secondScreenCreatedMonitorRef.current = created.index;
+    selectMonitor(created.index);
+  }, [host?.monitors, secondScreenActive]);
+
+  /** 切换平板/设备副屏扩展模式：有虚拟屏时自动创建并切至匹配方向的副屏，退出时清理还原。 */
+  const handleToggleSecondScreen = () => {
+    if (!sessionController || sessionState !== 'connected') return;
+    if (secondScreenActive) {
+      setSecondScreenActive(false);
+      secondScreenAwaitingVirtualRef.current = false;
+      const createdIdx = secondScreenCreatedMonitorRef.current;
+      secondScreenCreatedMonitorRef.current = null;
+      const prevIdx = secondScreenPrevMonitorRef.current;
+      secondScreenPrevMonitorRef.current = null;
+      if (createdIdx !== null) {
+        sendDisplayCommand({ op: 'remove_virtual_display', monitor_index: createdIdx });
+      }
+      if (prevIdx !== null) {
+        selectMonitor(prevIdx);
+      }
+      if (isMobileRemote) {
+        void setRemoteScreenOrientation('landscape');
+      } else {
+        void setRemoteScreenOrientation('unspecified');
+      }
+      return;
+    }
+
+    const screenW = typeof window !== 'undefined' ? (window.screen?.width || window.innerWidth || 1280) : 1280;
+    const screenH = typeof window !== 'undefined' ? (window.screen?.height || window.innerHeight || 800) : 800;
+    const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
+    const plan = computeSecondScreenDisplayPlan({
+      screenWidth: screenW,
+      screenHeight: screenH,
+      dpr,
+      orientation: secondScreenOrientation,
+      preferredRefreshHz: fps,
+      virtualDisplayAvailable: Boolean(hostFeatureState?.virtual_display_driver),
+      monitors: host?.monitors ?? [],
+      currentMonitorIndex: monitorIndex,
+    });
+    secondScreenPrevMonitorRef.current = monitorIndex;
+    secondScreenMonitorsBeforeRef.current = host?.monitors ?? [];
+    setViewScaleMode('fit');
+    setDrawerTab('none');
+    if (mobilePrefs.keyMappingEnabled) {
+      setKeyMappingEditMode(false);
+      setMobilePrefs((current) => ({ ...current, keyMappingEnabled: false }));
+      setSessionNotice({ message: COPY.remote.secondScreenPausedKeyMapNotice, tone: 'warn' });
+    }
+    setSecondScreenActive(true);
+    void setRemoteScreenOrientation(plan.orientation);
+    if (plan.useVirtualDisplay) {
+      secondScreenAwaitingVirtualRef.current = true;
+      sendDisplayCommand({
+        op: 'create_virtual_display',
+        width: plan.width,
+        height: plan.height,
+        refresh_hz: plan.refreshHz,
+      });
+    } else if (plan.targetMonitorIndex !== undefined && plan.targetMonitorIndex !== monitorIndex) {
+      selectMonitor(plan.targetMonitorIndex);
+    }
   };
 
   /** 在多显示器间按顺序循环切换上一屏/下一屏。 */
@@ -1450,20 +2205,54 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     selectMonitor(monitors[nextPos].index);
   };
 
-  /** 一键撤销自动降级并恢复用户目标画质。 */
+  /** 一键撤销自动降级并恢复用户目标画质（含先前开启的真彩/HDR 配置）。 */
   const handleUndoDegradation = () => {
     const target = userTargetRef.current;
+    const restoredProfile = degradedProfileBackupRef.current;
+    degradedProfileBackupRef.current = null;
     setFps(target.fps);
     setBitrateKbps(target.bitrateKbps);
     setMaxWidth(target.maxWidth);
     setDegradedTarget(null);
+    setAdvancedDegradedNotice(null);
     setDegradationDismissed(false);
     if (webCodecsFailed) {
       webCodecsFailedRef.current = false;
       setWebCodecsFailed(false);
     }
-    applyManualQuality(target, monitorIndex, WEBRTC_PROFILE);
+    if (restoredProfile) {
+      setCodec(restoredProfile.codec);
+      setChroma(restoredProfile.chroma);
+      setColorDepth(restoredProfile.colorDepth);
+      applyManualQuality(target, monitorIndex, {
+        codec: restoredProfile.codec,
+        chroma: restoredProfile.chroma,
+        color_depth: restoredProfile.colorDepth,
+        transport_mode: restoredProfile.transportMode,
+      });
+    } else {
+      applyManualQuality(target, monitorIndex, WEBRTC_PROFILE);
+    }
   };
+
+  const activeHostMonitor = host?.monitors.find((m) => m.index === monitorIndex) ?? host?.monitors[0];
+  const virtualDisplayMismatch = evaluateVirtualDisplayMismatch({
+    hostWidth: activeHostMonitor?.width ?? videoSize.width,
+    hostHeight: activeHostMonitor?.height ?? videoSize.height,
+    viewportWidth: stageSize.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+    viewportHeight: stageSize.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
+    dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+    hasVirtualDisplayDriver: Boolean(hostFeatureState?.virtual_display_driver),
+    preferredHz: fps,
+  });
+  const showVirtualDisplayMismatch =
+    !miniWindowActive &&
+    !isMobileRemote &&
+    sessionState === 'connected' &&
+    !secondScreenActive &&
+    !mismatchDismissed &&
+    virtualDisplayMismatch.suggest &&
+    (hostFeatureState?.virtual_monitor_count ?? 0) < (hostFeatureState?.max_virtual_monitors ?? MAX_VIRTUAL_MONITORS);
 
   /** 批量发起端到端文件发送。 */
   const handleSendFiles = useCallback((files: FileList | File[]) => {
@@ -1649,7 +2438,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const videoBox = computeScaledVideoRect(stageSize.width, stageSize.height, videoWidth, videoHeight, viewScaleMode);
   const clickPoint = () => touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
   const activeFileTransferCount = fileTransfers.filter(
-    (item) => item.status === 'offering' || item.status === 'transferring',
+    (item) => item.status === 'offering' || item.status === 'transferring' || item.status === 'paused',
   ).length;
   const consentHostName = consentState?.host_name || host?.display_name || host?.host_id || COPY.devices.currentDeviceFallback;
   const showErrorOverlay = sessionState === 'failed' || sessionState === 'closed';
@@ -1659,10 +2448,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const canRequestBrowserPiP = !miniWindowNative && hasVideoFrame
     && typeof document !== 'undefined' && Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
 
-  const showAlwaysVisibleCursor = touchMode === 'trackpad'
+  const showAlwaysVisibleCursor = (touchMode === 'trackpad' || touchMode === 'immersive')
     && !isPointerLocked
     && !sessionEnded
     && !(isMobileRemote && controlPrefs.mouseMode === 'emulated');
+  const activeKeyMappingProfile =
+    keyMappingProfiles.find((item) => item.id === mobilePrefs.activeKeyMappingProfileId) ?? keyMappingProfiles[0];
   const cursorStyle: React.CSSProperties = stageSize.width > 0 && stageSize.height > 0
     ? {
         left: stageSize.width / 2 + pan.x + (videoBox.left + virtualCursor.x * videoBox.width - stageSize.width / 2) * zoom,
@@ -1694,6 +2485,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       handlePushClipboard,
       handleCopyLocal,
       handleReadLocalAndPush,
+      clipboardHtml,
+      clipboardImageDataUrl: clipboardImageBase64 ? `data:image/png;base64,${clipboardImageBase64}` : null,
+      onPickClipboardImage: (file: File) => { void handlePickClipboardImage(file); },
+      onCopyImageLocal: () => { void handleCopyImageLocal(); },
+      onPasteRichClipboard: (e: React.ClipboardEvent<HTMLTextAreaElement>) => { void handlePasteRichClipboard(e); },
     },
     quality: {
       host,
@@ -1716,6 +2512,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       setChroma,
       colorDepth,
       setColorDepth,
+      clientMediaCaps,
       virtualDisplayDriver: hostFeatureState?.virtual_display_driver,
       virtualMonitorCount: hostFeatureState?.virtual_monitor_count ?? 0,
       maxVirtualMonitors: hostFeatureState?.max_virtual_monitors ?? MAX_VIRTUAL_MONITORS,
@@ -1731,6 +2528,40 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       inputPrefs,
       onInputPrefChange,
       handleApplyQuality,
+      capturePixelFormat: hostFeatureState?.capture_pixel_format,
+      inputBackend: hostFeatureState?.input_backend,
+      gpuAdapter: hostFeatureState?.gpu_adapter,
+      codecPolicyNotes: hostFeatureState?.codec_policy_notes,
+      audioDevices: hostFeatureState?.audio_devices,
+      activeAudioDeviceId: hostFeatureState?.active_audio_device_id,
+      onSelectAudioDevice: handleSelectAudioDevice,
+      onRefreshAudioDevices: () => { sessionController?.refreshAudioDevices(); },
+      audioProcessingMode: hostFeatureState?.audio_processing_mode ?? audioPrefs.processingMode,
+      onAudioProcessingModeChange: handleAudioProcessingModeChange,
+      hostAudioMuted: hostFeatureState?.host_audio_muted ?? audioPrefs.muteHostAudio,
+      onHostAudioMuteChange: handleHostAudioMuteChange,
+      outputAudioDevices,
+      outputSinkId: audioPrefs.outputSinkId,
+      onOutputSinkChange: (sinkId: string) => setAudioPrefs((current) => ({ ...current, outputSinkId: sinkId })),
+      supportsGamepad: hostFeatureState?.supports_gamepad,
+      maxGamepads: hostFeatureState?.max_gamepads,
+      gamepadDriver: hostFeatureState?.gamepad_driver,
+      gamepadEnabled: gamepadPrefs.enabled,
+      onGamepadEnabledChange: (enabled: boolean) => setGamepadPrefs((current) => ({ ...current, enabled })),
+      gamepadDeadzone: gamepadPrefs.deadzone,
+      onGamepadDeadzoneChange: (deadzone: number) => setGamepadPrefs((current) => ({ ...current, deadzone })),
+      gamepadRumbleEnabled: gamepadPrefs.rumbleEnabled,
+      onGamepadRumbleChange: (rumbleEnabled: boolean) => setGamepadPrefs((current) => ({ ...current, rumbleEnabled })),
+      connectedGamepadCount,
+      secondScreenActive,
+      secondScreenOrientation,
+      onSecondScreenOrientationChange: (orientation: SecondScreenOrientation) => {
+        setSecondScreenOrientation(orientation);
+        if (secondScreenActive) {
+          void setRemoteScreenOrientation(orientation);
+        }
+      },
+      onToggleSecondScreen: handleToggleSecondScreen,
     },
     shortcuts: {
       sendShortcut,
@@ -1749,6 +2580,13 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       localShortcuts: controlPrefs.localShortcuts,
       onLocalShortcutsChange: handleLocalShortcutsChange,
       onResetLocalShortcuts: handleResetLocalShortcuts,
+      namedShortcuts,
+      runningMacroName,
+      onTriggerNamedShortcut: handleTriggerNamedShortcut,
+      onStopMacro: stopRunningMacro,
+      onUpsertNamedShortcut: handleUpsertNamedShortcut,
+      onDeleteNamedShortcut: handleDeleteNamedShortcut,
+      onRestoreNamedShortcuts: handleRestoreNamedShortcuts,
     },
     files: {
       connected: sessionState === 'connected' && Boolean(sessionController),
@@ -1757,6 +2595,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       onConflictPolicyChange: (policy: RemoteControlPrefs['fileConflictPolicy']) =>
         setControlPrefs((current) => ({ ...current, fileConflictPolicy: policy })),
       onSendFiles: handleSendFiles,
+      onPauseTransfer: (id: string) => { sessionController?.pauseFileTransfer(id); },
+      onResumeTransfer: (id: string) => { sessionController?.resumeFileTransfer(id); },
       onCancelTransfer: (id: string) => sessionController?.cancelFileTransfer(id),
       onClearFinished: () => sessionController?.clearFinishedFileTransfers(),
     },
@@ -1811,8 +2651,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       onBlur={releasePhysicalKeys}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
-      onTouchEnd={(e) => finishTouch(touchEndUsesTargetTouches ? e.targetTouches.length : e.touches.length, false)}
-      onTouchCancel={() => finishTouch(0, true)}
+      onTouchEnd={(e) => finishTouch(e, touchEndUsesTargetTouches ? e.targetTouches.length : e.touches.length, false)}
+      onTouchCancel={(e) => finishTouch(e, 0, true)}
       onDragEnter={handleStageDragEnter}
       onDragOver={handleStageDragOver}
       onDragLeave={handleStageDragLeave}
@@ -1950,11 +2790,81 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         <div className="mobile-remote-stage-wrap">
           {renderStageMedia(true)}
 
+          <MobileTelemetryPill
+            visible={mobilePrefs.showTelemetryPill && !sessionEnded && !keyMappingEditMode}
+            sessionState={sessionState}
+            stats={stats}
+            touchMode={touchMode}
+            keyMappingEnabled={mobilePrefs.keyMappingEnabled}
+            transportMode={transportMode}
+            webCodecsFps={webCodecsFps}
+            onOpenOps={() => {
+              setDrawerTab('none');
+              setMobilePanel('ops');
+            }}
+          />
+
           <MobileMouseOverlay
-            visible={showFloatingMouse && !sessionEnded}
+            visible={showFloatingMouse && !sessionEnded && !keyMappingEditMode && !floatingPcKeyboardOpen && touchMode !== 'tablet_touch'}
             onMouseButtonChange={handleMobileMouseButtonChange}
             onScrollWheel={handleMobileScrollWheel}
           />
+
+          {activeKeyMappingProfile && (
+            <MobileKeyMappingOverlay
+              enabled={mobilePrefs.keyMappingEnabled && !sessionEnded}
+              editMode={keyMappingEditMode && !sessionEnded}
+              profile={activeKeyMappingProfile}
+              opacity={mobilePrefs.keyMappingOpacity}
+              hapticEnabled={mobilePrefs.hapticFeedback}
+              onKeyEvent={(code, pressed) => sessionController?.sendKeyEvent(code, pressed)}
+              onShortcut={sendShortcut}
+              onMouseButtonChange={handleMobileMouseButtonChange}
+              onRunMacro={handleRunMacroById}
+              onUpdateProfile={(nextProfile) => {
+                setKeyMappingProfiles((current) =>
+                  current.map((item) => (item.id === nextProfile.id ? nextProfile : item)),
+                );
+              }}
+              onOpacityChange={(nextOpacity) =>
+                setMobilePrefs((current) => ({ ...current, keyMappingOpacity: nextOpacity }))
+              }
+              onExitEditMode={() => setKeyMappingEditMode(false)}
+              onRestoreDefaults={() => {
+                const restored = restoreDefaultKeyMappingProfiles();
+                setKeyMappingProfiles(restored);
+                setMobilePrefs((current) => ({
+                  ...current,
+                  activeKeyMappingProfileId: restored[0]?.id ?? 'preset-fps-action',
+                }));
+              }}
+              onImportProfile={(imported) => {
+                setKeyMappingProfiles((current) => {
+                  const exists = current.some((item) => item.id === imported.id);
+                  return exists
+                    ? current.map((item) => (item.id === imported.id ? imported : item))
+                    : [...current, imported];
+                });
+                setMobilePrefs((current) => ({
+                  ...current,
+                  activeKeyMappingProfileId: imported.id,
+                  keyMappingOpacity: imported.opacity,
+                }));
+              }}
+            />
+          )}
+
+          {floatingPcKeyboardOpen && !sessionEnded && !keyMappingEditMode && (
+            <MobilePcKeyboard
+              variant="floating"
+              stickyModifiers={stickyModifiers}
+              hapticEnabled={mobilePrefs.hapticFeedback}
+              onToggleStickyModifier={toggleStickyModifier}
+              onKeyEvent={(code, pressed) => sessionController?.sendKeyEvent(code, pressed)}
+              onReleaseInputs={releaseInputs}
+              onClose={() => setFloatingPcKeyboardOpen(false)}
+            />
+          )}
 
           <div className="mobile-remote-banners">
             <RemoteAgentTakeoverBanner
@@ -1963,6 +2873,39 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               isFullscreen={false}
               onHumanTakeover={handleHumanTakeover}
             />
+            {modeConflictNotice && mobilePanel === 'none' && (
+              <div className="alert-banner" data-tone="warn" role="alert" data-testid="mobile-stage-conflict-banner">
+                <span>{modeConflictNotice.message}</span>
+                <div className="remote-toolbar-group">
+                  {modeConflictNotice.onResolve && modeConflictNotice.resolutionLabel && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      data-testid="mobile-stage-conflict-resolve"
+                      onClick={modeConflictNotice.onResolve}
+                    >
+                      {modeConflictNotice.resolutionLabel}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    aria-label={COPY.remote.mobileDock.closePanel}
+                    onClick={() => setModeConflictNotice(null)}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
+            {runningMacroName && mobilePanel === 'none' && (
+              <div className="alert-banner" data-tone="ok" role="status" data-testid="mobile-stage-macro-banner">
+                <span>{COPY.remote.mobileDock.namedShortcutRunning(runningMacroName)}</span>
+                <button type="button" className="btn btn-sm btn-danger" onClick={stopRunningMacro}>
+                  {COPY.remote.mobileDock.namedShortcutStopMacro}
+                </button>
+              </div>
+            )}
             {errorMessage && (
               <div className="alert-banner" data-tone="danger">
                 <span>{errorMessage}</span>
@@ -1992,9 +2935,40 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             monitorIndex={streamConfigRef.current.monitor_index ?? reportedMonitor}
             activePreset={activePreset}
             touchMode={touchMode}
-            onTouchModeChange={setTouchMode}
+            onTouchModeChange={handleMobileTouchModeChange}
             showFloatingMouse={showFloatingMouse}
             onToggleFloatingMouse={setShowFloatingMouse}
+            showTelemetryPill={mobilePrefs.showTelemetryPill}
+            onToggleTelemetryPill={(visible) =>
+              setMobilePrefs((current) => ({ ...current, showTelemetryPill: visible }))
+            }
+            adaptivePointerCurve={mobilePrefs.adaptivePointerCurve}
+            onToggleAdaptivePointerCurve={(enabled) =>
+              setMobilePrefs((current) => ({ ...current, adaptivePointerCurve: enabled }))
+            }
+            inertialScroll={mobilePrefs.inertialScroll}
+            onToggleInertialScroll={(enabled) =>
+              setMobilePrefs((current) => ({ ...current, inertialScroll: enabled }))
+            }
+            hapticFeedback={mobilePrefs.hapticFeedback}
+            onToggleHapticFeedback={(enabled) =>
+              setMobilePrefs((current) => ({ ...current, hapticFeedback: enabled }))
+            }
+            hostSupportsMultiTouch={hostFeatureState?.supports_multi_touch}
+            hostMaxTouchPoints={hostFeatureState?.max_touch_points ?? 10}
+            modeConflictNotice={modeConflictNotice}
+            keyMappingEnabled={mobilePrefs.keyMappingEnabled}
+            onToggleKeyMapping={handleToggleKeyMapping}
+            keyMappingProfiles={keyMappingProfiles}
+            activeKeyMappingProfileId={activeKeyMappingProfile?.id}
+            onSelectKeyMappingProfile={(profileId) =>
+              setMobilePrefs((current) => ({ ...current, activeKeyMappingProfileId: profileId }))
+            }
+            keyMappingOpacity={mobilePrefs.keyMappingOpacity}
+            onKeyMappingOpacityChange={(nextOpacity) =>
+              setMobilePrefs((current) => ({ ...current, keyMappingOpacity: nextOpacity }))
+            }
+            onOpenKeyMappingEditor={handleOpenKeyMappingEditor}
             emulatedCursor={controlPrefs.mouseMode === 'emulated'}
             onToggleEmulatedCursor={(enabled) =>
               setControlPrefs((current) => ({ ...current, mouseMode: enabled ? 'emulated' : 'smart' }))
@@ -2013,6 +2987,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             onDisconnect={disconnect}
             stickyModifiers={stickyModifiers}
             onToggleStickyModifier={toggleStickyModifier}
+            onKeyEvent={(code, pressed) => sessionController?.sendKeyEvent(code, pressed)}
             onSendShortcut={sendShortcut}
             onSendSas={handleSendSas}
             onReleaseInputs={releaseInputs}
@@ -2020,6 +2995,24 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             onMobileTextDraftChange={setMobileTextDraft}
             onDirectTextSubmit={handleDirectText}
             onMobilePasteText={handleMobilePasteText}
+            namedShortcuts={namedShortcuts}
+            runningMacroName={runningMacroName}
+            onTriggerNamedShortcut={handleTriggerNamedShortcut}
+            onStopMacro={stopRunningMacro}
+            onUpsertNamedShortcut={handleUpsertNamedShortcut}
+            onDeleteNamedShortcut={handleDeleteNamedShortcut}
+            onRestoreNamedShortcuts={handleRestoreNamedShortcuts}
+            onOpenFloatingPcKeyboard={() => {
+              setKeyMappingEditMode(false);
+              setFloatingPcKeyboardOpen(true);
+            }}
+            secondScreenActive={secondScreenActive}
+            secondScreenOrientation={secondScreenOrientation}
+            onSecondScreenOrientationChange={(orientation) => {
+              setSecondScreenOrientation(orientation);
+              if (secondScreenActive) void setRemoteScreenOrientation(orientation);
+            }}
+            onToggleSecondScreen={handleToggleSecondScreen}
           />
 
           {drawerTab !== 'none' && (
@@ -2054,6 +3047,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             setDrawerTab('none');
             setMobilePanel((current) => (current === panel ? 'none' : panel));
           }}
+          keyMappingEnabled={mobilePrefs.keyMappingEnabled}
+          onToggleKeyMapping={() => handleToggleKeyMapping(!mobilePrefs.keyMappingEnabled)}
           onShowDesktop={() => sendShortcut(['MetaLeft', 'KeyD'])}
           onShowTaskView={() => sendShortcut(['MetaLeft', 'Tab'])}
         />
@@ -2175,6 +3170,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       ) : (
         <RemoteFloatingHud
           host={host}
+          hostFeatureState={hostFeatureState}
           sessionState={sessionState}
           stats={stats}
           monitorIndex={streamConfigRef.current.monitor_index ?? reportedMonitor}
@@ -2271,14 +3267,33 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         </div>
       )}
 
-      {!miniWindowActive && (adaptiveDegraded || webCodecsFailed) && !degradationDismissed && (
+      {!miniWindowActive && secondScreenActive && !sessionEnded && (
+        <div className="second-screen-status-bar" role="status" data-testid="second-screen-status-bar">
+          <span className="pill" data-tone="accent">{COPY.remote.secondScreenActiveBadge}</span>
+          <span className="agent-meta">
+            {secondScreenOrientation === 'portrait' ? COPY.remote.secondScreenPortrait : COPY.remote.secondScreenLandscape}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            data-testid="second-screen-exit-banner-btn"
+            onClick={handleToggleSecondScreen}
+          >
+            {COPY.remote.secondScreenExit}
+          </button>
+        </div>
+      )}
+
+      {!miniWindowActive && (adaptiveDegraded || webCodecsFailed || Boolean(advancedDegradedNotice)) && !degradationDismissed && (
         <div className="alert-banner degradation-banner" data-tone="warn" role="status" data-testid="degradation-banner">
           <span>
-            {webCodecsFailed
-              ? COPY.remote.advancedCodecDegradedNotice
-              : degradedTarget
-                ? `已自动降至 ${degradedTarget.maxWidth > 0 ? `${degradedTarget.maxWidth}px` : '原画'} / ${degradedTarget.fps} FPS / ${degradedTarget.bitrateKbps} kbps 保流畅`
-                : `${COPY.remote.adaptiveQualityActive}（已自动降码保流畅）`}
+            {advancedDegradedNotice
+              ? advancedDegradedNotice
+              : webCodecsFailed
+                ? COPY.remote.advancedCodecDegradedNotice
+                : degradedTarget
+                  ? `已自动降至 ${degradedTarget.maxWidth > 0 ? `${degradedTarget.maxWidth}px` : '原画'} / ${degradedTarget.fps} FPS / ${degradedTarget.bitrateKbps} kbps 保流畅`
+                  : `${COPY.remote.adaptiveQualityActive}（已自动降码保流畅）`}
           </span>
           <div className="remote-toolbar-group">
             <button
@@ -2296,6 +3311,43 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               onClick={() => setDegradationDismissed(true)}
             >
               <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showVirtualDisplayMismatch && (
+        <div className="alert-banner" data-tone="accent" role="status" data-testid="virtual-display-mismatch-banner">
+          <span>
+            {COPY.remote.virtualDisplayMismatchSuggest(
+              virtualDisplayMismatch.hostResolution,
+              virtualDisplayMismatch.localResolution,
+            )}
+          </span>
+          <div className="remote-toolbar-group">
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              data-testid="virtual-display-mismatch-apply-btn"
+              onClick={() => {
+                setMismatchDismissed(true);
+                sendDisplayCommand({
+                  op: 'create_virtual_display',
+                  width: virtualDisplayMismatch.recommendedMode.width,
+                  height: virtualDisplayMismatch.recommendedMode.height,
+                  refresh_hz: virtualDisplayMismatch.recommendedMode.refreshHz,
+                });
+              }}
+            >
+              {COPY.remote.virtualDisplayMismatchAction}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="virtual-display-mismatch-dismiss-btn"
+              onClick={() => setMismatchDismissed(true)}
+            >
+              {COPY.remote.virtualDisplayMismatchDismiss}
             </button>
           </div>
         </div>

@@ -2,7 +2,7 @@
 //!
 //! 职责：
 //! - 自动探测宿主机可用的硬件 H.264 编码器（AMF -> NVENC -> QSV -> MF -> libx264）；
-//! - 维护零缓冲 FFmpeg 编码子进程（BGRA 原始帧输入，输出 H.264、HEVC 或 AV1）；
+//! - 维护零缓冲 FFmpeg 编码子进程（BGRA 或 GPU 预转换 NV12 原始帧输入，输出 H.264、HEVC 或 AV1）；
 //! - 解析 Annex-B 起始码，缓存 SPS/PPS 参数集，在 IDR 关键帧前写入已有参数集，供接收端初始化解码。
 //!
 //! 通过 FFmpeg 子进程编码，经 Tokio 有界通道将完整访问单元交给 WebRTC 会话。
@@ -59,6 +59,48 @@ impl ResolvedEncoder {
     }
 }
 
+/// FFmpeg `pipe:0` 原始视频输入像素格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputPixelFormat {
+    #[default]
+    Bgra,
+    Nv12,
+}
+
+impl InputPixelFormat {
+    /// 返回 FFmpeg `-pix_fmt` 对应的原始输入格式名称。
+    pub fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Bgra => "bgra",
+            Self::Nv12 => "nv12",
+        }
+    }
+
+    /// 计算该输入格式下紧密排列单帧的字节长度，尺寸非法或溢出时返回 `None`。
+    pub fn frame_byte_len(self, width: u32, height: u32) -> Option<usize> {
+        match self {
+            Self::Bgra => {
+                if width == 0 || height == 0 {
+                    return None;
+                }
+                (width as usize)
+                    .checked_mul(height as usize)?
+                    .checked_mul(4)
+            }
+            Self::Nv12 => crate::capture::nv12_len(width, height),
+        }
+    }
+}
+
+impl From<crate::capture::FramePixelFormat> for InputPixelFormat {
+    fn from(format: crate::capture::FramePixelFormat) -> Self {
+        match format {
+            crate::capture::FramePixelFormat::Bgra => Self::Bgra,
+            crate::capture::FramePixelFormat::Nv12 => Self::Nv12,
+        }
+    }
+}
+
 /// 根据源分辨率与 `max_width` 计算合法的偶数输出宽高（H.264 NV12/YUV420p 要求宽高为偶数）。
 pub fn compute_output_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
     let sw = src_w.max(64);
@@ -74,27 +116,55 @@ pub fn compute_output_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32
     (even_w, even_h)
 }
 
-/// 用短片实际探测 FFmpeg 编码能力。自动模式按硬件优先级尝试，指定硬件失败后回退 libx264。
-/// 解析 FFmpeg 可执行路径后逐一探测，所有候选均无法编码时返回启动错误。
-pub fn probe_encoder(
-    ffmpeg_path: &str,
+/// 按偏好与禁用列表生成待探测的编码器候选列表。
+fn encoder_probe_candidates(
     preference: EncoderPreference,
-) -> Result<ResolvedEncoder, String> {
-    let ffmpeg_path = resolve_ffmpeg_binary(ffmpeg_path);
-    let candidates: Vec<ResolvedEncoder> = match preference {
-        EncoderPreference::Auto => vec![
+    disabled_encoders: &[ResolvedEncoder],
+) -> Vec<ResolvedEncoder> {
+    let base: &[ResolvedEncoder] = match preference {
+        EncoderPreference::Auto => &[
             ResolvedEncoder::Amf,
             ResolvedEncoder::Nvenc,
             ResolvedEncoder::Qsv,
             ResolvedEncoder::Mf,
             ResolvedEncoder::X264,
         ],
-        EncoderPreference::Amf => vec![ResolvedEncoder::Amf, ResolvedEncoder::X264],
-        EncoderPreference::Nvenc => vec![ResolvedEncoder::Nvenc, ResolvedEncoder::X264],
-        EncoderPreference::Qsv => vec![ResolvedEncoder::Qsv, ResolvedEncoder::X264],
-        EncoderPreference::Mf => vec![ResolvedEncoder::Mf, ResolvedEncoder::X264],
-        EncoderPreference::X264 => vec![ResolvedEncoder::X264],
+        EncoderPreference::Amf => &[ResolvedEncoder::Amf, ResolvedEncoder::X264],
+        EncoderPreference::Nvenc => &[ResolvedEncoder::Nvenc, ResolvedEncoder::X264],
+        EncoderPreference::Qsv => &[ResolvedEncoder::Qsv, ResolvedEncoder::X264],
+        EncoderPreference::Mf => &[ResolvedEncoder::Mf, ResolvedEncoder::X264],
+        EncoderPreference::X264 => &[ResolvedEncoder::X264],
     };
+    base.iter()
+        .copied()
+        .filter(|candidate| !disabled_encoders.contains(candidate))
+        .collect()
+}
+
+/// 用短片实际探测 FFmpeg 编码能力。自动模式按硬件优先级尝试，指定硬件失败后回退 libx264。
+/// 解析 FFmpeg 可执行路径后逐一探测，所有候选均无法编码时返回启动错误。
+pub fn probe_encoder(
+    ffmpeg_path: &str,
+    preference: EncoderPreference,
+) -> Result<ResolvedEncoder, String> {
+    probe_encoder_excluding(ffmpeg_path, preference, &[])
+}
+
+/// 在排除指定编码器（例如 GPU 黑名单或运行期降级项）后探测可用的 FFmpeg H.264 编码器。
+pub fn probe_encoder_excluding(
+    ffmpeg_path: &str,
+    preference: EncoderPreference,
+    disabled_encoders: &[ResolvedEncoder],
+) -> Result<ResolvedEncoder, String> {
+    let ffmpeg_path = resolve_ffmpeg_binary(ffmpeg_path);
+    let candidates = encoder_probe_candidates(preference, disabled_encoders);
+
+    if !disabled_encoders.is_empty() {
+        info!(
+            disabled = ?disabled_encoders,
+            "编码器探测将跳过已禁用候选"
+        );
+    }
 
     for candidate in candidates {
         if test_encoder_available(&ffmpeg_path, candidate) {
@@ -271,7 +341,68 @@ pub struct EncoderParams {
     pub bitrate_kbps: u32,
 }
 
-/// 持有 FFmpeg 子进程、BGRA 输入管道和 Annex-B 读取线程，析构时回收资源。
+/// 构造 FFmpeg `pipe:0` 原始视频输入与可选缩放参数。
+///
+/// 当 `input_format == InputPixelFormat::Nv12` 时显式声明 `-color_range tv -colorspace bt709`，
+/// 避免 FFmpeg 误判色彩范围；当源尺寸已等于输出尺寸（如已完成 GPU 缩放）时不附加 `-vf scale`。
+pub fn build_input_ffmpeg_args(
+    params: EncoderParams,
+    input_format: InputPixelFormat,
+) -> Vec<String> {
+    let input_size = format!("{}x{}", params.src_width, params.src_height);
+    let fps_str = params.fps.to_string();
+
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-flags",
+        "low_delay",
+        // 原始输入格式已知，跳过流探测，避免 nobuffer 丢弃首帧。
+        "-nofind_stream_info",
+        "-fflags",
+        "nobuffer",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        input_format.ffmpeg_name(),
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    if input_format == InputPixelFormat::Nv12 {
+        args.extend(["-color_range", "tv", "-colorspace", "bt709"].map(str::to_owned));
+    }
+
+    args.extend(
+        [
+            "-s:v",
+            input_size.as_str(),
+            "-r",
+            fps_str.as_str(),
+            "-i",
+            "pipe:0",
+            "-an",
+        ]
+        .map(str::to_owned),
+    );
+
+    if params.out_width != params.src_width || params.out_height != params.src_height {
+        args.extend([
+            "-vf".to_owned(),
+            format!("scale={}:{}", params.out_width, params.out_height),
+        ]);
+    }
+
+    args
+}
+
+/// 持有 FFmpeg 子进程、原始视频输入管道（BGRA 或 NV12）和 Annex-B 读取线程，析构时回收资源。
 pub struct H264EncoderPipe {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -279,6 +410,7 @@ pub struct H264EncoderPipe {
     reader_stop: Arc<AtomicBool>,
     params: EncoderParams,
     encoder: ResolvedEncoder,
+    input_format: InputPixelFormat,
 }
 
 impl H264EncoderPipe {
@@ -289,11 +421,22 @@ impl H264EncoderPipe {
         encoder: ResolvedEncoder,
         params: EncoderParams,
     ) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
+        Self::spawn_with_input_format(ffmpeg_path, encoder, params, InputPixelFormat::Bgra)
+    }
+
+    /// 以指定原始像素格式（BGRA 或 NV12）启动 H.264 FFmpeg 编码子进程。
+    pub fn spawn_with_input_format(
+        ffmpeg_path: &str,
+        encoder: ResolvedEncoder,
+        params: EncoderParams,
+        input_format: InputPixelFormat,
+    ) -> Result<(Self, mpsc::Receiver<Bytes>), String> {
         let args = h264_encoder_args(encoder, params.fps, params.bitrate_kbps);
         Self::spawn_pipe(
             ffmpeg_path,
             encoder,
             params,
+            input_format,
             (encoder.label().into(), args, "avi"),
             avi_h264_splitter(),
             |data| h264_is_keyframe(data),
@@ -305,47 +448,23 @@ impl H264EncoderPipe {
         ffmpeg_path: &str,
         encoder: ResolvedEncoder,
         params: EncoderParams,
+        input_format: InputPixelFormat,
         (label, args, muxer): (String, Vec<String>, &'static str),
         mut split: impl FnMut(&[u8]) -> Vec<T> + Send + 'static,
         is_keyframe: impl Fn(&T) -> bool + Send + 'static,
     ) -> Result<(Self, mpsc::Receiver<T>), String> {
-        let mut cmd = Command::new(resolve_ffmpeg_binary(ffmpeg_path));
-        let input_size = format!("{}x{}", params.src_width, params.src_height);
-        let fps_str = params.fps.to_string();
-
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-flags",
-            "low_delay",
-            // 原始输入格式已知，跳过流探测，避免 nobuffer 丢弃首帧。
-            "-nofind_stream_info",
-            "-fflags",
-            "nobuffer",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s:v",
-            &input_size,
-            "-r",
-            &fps_str,
-            "-i",
-            "pipe:0",
-            "-an",
-        ]);
-
-        if params.out_width != params.src_width || params.out_height != params.src_height {
-            cmd.args([
-                "-vf",
-                &format!("scale={}:{}", params.out_width, params.out_height),
-            ]);
+        if input_format
+            .frame_byte_len(params.src_width, params.src_height)
+            .is_none()
+        {
+            return Err(format!(
+                "无效的编码器输入尺寸或像素格式: {}x{} ({:?})",
+                params.src_width, params.src_height, input_format
+            ));
         }
+
+        let mut cmd = Command::new(resolve_ffmpeg_binary(ffmpeg_path));
+        cmd.args(build_input_ffmpeg_args(params, input_format));
 
         cmd.args(args)
             .args([
@@ -415,19 +534,29 @@ impl H264EncoderPipe {
                 reader_stop,
                 params,
                 encoder,
+                input_format,
             },
             rx,
         ))
     }
 
-    /// 将一帧紧密排列的 BGRA 数据写入 FFmpeg。字节数不符、管道已关闭或写入失败时返回错误。
-    pub fn write_frame(&mut self, bgra: &[u8]) -> Result<(), String> {
-        let expected = (self.params.src_width * self.params.src_height * 4) as usize;
-        if bgra.len() != expected {
+    /// 将一帧与当前 `input_format()` 匹配的紧密排列像素数据写入 FFmpeg。字节数不符、管道已关闭或写入失败时返回错误。
+    pub fn write_frame(&mut self, frame_bytes: &[u8]) -> Result<(), String> {
+        let expected = self
+            .input_format
+            .frame_byte_len(self.params.src_width, self.params.src_height)
+            .ok_or_else(|| {
+                format!(
+                    "无效的输入帧尺寸或像素格式: {}x{} ({:?})",
+                    self.params.src_width, self.params.src_height, self.input_format
+                )
+            })?;
+        if frame_bytes.len() != expected {
             return Err(format!(
-                "输入帧字节数不匹配: 期望 {}, 实际 {}",
+                "输入帧字节数不匹配 ({:?}): 期望 {}, 实际 {}",
+                self.input_format,
                 expected,
-                bgra.len()
+                frame_bytes.len()
             ));
         }
         let stdin = self
@@ -435,7 +564,7 @@ impl H264EncoderPipe {
             .as_mut()
             .ok_or_else(|| "编码器输入管道已关闭".to_string())?;
         stdin
-            .write_all(bgra)
+            .write_all(frame_bytes)
             .map_err(|e| format!("写入编码器帧失败: {e}"))?;
         Ok(())
     }
@@ -448,6 +577,11 @@ impl H264EncoderPipe {
     /// 返回当前编码器类型。
     pub fn encoder(&self) -> ResolvedEncoder {
         self.encoder
+    }
+
+    /// 返回当前编码管道期望的原始输入像素格式。
+    pub fn input_format(&self) -> InputPixelFormat {
+        self.input_format
     }
 }
 
@@ -629,6 +763,13 @@ impl Default for VideoEncodeProfile {
             color_depth: ColorDepth::Bit8,
         }
     }
+}
+
+/// 判断编码配置是否可直接接受 8-bit 4:2:0 NV12 输入。
+///
+/// YUV444 或 10-bit HDR10 需要完整色度/高色深源，必须使用 BGRA 输入。
+pub fn profile_supports_nv12_input(profile: VideoEncodeProfile) -> bool {
+    profile.chroma == ChromaSubsampling::Yuv420 && profile.color_depth == ColorDepth::Bit8
 }
 
 /// 选择编码器、像素格式和输出封装。软件编码器使用各自支持的平面格式。
@@ -957,7 +1098,7 @@ impl VideoEncoder {
         )
     }
 
-    /// 启动指定格式的 FFmpeg 管线。子进程开始处理首帧后发生的错误通过管道关闭通知调用者。
+    /// 启动指定格式的 FFmpeg 管线（默认 BGRA 输入）。子进程开始处理首帧后发生的错误通过管道关闭通知调用者。
     pub fn spawn_with_profile(
         ffmpeg_path: &str,
         encoder: ResolvedEncoder,
@@ -965,6 +1106,30 @@ impl VideoEncoder {
         profile: VideoEncodeProfile,
         caps: &HostCodecCapabilities,
     ) -> Result<(Self, mpsc::Receiver<EncodedAccessUnit>), String> {
+        Self::spawn_with_profile_and_input(
+            ffmpeg_path,
+            encoder,
+            params,
+            profile,
+            caps,
+            InputPixelFormat::Bgra,
+        )
+    }
+
+    /// 启动指定格式与原始输入像素格式（BGRA 或 NV12）的 FFmpeg 管线。
+    pub fn spawn_with_profile_and_input(
+        ffmpeg_path: &str,
+        encoder: ResolvedEncoder,
+        params: EncoderParams,
+        profile: VideoEncodeProfile,
+        caps: &HostCodecCapabilities,
+        input_format: InputPixelFormat,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAccessUnit>), String> {
+        if input_format == InputPixelFormat::Nv12 && !profile_supports_nv12_input(profile) {
+            return Err(format!(
+                "编码配置 {profile:?} 不支持 NV12 输入，需要 BGRA 原始帧"
+            ));
+        }
         if profile != VideoEncodeProfile::default()
             && (!caps.supported_codecs.contains(&profile.codec)
                 || (profile.chroma == ChromaSubsampling::Yuv444 && !caps.supports_yuv444)
@@ -982,6 +1147,7 @@ impl VideoEncoder {
                     ffmpeg_path,
                     encoder,
                     params,
+                    input_format,
                     args,
                     move |chunk| {
                         split(chunk)
@@ -1003,6 +1169,7 @@ impl VideoEncoder {
                     ffmpeg_path,
                     encoder,
                     params,
+                    input_format,
                     args,
                     move |chunk| {
                         avi.push_bytes(chunk)
@@ -1023,6 +1190,7 @@ impl VideoEncoder {
                     ffmpeg_path,
                     encoder,
                     params,
+                    input_format,
                     args,
                     move |chunk| splitter.push_bytes(chunk),
                     keyframe,
@@ -1032,9 +1200,14 @@ impl VideoEncoder {
         Ok((Self(pipe), units))
     }
 
-    /// 写入一帧紧密排列的 BGRA 数据。
-    pub fn write_frame(&mut self, bgra: &[u8]) -> Result<(), String> {
-        self.0.write_frame(bgra)
+    /// 写入一帧与当前 `input_format()` 匹配的紧密排列像素数据（BGRA 或 NV12）。
+    pub fn write_frame(&mut self, frame_bytes: &[u8]) -> Result<(), String> {
+        self.0.write_frame(frame_bytes)
+    }
+
+    /// 返回当前编码管道期望的原始输入像素格式。
+    pub fn input_format(&self) -> InputPixelFormat {
+        self.0.input_format()
     }
 }
 
@@ -1508,5 +1681,183 @@ mod tests {
         let mut splitter = IvfFrameSplitter::default();
         assert!(splitter.push_bytes(&[0; 32]).is_empty());
         assert!(splitter.push_bytes(&stream).is_empty());
+    }
+
+    #[test]
+    fn input_pixel_format_names_sizes_and_capture_conversion() {
+        use crate::capture::FramePixelFormat;
+
+        assert_eq!(InputPixelFormat::default(), InputPixelFormat::Bgra);
+        assert_eq!(InputPixelFormat::Bgra.ffmpeg_name(), "bgra");
+        assert_eq!(InputPixelFormat::Nv12.ffmpeg_name(), "nv12");
+        assert_eq!(
+            InputPixelFormat::from(FramePixelFormat::Bgra),
+            InputPixelFormat::Bgra
+        );
+        assert_eq!(
+            InputPixelFormat::from(FramePixelFormat::Nv12),
+            InputPixelFormat::Nv12
+        );
+
+        assert_eq!(
+            InputPixelFormat::Bgra.frame_byte_len(1920, 1080),
+            Some(1920 * 1080 * 4)
+        );
+        assert_eq!(
+            InputPixelFormat::Nv12.frame_byte_len(1920, 1080),
+            Some(1920 * 1080 * 3 / 2)
+        );
+        assert_eq!(InputPixelFormat::Bgra.frame_byte_len(0, 1080), None);
+        assert_eq!(InputPixelFormat::Nv12.frame_byte_len(1921, 1080), None);
+        assert_eq!(InputPixelFormat::Nv12.frame_byte_len(1920, 1081), None);
+    }
+
+    #[test]
+    fn profile_supports_nv12_input_only_for_8bit_yuv420() {
+        for codec in [VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1] {
+            assert!(profile_supports_nv12_input(VideoEncodeProfile {
+                codec,
+                chroma: ChromaSubsampling::Yuv420,
+                color_depth: ColorDepth::Bit8,
+            }));
+            assert!(!profile_supports_nv12_input(VideoEncodeProfile {
+                codec,
+                chroma: ChromaSubsampling::Yuv444,
+                color_depth: ColorDepth::Bit8,
+            }));
+            assert!(!profile_supports_nv12_input(VideoEncodeProfile {
+                codec,
+                chroma: ChromaSubsampling::Yuv420,
+                color_depth: ColorDepth::Bit10Hdr10,
+            }));
+            assert!(!profile_supports_nv12_input(VideoEncodeProfile {
+                codec,
+                chroma: ChromaSubsampling::Yuv444,
+                color_depth: ColorDepth::Bit10Hdr10,
+            }));
+        }
+    }
+
+    #[test]
+    fn build_input_ffmpeg_args_handles_bgra_nv12_and_gpu_prescaled_bypass() {
+        let gpu_scaled_nv12 = EncoderParams {
+            src_width: 1920,
+            src_height: 1080,
+            out_width: 1920,
+            out_height: 1080,
+            fps: 60,
+            bitrate_kbps: 6000,
+        };
+        let nv12_args = build_input_ffmpeg_args(gpu_scaled_nv12, InputPixelFormat::Nv12);
+        assert_eq!(option(&nv12_args, "-pix_fmt"), "nv12");
+        assert_eq!(option(&nv12_args, "-color_range"), "tv");
+        assert_eq!(option(&nv12_args, "-colorspace"), "bt709");
+        assert_eq!(option(&nv12_args, "-s:v"), "1920x1080");
+        assert_eq!(option(&nv12_args, "-r"), "60");
+        assert_eq!(option(&nv12_args, "-i"), "pipe:0");
+        // 颜色标记必须位于 `-i pipe:0` 之前作为输入参数
+        let color_range_pos = nv12_args.iter().position(|a| a == "-color_range").unwrap();
+        let input_pos = nv12_args.iter().position(|a| a == "-i").unwrap();
+        assert!(color_range_pos < input_pos);
+        // GPU 已缩放到目标尺寸时不得注入 `-vf scale`
+        assert!(!nv12_args.iter().any(|a| a == "-vf"));
+
+        // FFmpeg 负责缩放的 BGRA 输入
+        let ffmpeg_scaled_bgra = EncoderParams {
+            src_width: 2560,
+            src_height: 1440,
+            out_width: 1920,
+            out_height: 1080,
+            fps: 30,
+            bitrate_kbps: 4000,
+        };
+        let bgra_args = build_input_ffmpeg_args(ffmpeg_scaled_bgra, InputPixelFormat::Bgra);
+        assert_eq!(option(&bgra_args, "-pix_fmt"), "bgra");
+        assert!(!bgra_args.iter().any(|a| a == "-color_range"));
+        assert!(!bgra_args.iter().any(|a| a == "-colorspace"));
+        assert_eq!(option(&bgra_args, "-s:v"), "2560x1440");
+        assert_eq!(option(&bgra_args, "-vf"), "scale=1920:1080");
+
+        // FFmpeg 仍支持对未预缩放的 NV12 执行缩放
+        let nv12_scaled_args = build_input_ffmpeg_args(ffmpeg_scaled_bgra, InputPixelFormat::Nv12);
+        assert_eq!(option(&nv12_scaled_args, "-pix_fmt"), "nv12");
+        assert_eq!(option(&nv12_scaled_args, "-vf"), "scale=1920:1080");
+    }
+
+    #[test]
+    fn encoder_probe_candidates_respects_disabled_blacklist() {
+        assert_eq!(
+            encoder_probe_candidates(EncoderPreference::Auto, &[]),
+            vec![
+                ResolvedEncoder::Amf,
+                ResolvedEncoder::Nvenc,
+                ResolvedEncoder::Qsv,
+                ResolvedEncoder::Mf,
+                ResolvedEncoder::X264,
+            ]
+        );
+        assert_eq!(
+            encoder_probe_candidates(
+                EncoderPreference::Auto,
+                &[ResolvedEncoder::Amf, ResolvedEncoder::Mf]
+            ),
+            vec![
+                ResolvedEncoder::Nvenc,
+                ResolvedEncoder::Qsv,
+                ResolvedEncoder::X264,
+            ]
+        );
+        assert_eq!(
+            encoder_probe_candidates(EncoderPreference::Amf, &[ResolvedEncoder::Amf]),
+            vec![ResolvedEncoder::X264]
+        );
+        assert!(
+            encoder_probe_candidates(EncoderPreference::X264, &[ResolvedEncoder::X264]).is_empty()
+        );
+        assert!(
+            probe_encoder_excluding(
+                "nonexistent-ffmpeg-binary",
+                EncoderPreference::X264,
+                &[ResolvedEncoder::X264],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn spawn_with_profile_and_input_rejects_nv12_for_yuv444_and_hdr10() {
+        let params = EncoderParams {
+            src_width: 1280,
+            src_height: 720,
+            out_width: 1280,
+            out_height: 720,
+            fps: 30,
+            bitrate_kbps: 4000,
+        };
+        let caps = full_caps();
+        for profile in [
+            VideoEncodeProfile {
+                codec: VideoCodec::H264,
+                chroma: ChromaSubsampling::Yuv444,
+                color_depth: ColorDepth::Bit8,
+            },
+            VideoEncodeProfile {
+                codec: VideoCodec::H265,
+                chroma: ChromaSubsampling::Yuv420,
+                color_depth: ColorDepth::Bit10Hdr10,
+            },
+        ] {
+            let err = VideoEncoder::spawn_with_profile_and_input(
+                "nonexistent-ffmpeg-binary",
+                ResolvedEncoder::Nvenc,
+                params,
+                profile,
+                &caps,
+                InputPixelFormat::Nv12,
+            )
+            .err()
+            .expect("NV12 must be rejected for YUV444/HDR10 profiles");
+            assert!(err.contains("NV12"));
+        }
     }
 }

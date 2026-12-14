@@ -1,0 +1,75 @@
+; Telekin standalone UMDF 2 + Virtual HID Framework (VHF) virtual input driver package.
+[Version]
+Signature = "$WINDOWS NT$"
+Class = HIDClass
+ClassGuid = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider = %ProviderName%
+CatalogFile = TelekinVhid.cat
+DriverVer = 12/14/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Models,NTamd64.10.0...19041,NTarm64.10.0...19041
+
+[Models.NTamd64.10.0...19041]
+%DeviceName% = TelekinVhid_Install,ROOT\TelekinVhid
+
+[Models.NTarm64.10.0...19041]
+%DeviceName% = TelekinVhid_Install,ROOT\TelekinVhid
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+TelekinVhid.dll = 1
+
+[DestinationDirs]
+TelekinVhid_CopyFiles = 13
+
+[TelekinVhid_Install.NT]
+CopyFiles = TelekinVhid_CopyFiles
+
+[TelekinVhid_CopyFiles]
+TelekinVhid.dll
+
+[TelekinVhid_Install.NT.HW]
+AddReg = TelekinVhid_Hardware
+
+[TelekinVhid_Hardware]
+HKR,,"LowerFilters",0x00010000,"vhf"
+HKR,WUDF,DeviceGroupId,0x00000000,"TelekinVhid"
+
+[TelekinVhid_Install.NT.Services]
+AddService = WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+AddService = vhf,0x00000000,Vhf_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName = %ReflectorName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[Vhf_ServiceInstall]
+DisplayName = %VhfServiceName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\vhf.sys
+
+[TelekinVhid_Install.NT.Wdf]
+UmdfService = TelekinVhid,TelekinVhid_Service
+UmdfServiceOrder = TelekinVhid
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy = AllowNullAndUnknownFileObjects
+
+[TelekinVhid_Service]
+UmdfLibraryVersion = 2.27.0
+ServiceBinary = %13%\TelekinVhid.dll
+
+[Strings]
+ProviderName = "Telekin"
+DeviceName = "Telekin Virtual HID"
+DiskName = "Telekin Virtual HID Driver Package"
+ReflectorName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
+VhfServiceName = "Virtual HID Framework (VHF) Driver"

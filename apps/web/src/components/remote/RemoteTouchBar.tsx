@@ -3,9 +3,9 @@
 import { Hand, MousePointer2 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { MouseButtonKind } from '../../protocol/messages';
+import type { MouseButtonKind, TouchMode } from '../../protocol/messages';
 
-export type TouchMode = 'direct' | 'trackpad';
+export type { TouchMode };
 
 const STICKY_MODIFIERS = [
   { label: 'Ctrl', code: 'ControlLeft' },
@@ -64,9 +64,23 @@ export function RemoteTouchBar({
             <MousePointer2 size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
             {COPY.remote.touchModeTrackpad}
           </button>
+          <button
+            type="button"
+            className="segmented-btn"
+            data-selected={touchMode === 'immersive' ? 'true' : 'false'}
+            onClick={() => setTouchMode('immersive')}
+          >
+            {COPY.remote.mobileDock.touchModeImmersive}
+          </button>
         </div>
         <span className="field-hint" style={{ marginTop: 0 }}>
-          {touchMode === 'trackpad' ? COPY.remote.touchPadHint : COPY.remote.directTouchHint}
+          {touchMode === 'immersive'
+            ? COPY.remote.mobileDock.touchModeImmersiveDesc
+            : touchMode === 'tablet_touch'
+              ? COPY.remote.mobileDock.touchModeTabletDesc
+              : touchMode === 'trackpad'
+                ? COPY.remote.touchPadHint
+                : COPY.remote.directTouchHint}
         </span>
       </div>
 

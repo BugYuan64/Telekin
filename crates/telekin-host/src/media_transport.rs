@@ -1,5 +1,6 @@
 //! 探测 FFmpeg 编码器清单，并经 `media_raw` 发送协议定义的二进制帧分片。
 
+use std::collections::HashSet;
 use std::process::Command;
 
 use bytes::Bytes;
@@ -12,6 +13,7 @@ use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
 use crate::config::resolve_ffmpeg_binary;
+use crate::gpu_policy::EvaluatedCodecPolicy;
 
 pub const MEDIA_DC_MAX_BUFFERED_BYTES: usize = 64 * 1024;
 pub const MAX_DELTA_FRAME_AGE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -58,16 +60,61 @@ pub fn probe_codec_capabilities(ffmpeg_path: &str) -> HostCodecCapabilities {
     }
 }
 
+/// 在 FFmpeg 编码器探测结果上同时应用 GPU 编解码策略（包含编码器级与编解码器级过滤）。
+pub fn probe_codec_capabilities_with_policy(
+    ffmpeg_path: &str,
+    policy: &EvaluatedCodecPolicy,
+) -> HostCodecCapabilities {
+    match Command::new(resolve_ffmpeg_binary(ffmpeg_path))
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    {
+        Ok(output) if output.status.success() => parse_ffmpeg_encoder_capabilities_with_policy(
+            &String::from_utf8_lossy(&output.stdout),
+            policy,
+        ),
+        _ => apply_gpu_policy(&HostCodecCapabilities::default(), policy),
+    }
+}
+
+/// 将 GPU 策略应用到已探测的编解码能力上，过滤禁用编解码器与 HDR10/YUV444，并始终保留 H.264 兜底。
+pub fn apply_gpu_policy(
+    caps: &HostCodecCapabilities,
+    policy: &EvaluatedCodecPolicy,
+) -> HostCodecCapabilities {
+    let mut supported_codecs = Vec::new();
+    for &codec in &caps.supported_codecs {
+        if (codec == VideoCodec::H264 || policy.is_codec_allowed(codec))
+            && !supported_codecs.contains(&codec)
+        {
+            supported_codecs.push(codec);
+        }
+    }
+    if !supported_codecs.contains(&VideoCodec::H264) {
+        supported_codecs.insert(0, VideoCodec::H264);
+    }
+
+    HostCodecCapabilities {
+        supported_codecs,
+        supports_yuv444: caps.supports_yuv444 && !policy.disable_yuv444,
+        supports_hdr10: caps.supports_hdr10 && !policy.disable_hdr10,
+    }
+}
+
 /// 只读取视频编码器行的名称列，避免把说明里的别名识别成已安装编码器。
-pub fn parse_ffmpeg_encoder_capabilities(output: &str) -> HostCodecCapabilities {
-    let encoders: std::collections::HashSet<_> = output
+fn extract_ffmpeg_video_encoders(output: &str) -> HashSet<&str> {
+    output
         .lines()
         .filter_map(|line| {
             let mut columns = line.split_whitespace();
             let flags = columns.next()?;
             (flags.len() == 6 && flags.starts_with('V')).then_some(columns.next()?)
         })
-        .collect();
+        .collect()
+}
+
+/// 根据筛选后的 FFmpeg 视频编码器集合计算宿主机对外通告的编码能力。
+fn build_capabilities_from_encoders(encoders: &HashSet<&str>) -> HostCodecCapabilities {
     let has = |names: &[&str]| names.iter().any(|name| encoders.contains(name));
     let h264 = ["h264_amf", "h264_nvenc", "h264_qsv", "h264_mf", "libx264"];
     let hevc = ["hevc_amf", "hevc_nvenc", "hevc_qsv", "hevc_mf", "libx265"];
@@ -91,6 +138,25 @@ pub fn parse_ffmpeg_encoder_capabilities(output: &str) -> HostCodecCapabilities 
         supports_yuv444: has(&["libx264", "h264_nvenc", "libx265", "hevc_nvenc"]),
         supports_hdr10: has(&hevc) || has(&["av1_amf", "av1_nvenc", "av1_qsv", "libsvtav1"]),
     }
+}
+
+/// 只读取视频编码器行的名称列，避免把说明里的别名识别成已安装编码器。
+pub fn parse_ffmpeg_encoder_capabilities(output: &str) -> HostCodecCapabilities {
+    let encoders = extract_ffmpeg_video_encoders(output);
+    build_capabilities_from_encoders(&encoders)
+}
+
+/// 解析 FFmpeg 编码器清单并按 GPU 策略过滤被禁用的硬件编码器、编解码器及 HDR10/YUV444。
+pub fn parse_ffmpeg_encoder_capabilities_with_policy(
+    output: &str,
+    policy: &EvaluatedCodecPolicy,
+) -> HostCodecCapabilities {
+    let allowed_encoders: HashSet<&str> = extract_ffmpeg_video_encoders(output)
+        .into_iter()
+        .filter(|encoder| policy.is_hw_encoder_allowed(encoder))
+        .collect();
+    let raw = build_capabilities_from_encoders(&allowed_encoders);
+    apply_gpu_policy(&raw, policy)
 }
 
 /// 按协议发送完整的一帧。通道积压时整帧丢弃非关键帧，返回零个分片。
@@ -157,5 +223,77 @@ mod tests {
         let caps = parse_ffmpeg_encoder_capabilities("");
         assert!(caps.supported_codecs.is_empty());
         assert!(!caps.supports_yuv444 && !caps.supports_hdr10);
+    }
+
+    #[test]
+    fn apply_gpu_policy_filters_codecs_flags_and_preserves_h264_baseline() {
+        let caps = HostCodecCapabilities {
+            supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
+            supports_yuv444: true,
+            supports_hdr10: true,
+        };
+        let policy = EvaluatedCodecPolicy {
+            primary_gpu: Some("NVIDIA GeForce GTX 970".to_string()),
+            disabled_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
+            disabled_hw_encoders: Vec::new(),
+            disable_hdr10: true,
+            disable_yuv444: false,
+            notes: vec!["nvidia_maxwell_no_h265".to_string()],
+        };
+
+        let filtered = apply_gpu_policy(&caps, &policy);
+        assert_eq!(filtered.supported_codecs, vec![VideoCodec::H264]);
+        assert!(filtered.supports_yuv444);
+        assert!(!filtered.supports_hdr10);
+
+        let kepler_policy = EvaluatedCodecPolicy {
+            disable_hdr10: true,
+            disable_yuv444: true,
+            ..Default::default()
+        };
+        let kepler_caps = apply_gpu_policy(&caps, &kepler_policy);
+        assert_eq!(
+            kepler_caps.supported_codecs,
+            vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1]
+        );
+        assert!(!kepler_caps.supports_yuv444);
+        assert!(!kepler_caps.supports_hdr10);
+    }
+
+    #[test]
+    fn parse_ffmpeg_encoder_capabilities_with_policy_filters_blocked_hw_encoders() {
+        // 仅有 hevc_nvenc（无 libx265）时禁用 hevc_nvenc，应不再通告 HEVC/HDR10。
+        let nvenc_only = " V....D h264_nvenc Nvidia\n V....D hevc_nvenc Nvidia\n V....D libx264 SW";
+        let block_hevc_nvenc = EvaluatedCodecPolicy {
+            disabled_hw_encoders: vec!["hevc_nvenc".to_string()],
+            ..Default::default()
+        };
+        let caps_no_sw = parse_ffmpeg_encoder_capabilities_with_policy(nvenc_only, &block_hevc_nvenc);
+        assert_eq!(caps_no_sw.supported_codecs, vec![VideoCodec::H264]);
+        assert!(caps_no_sw.supports_yuv444);
+        assert!(!caps_no_sw.supports_hdr10);
+
+        // 若同时存在允许使用的 libx265，即使禁用 hevc_nvenc 仍保留 H265 与 HDR10。
+        let nvenc_with_x265 =
+            " V....D h264_nvenc Nvidia\n V....D hevc_nvenc Nvidia\n V....D libx265 SW";
+        let caps_with_sw =
+            parse_ffmpeg_encoder_capabilities_with_policy(nvenc_with_x265, &block_hevc_nvenc);
+        assert_eq!(
+            caps_with_sw.supported_codecs,
+            vec![VideoCodec::H264, VideoCodec::H265]
+        );
+        assert!(caps_with_sw.supports_hdr10);
+
+        // 当全部编码器均被禁用时，仍保证返回 H.264 兜底能力。
+        let hw_only = " V....D h264_nvenc Nvidia\n V....D hevc_nvenc Nvidia";
+        let block_all_nvenc = EvaluatedCodecPolicy {
+            disabled_hw_encoders: vec!["nvenc".to_string()],
+            ..Default::default()
+        };
+        let fallback_caps =
+            parse_ffmpeg_encoder_capabilities_with_policy(hw_only, &block_all_nvenc);
+        assert_eq!(fallback_caps.supported_codecs, vec![VideoCodec::H264]);
+        assert!(!fallback_caps.supports_yuv444);
+        assert!(!fallback_caps.supports_hdr10);
     }
 }

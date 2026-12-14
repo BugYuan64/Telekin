@@ -4,11 +4,11 @@
  * 职责：
  * - 提供同名文件冲突策略选择（重命名 / 覆盖 / 跳过）、多文件选择与拖放提示；
  * - 实时展示文件传输队列的进度条、已传体积、吞吐速率、状态徽章与远端保存路径；
- * - 支持取消进行中的传输及一键清理已结束的历史任务。
+ * - 支持暂停、继续、取消进行中的传输及一键清理已结束的历史任务。
  */
 
 import { useRef, type ChangeEvent, type DragEvent } from 'react';
-import { FolderUp, Trash2, Upload, X } from 'lucide-react';
+import { FolderUp, Pause, Play, Trash2, Upload, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 import type { FileConflictPolicy } from '../../protocol/messages';
@@ -20,6 +20,8 @@ export interface FileTransferDrawerProps {
   conflictPolicy: FileConflictPolicy;
   onConflictPolicyChange: (policy: FileConflictPolicy) => void;
   onSendFiles: (files: FileList | File[]) => void;
+  onPauseTransfer?: (id: string) => void;
+  onResumeTransfer?: (id: string) => void;
   onCancelTransfer: (id: string) => void;
   onClearFinished: () => void;
 }
@@ -27,6 +29,7 @@ export interface FileTransferDrawerProps {
 const STATUS_TONES: Record<FileTransferStatus, 'ok' | 'warn' | 'danger' | 'accent'> = {
   offering: 'accent',
   transferring: 'accent',
+  paused: 'warn',
   completed: 'ok',
   skipped: 'warn',
   cancelled: 'warn',
@@ -56,12 +59,14 @@ export function FileTransferDrawer({
   conflictPolicy,
   onConflictPolicyChange,
   onSendFiles,
+  onPauseTransfer,
+  onResumeTransfer,
   onCancelTransfer,
   onClearFinished,
 }: FileTransferDrawerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hasFinishedItems = items.some(
-    (item) => item.status !== 'offering' && item.status !== 'transferring',
+    (item) => item.status !== 'offering' && item.status !== 'transferring' && item.status !== 'paused',
   );
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -163,6 +168,10 @@ export function FileTransferDrawer({
           {items.map((item) => {
             const percent = computeProgressPercent(item);
             const active = item.status === 'offering' || item.status === 'transferring';
+            const canPause = item.status === 'transferring' && Boolean(onPauseTransfer);
+            const canResume = item.status === 'paused' && Boolean(onResumeTransfer);
+            const cancellable =
+              item.status === 'offering' || item.status === 'transferring' || item.status === 'paused';
             const displayName =
               item.resolvedName && item.resolvedName !== item.fileName
                 ? `${item.fileName} → ${item.resolvedName}`
@@ -215,17 +224,41 @@ export function FileTransferDrawer({
                   </div>
                 )}
 
-                {active && (
-                  <div className="agent-card-row">
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      data-testid={`file-transfer-cancel-${item.transferId}`}
-                      onClick={() => onCancelTransfer(item.transferId)}
-                    >
-                      <X size={13} aria-hidden="true" />
-                      <span>{COPY.devices.cancelAction}</span>
-                    </button>
+                {(canPause || canResume || cancellable) && (
+                  <div className="agent-card-row" style={{ gap: 8 }}>
+                    {canPause && onPauseTransfer && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        data-testid={`file-transfer-pause-${item.transferId}`}
+                        onClick={() => onPauseTransfer(item.transferId)}
+                      >
+                        <Pause size={13} aria-hidden="true" />
+                        <span>{COPY.remote.fileTransferPause}</span>
+                      </button>
+                    )}
+                    {canResume && onResumeTransfer && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        data-testid={`file-transfer-resume-${item.transferId}`}
+                        onClick={() => onResumeTransfer(item.transferId)}
+                      >
+                        <Play size={13} aria-hidden="true" />
+                        <span>{COPY.remote.fileTransferResume}</span>
+                      </button>
+                    )}
+                    {cancellable && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        data-testid={`file-transfer-cancel-${item.transferId}`}
+                        onClick={() => onCancelTransfer(item.transferId)}
+                      >
+                        <X size={13} aria-hidden="true" />
+                        <span>{COPY.devices.cancelAction}</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </li>

@@ -25,8 +25,19 @@ monitor_index = 0
 # 编码器偏好: auto | amf | nvenc | qsv | mf | x264
 encoder = "auto"
 
+# 优先启用 D3D11 GPU VideoProcessor BGRA -> NV12 硬件转换与缩放（显著降低 CPU 与内存带宽）
+prefer_gpu_nv12 = true
+
+# 可选：按 GPU 型号下发的编解码黑名单覆盖策略 JSON 文件路径
+# codec_policy_path = "C:\\ProgramData\\Telekin\\codec-policy.json"
+# 可选：手动禁用特定硬件编码器或视频编码格式（示例：["hevc_nvenc"] / ["av1"]）
+# disabled_encoders = []
+# disabled_codecs = []
+
 # 系统音频回采（WASAPI Loopback -> Opus）与双向剪贴板开关
 audio_enabled = true
+# 可选：指定 WASAPI 播放设备 ID（留空默认采集系统默认播放设备，推荐配合虚拟声卡使用）
+# audio_device_id = ""
 clipboard_enabled = true
 
 # FFmpeg 可执行路径（已加入系统 PATH 时保持默认即可）

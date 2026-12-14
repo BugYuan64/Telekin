@@ -18,10 +18,21 @@ export interface RuntimePlatformInfo {
   app_version: string;
 }
 
-/** Android WebView 通过原生接口提供设备型号和远控横屏切换。 */
+export type MobileHapticKind = 'click' | 'heavy' | 'tick';
+
+export interface AndroidDeviceTierInfo {
+  sdkInt: number;
+  isTablet: boolean;
+  maxTouchPoints: number;
+}
+
+/** Android WebView 通过原生接口提供设备型号、横屏切换、触觉反馈、音频路由与设备层级信息。 */
 export interface TelekinAndroidBridge {
   setScreenOrientation?: (mode: 'landscape' | 'portrait' | 'unspecified') => void;
   getDeviceName?: () => string;
+  performHapticFeedback?: (kind: MobileHapticKind) => void;
+  getDeviceTierInfo?: () => string;
+  setAudioCommunicationMode?: (voiceAec: boolean) => void;
 }
 
 type AndroidBridgeWindow = Window & { TelekinAndroid?: TelekinAndroidBridge };
@@ -38,6 +49,55 @@ export function getNativeAndroidDeviceName(): string | null {
   }
 }
 
+/** 读取 Android 原生设备能力信息（API 版本、平板形态与最大触点数），不可用时返回 null。 */
+export function getNativeAndroidDeviceTierInfo(): AndroidDeviceTierInfo | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = (window as AndroidBridgeWindow).TelekinAndroid?.getDeviceTierInfo?.();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AndroidDeviceTierInfo> | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      sdkInt: typeof parsed.sdkInt === 'number' && Number.isFinite(parsed.sdkInt) ? Math.trunc(parsed.sdkInt) : 0,
+      isTablet: Boolean(parsed.isTablet),
+      maxTouchPoints:
+        typeof parsed.maxTouchPoints === 'number' && Number.isFinite(parsed.maxTouchPoints)
+          ? Math.max(1, Math.trunc(parsed.maxTouchPoints))
+          : 10,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const HAPTIC_VIBRATE_MS: Record<MobileHapticKind, number> = {
+  tick: 10,
+  click: 16,
+  heavy: 28,
+};
+
+/** 触发移动端轻量触觉反馈（优先 Android 原生触觉通道，网页端降级至 Vibration API）。 */
+export function triggerMobileHaptic(kind: MobileHapticKind = 'click', enabled = true): boolean {
+  if (!enabled || typeof window === 'undefined') return false;
+  try {
+    const bridge = (window as AndroidBridgeWindow).TelekinAndroid;
+    if (bridge?.performHapticFeedback) {
+      bridge.performHapticFeedback(kind);
+      return true;
+    }
+  } catch {
+    // 原生触觉失败时回退到标准浏览器接口。
+  }
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      return Boolean(navigator.vibrate(HAPTIC_VIBRATE_MS[kind] ?? 16));
+    }
+  } catch {
+    // 忽略浏览器振动权限限制。
+  }
+  return false;
+}
+
 /** 结合运行平台、浏览器标识与指针类型识别移动或触控设备。 */
 export function isMobileOrTouchClient(platformOs?: string): boolean {
   return platformOs === 'android' || platformOs === 'ios'
@@ -47,13 +107,24 @@ export function isMobileOrTouchClient(platformOs?: string): boolean {
 
 /** 进入远控横屏，网页上尽力使用全屏和方向锁定。 */
 export async function enterRemoteLandscapeMode(): Promise<void> {
+  await setRemoteScreenOrientation('landscape');
+}
+
+/** 切换远控或副屏模式的屏幕方向锁定（支持横屏、竖屏或恢复系统默认）。 */
+export async function setRemoteScreenOrientation(
+  mode: 'landscape' | 'portrait' | 'unspecified',
+): Promise<void> {
   if (typeof window === 'undefined') return;
+  if (mode === 'unspecified') {
+    await exitRemoteLandscapeMode();
+    return;
+  }
   remoteLandscapeRequested = true;
   let nativeOrientationSet = false;
   try {
     const bridge = (window as AndroidBridgeWindow).TelekinAndroid;
     if (bridge?.setScreenOrientation) {
-      bridge.setScreenOrientation('landscape');
+      bridge.setScreenOrientation(mode);
       nativeOrientationSet = true;
     }
   } catch {
@@ -72,11 +143,26 @@ export async function enterRemoteLandscapeMode(): Promise<void> {
   }
   try {
     const orientation = typeof screen === 'undefined' ? window.screen?.orientation : screen.orientation;
-    await (orientation as LockableScreenOrientation | undefined)?.lock?.('landscape');
+    await (orientation as LockableScreenOrientation | undefined)?.lock?.(mode);
   } catch {
     // 网页容器可能不支持方向锁定。
   }
   if (!remoteLandscapeRequested) await exitRemoteLandscapeMode();
+}
+
+/** 在 Android 原生容器中切换语音防回声/媒体播放音频路由模式。 */
+export function setAndroidAudioCommunicationMode(voiceAec: boolean): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const bridge = (window as AndroidBridgeWindow).TelekinAndroid;
+    if (bridge?.setAudioCommunicationMode) {
+      bridge.setAudioCommunicationMode(voiceAec);
+      return true;
+    }
+  } catch {
+    // 网页或旧版原生容器忽略。
+  }
+  return false;
 }
 
 /** 释放远控横屏与根元素全屏，恢复系统方向和导航栏。 */

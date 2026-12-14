@@ -9,13 +9,13 @@ use telekin_protocol::{
     AgentAction, AgentActionOutcome, AgentActionRequest, AgentActionStatus, AgentErrorCode,
     AgentPoint, ControlOwnershipMode, ControlOwnershipState, EncodedObservationImage,
     HybridObservation, HybridObserveOptions, MonitorInfo, MouseButtonKind, ObservationChannelHint,
-    ObservationSnapshotMeta, ObserveMode, UiElementNode, UiTreeSnapshot, UiTreeStatus,
-    action_requires_observation, map_observation_point_to_native, recommend_observation_channel,
-    validate_agent_request, validate_point_in_bounds,
+    ObservationSnapshotMeta, ObserveMode, TouchEventPhase, TouchPoint, UiElementNode,
+    UiTreeSnapshot, UiTreeStatus, action_requires_observation, map_observation_point_to_native,
+    recommend_observation_channel, validate_agent_request, validate_point_in_bounds,
 };
 
 use crate::capture::{CapturedFrame, create_frame_source, enumerate_monitors};
-use crate::clipboard::ClipboardBridge;
+use crate::clipboard::{ClipboardBridge, ClipboardPayload};
 use crate::input::{InputBackend, InputInjector, map_web_code_to_win_key};
 use crate::observation_image::{
     compute_scaled_dimensions, encode_observation_image, populate_element_image_rects,
@@ -524,6 +524,13 @@ impl DesktopController {
         }
     }
 
+    /// 在人类持有控制权时转发多点触控帧。
+    pub fn human_touch_event(&mut self, phase: TouchEventPhase, points: &[TouchPoint]) {
+        if let Some(input) = self.human_input() {
+            input.touch_event(phase, points);
+        }
+    }
+
     /// 在人类持有控制权时转发物理按键。
     pub fn human_key_event(&mut self, code: &str, pressed: bool) {
         if let Some(input) = self.human_input() {
@@ -564,6 +571,11 @@ impl DesktopController {
         self.input.release_all();
     }
 
+    /// 返回当前键鼠注入后端标识（如 `"virtual_hid"` 或 `"send_input"`）。
+    pub fn input_backend_name(&self) -> &'static str {
+        self.input.backend_name()
+    }
+
     /// 将人类控制端的剪贴板变更交给统一的权限和回环管理。
     pub fn human_clipboard_sync(&mut self, text: &str) -> Result<bool, String> {
         if self.ownership.mode == ControlOwnershipMode::Human {
@@ -572,10 +584,29 @@ impl DesktopController {
         Ok(false)
     }
 
-    /// 轮询可同步给人类控制端的剪贴板变化，与 Agent 写入串行执行。
-    pub(crate) fn poll_human_clipboard(&self) -> Option<(u64, String)> {
+    /// 将人类控制端的富剪贴板（文本 + HTML + PNG 图片）写入主机剪贴板。
+    pub fn human_clipboard_sync_payload(
+        &mut self,
+        payload: &ClipboardPayload,
+    ) -> Result<bool, String> {
+        if self.ownership.mode == ControlOwnershipMode::Human {
+            return self.clipboard.apply_remote_payload(payload);
+        }
+        Ok(false)
+    }
+
+    /// 轮询可同步给人类控制端的纯文本剪贴板变化（保留向后兼容），与 Agent 写入串行执行。
+    pub fn poll_human_clipboard(&self) -> Option<(u64, String)> {
         if self.ownership.mode == ControlOwnershipMode::Human {
             return self.clipboard.poll_local_change();
+        }
+        None
+    }
+
+    /// 轮询可同步给人类控制端的富剪贴板变化（文本 + HTML + PNG 图片）。
+    pub(crate) fn poll_human_clipboard_payload(&self) -> Option<(u64, ClipboardPayload)> {
+        if self.ownership.mode == ControlOwnershipMode::Human {
+            return self.clipboard.poll_local_payload_change();
         }
         None
     }
@@ -1721,7 +1752,7 @@ mod tests {
         let backend = HookInput(Box::new({
             let history = history.clone();
             move |event| {
-                history.lock().unwrap().push(*event);
+                history.lock().unwrap().push(event.clone());
                 1
             }
         }));
@@ -2017,7 +2048,7 @@ mod tests {
             let history = history.clone();
             move |event| {
                 let mut history = history.lock().unwrap();
-                history.push(*event);
+                history.push(event.clone());
                 u32::from(history.len() != 3)
             }
         }));
@@ -2052,7 +2083,7 @@ mod tests {
         let backend = HookInput(Box::new({
             let history = history.clone();
             move |event| {
-                history.lock().unwrap().push(*event);
+                history.lock().unwrap().push(event.clone());
                 if *event == InputEvent::MouseButton(Left, true) {
                     signal_for_backend.request();
                 }

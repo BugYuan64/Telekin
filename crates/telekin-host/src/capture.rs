@@ -9,7 +9,7 @@
 //! - 提供内置合成动态测试画面源 (`SyntheticCapturer`)，便于无物理屏或自动化端到端联调。
 //!
 //! 通过 `windows` 调用 Win32 图形 API，并用 `telekin_protocol::MonitorInfo` 描述目标显示器。
-//! 向编码管线交付紧密排列的 BGRA 帧，帧率控制和缩放由下游处理。
+//! 向编码管线交付紧密排列的 BGRA 帧，或在 DXGI 后端启用 D3D11 VideoProcessor GPU NV12 转换与缩放。
 
 use telekin_protocol::{CursorShapeKind, MonitorInfo};
 use tracing::{info, warn};
@@ -129,11 +129,24 @@ pub fn detect_windows_cursor_state(monitor: &MonitorInfo) -> HostCursorState {
     }
 }
 
-/// 借用采集器持有的 BGRA 缓冲，避免复制整帧（全高清约 8MB）。
+/// 采集帧交付给编码管线的像素格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FramePixelFormat {
+    /// 32 位 BGRA 紧密排列（每帧 `width * height * 4` 字节）。
+    #[default]
+    Bgra,
+    /// 8-bit 4:2:0 半平面 NV12 紧密排列（Y 平面 `width * height` + 交错 UV 平面 `width * (height / 2)`，总计 `width * height * 3 / 2` 字节）。
+    Nv12,
+}
+
+/// 借用采集器持有的帧缓冲，避免复制整帧（全高清 BGRA 约 8MB，NV12 约 3MB）。
+///
+/// `bgra` 字段保留原名以兼容既有调用方，其实际像素排布由 `FrameSource::pixel_format()` 决定。
 pub enum CapturedFrameRef<'a> {
     Frame {
         width: u32,
         height: u32,
+        /// 紧密排列的像素字节切片，布局与 `source.pixel_format()` 一致（BGRA 或 NV12）。
         bgra: &'a [u8],
     },
     /// 本次等待期间没有画面变更。
@@ -196,6 +209,314 @@ fn bgra_len(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)
+}
+
+/// 计算紧密排列 8-bit 4:2:0 NV12 图像的字节数（要求宽高均为不小于 2 的偶数）。
+pub fn nv12_len(width: u32, height: u32) -> Option<usize> {
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let y_len = w.checked_mul(h)?;
+    let uv_len = w.checked_mul(h / 2)?;
+    y_len.checked_add(uv_len)
+}
+
+/// 验证 DXGI 映射的 NV12 行跨度、源偏移和目标容量，返回每行实际复制的字节数（`width as usize`）。
+pub fn validate_nv12_copy_bounds(
+    row_pitch: usize,
+    width: u32,
+    height: u32,
+    dst_len: usize,
+) -> Result<usize, String> {
+    let required_len = nv12_len(width, height)
+        .filter(|&len| len <= isize::MAX as usize)
+        .ok_or_else(|| "无效的 NV12 帧尺寸（宽高须为不小于 2 的偶数）".to_string())?;
+    if dst_len < required_len {
+        return Err("NV12 目标缓冲区不足".to_string());
+    }
+    let row_bytes = width as usize;
+    if row_pitch < row_bytes {
+        return Err("NV12 映射行跨度小于帧行宽".to_string());
+    }
+    let total_rows = (height as usize)
+        .checked_add((height as usize) / 2)
+        .ok_or_else(|| "NV12 总行数溢出".to_string())?;
+    if row_pitch
+        .checked_mul(total_rows - 1)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .is_none_or(|span| span > isize::MAX as usize)
+    {
+        return Err("NV12 映射行偏移超出地址范围".to_string());
+    }
+    Ok(row_bytes)
+}
+
+/// 从可能包含行尾填充的 NV12 源表面复制 Y 与交错 UV 平面到紧密排列的目标缓冲区 `dst`。
+///
+/// # Safety
+/// - `src_base` 必须非空，且指向至少包含 `src_pitch * (height + height / 2 - 1) + width`
+///   字节连续可读内存的有效区域（调用期间不得发生并发写入）。
+/// - `src_base` 指向的源内存区域不得与 `dst` 重叠。
+pub unsafe fn copy_nv12_planes(
+    src_base: *const u8,
+    src_pitch: usize,
+    width: u32,
+    height: u32,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let row_bytes = validate_nv12_copy_bounds(src_pitch, width, height, dst.len())?;
+    if src_base.is_null() {
+        return Err("NV12 源指针为空".to_string());
+    }
+    let h = height as usize;
+    let uv_h = h / 2;
+    let dst_base = dst.as_mut_ptr();
+    // SAFETY: `validate_nv12_copy_bounds` 已保证 `row_bytes == width`、`src_pitch >= row_bytes`、
+    // `dst.len() >= width * (h + uv_h)` 且源/目标字节跨度不超过 `isize::MAX`；
+    // 调用方契约保证 `src_base` 可读范围完整且与 `dst` 不重叠。
+    unsafe {
+        if src_pitch == row_bytes {
+            std::ptr::copy_nonoverlapping(src_base, dst_base, row_bytes * (h + uv_h));
+        } else {
+            for y in 0..h {
+                let src = src_base.add(y * src_pitch);
+                let dst_row = dst_base.add(y * row_bytes);
+                std::ptr::copy_nonoverlapping(src, dst_row, row_bytes);
+            }
+            let src_uv_base = src_base.add(h * src_pitch);
+            let dst_uv_base = dst_base.add(h * row_bytes);
+            for y in 0..uv_h {
+                let src = src_uv_base.add(y * src_pitch);
+                let dst_row = dst_uv_base.add(y * row_bytes);
+                std::ptr::copy_nonoverlapping(src, dst_row, row_bytes);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 将全范围 BGRA 像素按 BT.709 演播室范围定点公式转换为 `(Y, U, V)`。
+#[inline]
+fn bgra_to_bt709_yuv(b: u8, g: u8, r: u8) -> (u8, u8, u8) {
+    let r = i32::from(r);
+    let g = i32::from(g);
+    let b = i32::from(b);
+    let y = (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)).clamp(16, 235) as u8;
+    let u = (128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8)).clamp(16, 240) as u8;
+    let v = (128 + ((112 * r - 102 * g - 10 * b + 128) >> 8)).clamp(16, 240) as u8;
+    (y, u, v)
+}
+
+/// 将 BT.709 演播室范围 `(Y, U, V)` 近似还原为全范围 `[B, G, R]`，供 NV12 异或光标使用。
+#[cfg(any(windows, test))]
+#[inline]
+fn bt709_yuv_to_bgr(y: u8, u: u8, v: u8) -> [u8; 3] {
+    let c = i32::from(y) - 16;
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
+    let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
+    let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+    [b, g, r]
+}
+
+/// 将直通道 Alpha 的 BGRA 光标精灵混入紧密排列的 BT.709 演播室范围 NV12 帧。
+/// Y 平面逐像素混合，UV 平面按 2x2 色度块精确加权混合；尺寸无效、缓冲区过短或完全离屏时跳过。
+#[allow(clippy::too_many_arguments)]
+pub fn blend_cursor_nv12(
+    frame_nv12: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    cursor_bgra: &[u8],
+    cursor_w: u32,
+    cursor_h: u32,
+    dst_x: i32,
+    dst_y: i32,
+) {
+    let Some(frame_len) = nv12_len(frame_w, frame_h).filter(|&len| frame_nv12.len() >= len) else {
+        return;
+    };
+    if !bgra_len(cursor_w, cursor_h).is_some_and(|len| cursor_bgra.len() >= len) {
+        return;
+    }
+    let (x, y) = (i64::from(dst_x), i64::from(dst_y));
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + i64::from(cursor_w)).min(i64::from(frame_w));
+    let bottom = (y + i64::from(cursor_h)).min(i64::from(frame_h));
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    let fw = frame_w as usize;
+    let fh = frame_h as usize;
+    let cw = cursor_w as usize;
+    let (y_plane, uv_plane) = frame_nv12[..frame_len].split_at_mut(fw * fh);
+
+    for fy in top..bottom {
+        let frame_row = fy as usize * fw;
+        let cursor_row = (fy - y) as usize * cw;
+        for fx in left..right {
+            let cursor_idx = (cursor_row + (fx - x) as usize) * 4;
+            let alpha = cursor_bgra[cursor_idx + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let (src_y, _, _) = bgra_to_bt709_yuv(
+                cursor_bgra[cursor_idx],
+                cursor_bgra[cursor_idx + 1],
+                cursor_bgra[cursor_idx + 2],
+            );
+            let y_idx = frame_row + fx as usize;
+            if alpha == 255 {
+                y_plane[y_idx] = src_y;
+            } else {
+                let a = u16::from(alpha);
+                y_plane[y_idx] =
+                    ((u16::from(src_y) * a + u16::from(y_plane[y_idx]) * (255 - a) + 127) / 255)
+                        as u8;
+            }
+        }
+    }
+
+    let uv_left = (left / 2) as usize;
+    let uv_right = ((right + 1) / 2) as usize;
+    let uv_top = (top / 2) as usize;
+    let uv_bottom = ((bottom + 1) / 2) as usize;
+
+    for cy in uv_top..uv_bottom {
+        for cx in uv_left..uv_right {
+            let mut sum_a = 0u32;
+            let mut sum_u = 0u32;
+            let mut sum_v = 0u32;
+
+            for dy in 0..2 {
+                let fy = (cy * 2 + dy) as i64;
+                if fy < top || fy >= bottom {
+                    continue;
+                }
+                let cursor_row = (fy - y) as usize * cw;
+                for dx in 0..2 {
+                    let fx = (cx * 2 + dx) as i64;
+                    if fx < left || fx >= right {
+                        continue;
+                    }
+                    let cursor_idx = (cursor_row + (fx - x) as usize) * 4;
+                    let alpha = u32::from(cursor_bgra[cursor_idx + 3]);
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let (_, src_u, src_v) = bgra_to_bt709_yuv(
+                        cursor_bgra[cursor_idx],
+                        cursor_bgra[cursor_idx + 1],
+                        cursor_bgra[cursor_idx + 2],
+                    );
+                    sum_a += alpha;
+                    sum_u += alpha * u32::from(src_u);
+                    sum_v += alpha * u32::from(src_v);
+                }
+            }
+
+            if sum_a == 0 {
+                continue;
+            }
+            let uv_idx = cy * fw + cx * 2;
+            let remain = 1020 - sum_a;
+            uv_plane[uv_idx] =
+                ((sum_u + remain * u32::from(uv_plane[uv_idx]) + 510) / 1020) as u8;
+            uv_plane[uv_idx + 1] =
+                ((sum_v + remain * u32::from(uv_plane[uv_idx + 1]) + 510) / 1020) as u8;
+        }
+    }
+}
+
+/// 将黑白双底绘制恢复出的 XOR 光标像素应用到 NV12 帧的 Y 与 2x2 UV 平面。
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn apply_cursor_xor_nv12(
+    frame_nv12: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    black_bgra: &[u8],
+    white_bgra: &[u8],
+    cursor_w: u32,
+    cursor_h: u32,
+    dst_x: i32,
+    dst_y: i32,
+) {
+    let Some(frame_len) = nv12_len(frame_w, frame_h).filter(|&len| frame_nv12.len() >= len) else {
+        return;
+    };
+    if !bgra_len(cursor_w, cursor_h)
+        .is_some_and(|len| black_bgra.len() >= len && white_bgra.len() >= len)
+    {
+        return;
+    }
+    let (x, y) = (i64::from(dst_x), i64::from(dst_y));
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = (x + i64::from(cursor_w)).min(i64::from(frame_w));
+    let bottom = (y + i64::from(cursor_h)).min(i64::from(frame_h));
+    if left >= right || top >= bottom {
+        return;
+    }
+
+    let fw = frame_w as usize;
+    let fh = frame_h as usize;
+    let cw = cursor_w as usize;
+    let (y_plane, uv_plane) = frame_nv12[..frame_len].split_at_mut(fw * fh);
+
+    let uv_left = (left / 2) as usize;
+    let uv_right = ((right + 1) / 2) as usize;
+    let uv_top = (top / 2) as usize;
+    let uv_bottom = ((bottom + 1) / 2) as usize;
+
+    for cy in uv_top..uv_bottom {
+        for cx in uv_left..uv_right {
+            let uv_idx = cy * fw + cx * 2;
+            let orig_u = uv_plane[uv_idx];
+            let orig_v = uv_plane[uv_idx + 1];
+            let mut sum_u = 0u32;
+            let mut sum_v = 0u32;
+            let mut xor_count = 0u32;
+
+            for dy in 0..2 {
+                let fy = (cy * 2 + dy) as i64;
+                if fy < top || fy >= bottom {
+                    continue;
+                }
+                for dx in 0..2 {
+                    let fx = (cx * 2 + dx) as i64;
+                    if fx < left || fx >= right {
+                        continue;
+                    }
+                    let cursor_idx = ((fy - y) as usize * cw + (fx - x) as usize) * 4;
+                    let b_px = &black_bgra[cursor_idx..cursor_idx + 4];
+                    let w_px = &white_bgra[cursor_idx..cursor_idx + 4];
+                    if (0..3).any(|ch| w_px[ch] < b_px[ch]) {
+                        let y_idx = fy as usize * fw + fx as usize;
+                        let mut bgr = bt709_yuv_to_bgr(y_plane[y_idx], orig_u, orig_v);
+                        for ch in 0..3 {
+                            bgr[ch] = (bgr[ch] & (b_px[ch] ^ w_px[ch])) ^ b_px[ch];
+                        }
+                        let (ny, nu, nv) = bgra_to_bt709_yuv(bgr[0], bgr[1], bgr[2]);
+                        y_plane[y_idx] = ny;
+                        sum_u += u32::from(nu);
+                        sum_v += u32::from(nv);
+                        xor_count += 1;
+                    }
+                }
+            }
+
+            if xor_count > 0 {
+                let keep = 4 - xor_count;
+                uv_plane[uv_idx] = ((sum_u + keep * u32::from(orig_u) + 2) / 4) as u8;
+                uv_plane[uv_idx + 1] = ((sum_v + keep * u32::from(orig_v) + 2) / 4) as u8;
+            }
+        }
+    }
 }
 
 /// 验证 DXGI 映射的行跨度、源偏移和目标容量，返回每行实际复制的 BGRA 字节数。
@@ -283,6 +604,23 @@ pub trait FrameSource: Send {
     fn dimensions(&self) -> (u32, u32);
     /// 当前采集后端名称（用于日志与遥测）。
     fn backend_name(&self) -> &'static str;
+    /// 当前采集器交付的像素格式（默认 BGRA）。
+    fn pixel_format(&self) -> FramePixelFormat {
+        FramePixelFormat::Bgra
+    }
+    /// 请求采集器输出目标尺寸与像素格式（例如在 DXGI 后端启用 GPU NV12 转换与缩放）。
+    ///
+    /// 返回采集器实际将通过 `capture_frame_ref` / `repeat_last_frame_ref` 交付的
+    /// `(out_width, out_height, actual_pixel_format)`。
+    fn configure_output(
+        &mut self,
+        _target_width: u32,
+        _target_height: u32,
+        _prefer_nv12: bool,
+    ) -> (u32, u32, FramePixelFormat) {
+        let (w, h) = self.dimensions();
+        (w, h, self.pixel_format())
+    }
 }
 
 /// 在进程启动早期请求 Per-Monitor V2 DPI 感知，使 Win32 坐标对应物理像素。系统拒绝时继续启动。
@@ -487,7 +825,7 @@ impl FrameSource for SyntheticCapturer {
 mod win_capture {
     use std::cell::RefCell;
     use std::ffi::c_void;
-    use std::mem::size_of;
+    use std::mem::{ManuallyDrop, size_of};
     use std::ptr::{NonNull, copy_nonoverlapping, null_mut};
     use std::slice;
 
@@ -495,16 +833,31 @@ mod win_capture {
     use telekin_protocol::MonitorInfo;
     use tracing::{info, warn};
     use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV,
+        D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+        D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+        D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+        ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoProcessorInputView,
+        ID3D11VideoProcessorOutputView,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-        DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+        DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
         IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Graphics::Gdi::{
@@ -520,7 +873,8 @@ mod win_capture {
     use windows::core::Interface;
 
     use super::{
-        CapturedFrameRef, FramePixels, FrameSource, bgra_len, blend_cursor_bgra, cursor_rows,
+        CapturedFrameRef, FramePixelFormat, FramePixels, FrameSource, apply_cursor_xor_nv12,
+        bgra_len, blend_cursor_bgra, blend_cursor_nv12, copy_nv12_planes, cursor_rows, nv12_len,
         validate_copy_bounds,
     };
 
@@ -730,26 +1084,57 @@ mod win_capture {
             let flushed = unsafe { GdiFlush().as_bool() };
             drawn && flushed
         }
+
+        /// 用黑白两次绘制恢复直通道 Alpha 光标精灵，返回是否存在 XOR 反转像素。
+        fn capture_sprite(&mut self, cursor: &Cursor) -> Option<bool> {
+            if !self.draw_on_background(cursor, 0) {
+                return None;
+            }
+            self.black.copy_from_slice(self.dib.pixels());
+            if !self.draw_on_background(cursor, 255) {
+                return None;
+            }
+
+            let white = self.dib.pixels();
+            let black = &self.black;
+            let mut has_xor = false;
+            // 透明度来自两个背景的差值，黑底颜色已预乘，需还原后再混合。
+            for ((pixel, black), white) in self
+                .sprite
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(black.as_chunks::<4>().0)
+                .zip(white.as_chunks::<4>().0)
+            {
+                if (0..3).any(|channel| white[channel] < black[channel]) {
+                    has_xor = true;
+                    pixel[3] = 0;
+                    continue;
+                }
+                let transmission = white[0].saturating_sub(black[0]);
+                let alpha = 255 - transmission;
+                if alpha == 0 {
+                    pixel[3] = 0;
+                    continue;
+                }
+                let divisor = u16::from(alpha);
+                for channel in 0..3 {
+                    pixel[channel] =
+                        ((u16::from(black[channel]) * 255 + divisor / 2) / divisor).min(255) as u8;
+                }
+                pixel[3] = alpha;
+            }
+            Some(has_xor)
+        }
     }
 
     thread_local! {
         static CURSOR_SURFACE: RefCell<Option<CursorSurface>> = const { RefCell::new(None) };
     }
 
-    /// 用黑白背景恢复颜色与透明度，并将依赖背景的旧式 XOR 像素应用到当前桌面。
-    fn overlay_windows_cursor(
-        frame_bgra: &mut [u8],
-        width: u32,
-        height: u32,
-        monitor_left: i32,
-        monitor_top: i32,
-    ) {
-        let Some(cursor) = Cursor::visible(width, height, monitor_left, monitor_top) else {
-            return;
-        };
-        if !bgra_len(width, height).is_some_and(|len| frame_bgra.len() >= len) {
-            return;
-        }
+    /// 复用当前线程的光标 DIB，尺寸变化时重建并执行回调。
+    fn with_cursor_surface(cursor: &Cursor, f: impl FnOnce(&mut CursorSurface)) {
         CURSOR_SURFACE.with_borrow_mut(|cached| {
             if !cached
                 .as_ref()
@@ -766,41 +1151,30 @@ mod win_capture {
                     dib,
                 });
             }
-            let Some(surface) = cached.as_mut() else {
+            if let Some(surface) = cached.as_mut() {
+                f(surface);
+            }
+        });
+    }
+
+    /// 用黑白背景恢复颜色与透明度，并将依赖背景的旧式 XOR 像素应用到当前桌面。
+    fn overlay_windows_cursor(
+        frame_bgra: &mut [u8],
+        width: u32,
+        height: u32,
+        monitor_left: i32,
+        monitor_top: i32,
+    ) {
+        let Some(cursor) = Cursor::visible(width, height, monitor_left, monitor_top) else {
+            return;
+        };
+        if !bgra_len(width, height).is_some_and(|len| frame_bgra.len() >= len) {
+            return;
+        }
+        with_cursor_surface(&cursor, |surface| {
+            let Some(has_xor) = surface.capture_sprite(&cursor) else {
                 return;
             };
-            if !surface.draw_on_background(&cursor, 0) {
-                return;
-            }
-            surface.black.copy_from_slice(surface.dib.pixels());
-            if !surface.draw_on_background(&cursor, 255) {
-                return;
-            }
-
-            let white = surface.dib.pixels();
-            let black = &surface.black;
-            // 透明度来自两个背景的差值，黑底颜色已预乘，需还原后再混合。
-            for ((pixel, black), white) in surface
-                .sprite
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(black.as_chunks::<4>().0)
-                .zip(white.as_chunks::<4>().0)
-            {
-                let transmission = white[0].saturating_sub(black[0]);
-                let alpha = 255 - transmission;
-                if alpha == 0 || (0..3).any(|channel| white[channel] < black[channel]) {
-                    pixel[3] = 0;
-                    continue;
-                }
-                let divisor = u16::from(alpha);
-                for channel in 0..3 {
-                    pixel[channel] =
-                        ((u16::from(black[channel]) * 255 + divisor / 2) / divisor).min(255) as u8;
-                }
-                pixel[3] = alpha;
-            }
             blend_cursor_bgra(
                 frame_bgra,
                 width,
@@ -812,6 +1186,11 @@ mod win_capture {
                 cursor.y,
             );
 
+            if !has_xor {
+                return;
+            }
+            let white = surface.dib.pixels();
+            let black = &surface.black;
             // 黑底比白底亮的像素含 XOR 操作，用两次绘制恢复 AND 掩码与 XOR 值。
             if let Some(rows) = cursor_rows(
                 [width, height],
@@ -835,6 +1214,60 @@ mod win_capture {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    /// 在 NV12 输出帧上叠加系统光标：按 `(out_w / src_w, out_h / src_h)` 缩放坐标，并同时处理 Alpha 与 XOR 像素。
+    fn overlay_windows_cursor_nv12(
+        frame_nv12: &mut [u8],
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        monitor_left: i32,
+        monitor_top: i32,
+    ) {
+        if src_w == 0 || src_h == 0 {
+            return;
+        }
+        let Some(cursor) = Cursor::visible(src_w, src_h, monitor_left, monitor_top) else {
+            return;
+        };
+        if !nv12_len(out_w, out_h).is_some_and(|len| frame_nv12.len() >= len) {
+            return;
+        }
+        let scaled_x = ((i64::from(cursor.x) * i64::from(out_w)) / i64::from(src_w))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let scaled_y = ((i64::from(cursor.y) * i64::from(out_h)) / i64::from(src_h))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+
+        with_cursor_surface(&cursor, |surface| {
+            let Some(has_xor) = surface.capture_sprite(&cursor) else {
+                return;
+            };
+            blend_cursor_nv12(
+                frame_nv12,
+                out_w,
+                out_h,
+                &surface.sprite,
+                cursor.width,
+                cursor.height,
+                scaled_x,
+                scaled_y,
+            );
+            if has_xor {
+                apply_cursor_xor_nv12(
+                    frame_nv12,
+                    out_w,
+                    out_h,
+                    &surface.black,
+                    surface.dib.pixels(),
+                    cursor.width,
+                    cursor.height,
+                    scaled_x,
+                    scaled_y,
+                );
             }
         });
     }
@@ -899,6 +1332,407 @@ mod win_capture {
         raw_list
     }
 
+    /// 使用 D3D11 VideoProcessor 在 GPU 上完成全范围 BGRA -> BT.709 演播室范围 NV12 转换与缩放。
+    pub(super) struct GpuNv12Converter {
+        video_context: ID3D11VideoContext,
+        processor: ID3D11VideoProcessor,
+        bgra_in: ID3D11Texture2D,
+        input_view: ID3D11VideoProcessorInputView,
+        nv12_rt: ID3D11Texture2D,
+        output_view: ID3D11VideoProcessorOutputView,
+        nv12_staging: ID3D11Texture2D,
+        src_width: u32,
+        src_height: u32,
+        out_width: u32,
+        out_height: u32,
+    }
+
+    impl GpuNv12Converter {
+        pub(super) fn new(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            src_width: u32,
+            src_height: u32,
+            out_width: u32,
+            out_height: u32,
+        ) -> Result<Self, String> {
+            if src_width == 0 || src_height == 0 {
+                return Err("无效的 GPU NV12 输入尺寸".to_string());
+            }
+            if nv12_len(out_width, out_height)
+                .filter(|&len| len <= isize::MAX as usize)
+                .is_none()
+            {
+                return Err("无效的 GPU NV12 输出尺寸（宽高须为不小于 2 的偶数）".to_string());
+            }
+            let (Ok(src_w_i32), Ok(src_h_i32), Ok(out_w_i32), Ok(out_h_i32)) = (
+                i32::try_from(src_width),
+                i32::try_from(src_height),
+                i32::try_from(out_width),
+                i32::try_from(out_height),
+            ) else {
+                return Err("GPU NV12 尺寸超出 RECT 范围".to_string());
+            };
+
+            let video_device: ID3D11VideoDevice = device
+                .cast()
+                .map_err(|e| format!("查询 ID3D11VideoDevice 失败: {e}"))?;
+            let video_context: ID3D11VideoContext = context
+                .cast()
+                .map_err(|e| format!("查询 ID3D11VideoContext 失败: {e}"))?;
+
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                InputWidth: src_width,
+                InputHeight: src_height,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: 60,
+                    Denominator: 1,
+                },
+                OutputWidth: out_width,
+                OutputHeight: out_height,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+
+            let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&content_desc) }
+                .map_err(|e| format!("CreateVideoProcessorEnumerator 失败: {e}"))?;
+
+            let bgra_support = unsafe {
+                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
+            }
+            .map_err(|e| format!("检查 BGRA VideoProcessor 输入格式失败: {e}"))?;
+            if (bgra_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32) == 0 {
+                return Err("当前 D3D11 VideoProcessor 不支持 BGRA 输入".to_string());
+            }
+            let nv12_support =
+                unsafe { enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12) }
+                    .map_err(|e| format!("检查 NV12 VideoProcessor 输出格式失败: {e}"))?;
+            if (nv12_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32) == 0 {
+                return Err("当前 D3D11 VideoProcessor 不支持 NV12 输出".to_string());
+            }
+
+            let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
+                .map_err(|e| format!("CreateVideoProcessor 失败: {e}"))?;
+
+            // 预建持久 GPU BGRA 输入纹理与 VideoProcessorInputView，避免逐帧创建 COM 视图，
+            // 并规避部分 WDDM/AMD 驱动拒绝直接对 DXGI 共享纹理或 SHADER_RESOURCE 纹理建视图的问题。
+            let vpiv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let create_bgra_input = |bind_flags: u32| -> Result<(ID3D11Texture2D, ID3D11VideoProcessorInputView), String> {
+                let in_desc = D3D11_TEXTURE2D_DESC {
+                    Width: src_width,
+                    Height: src_height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind_flags,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut bgra_in: Option<ID3D11Texture2D> = None;
+                unsafe { device.CreateTexture2D(&in_desc, None, Some(&mut bgra_in)) }
+                    .map_err(|e| format!("创建 GPU BGRA 输入纹理失败: {e}"))?;
+                let bgra_in = bgra_in.ok_or_else(|| "GPU BGRA 输入纹理为空".to_string())?;
+                let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+                unsafe {
+                    video_device.CreateVideoProcessorInputView(
+                        &bgra_in,
+                        &enumerator,
+                        &vpiv_desc,
+                        Some(&mut input_view),
+                    )
+                }
+                .map_err(|e| format!("CreateVideoProcessorInputView 失败: {e}"))?;
+                let input_view =
+                    input_view.ok_or_else(|| "D3D11VideoProcessorInputView 为空".to_string())?;
+                Ok((bgra_in, input_view))
+            };
+            let (bgra_in, input_view) = create_bgra_input(D3D11_BIND_RENDER_TARGET.0 as u32)
+                .or_else(|_| create_bgra_input(0))?;
+
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: out_width,
+                Height: out_height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut nv12_rt: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&rt_desc, None, Some(&mut nv12_rt)) }
+                .map_err(|e| format!("创建 GPU NV12 RenderTarget 纹理失败: {e}"))?;
+            let nv12_rt = nv12_rt.ok_or_else(|| "GPU NV12 RenderTarget 纹理为空".to_string())?;
+
+            let vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &nv12_rt,
+                    &enumerator,
+                    &vpov_desc,
+                    Some(&mut output_view),
+                )
+            }
+            .map_err(|e| format!("CreateVideoProcessorOutputView 失败: {e}"))?;
+            let output_view =
+                output_view.ok_or_else(|| "D3D11VideoProcessorOutputView 为空".to_string())?;
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: out_width,
+                Height: out_height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut nv12_staging: Option<ID3D11Texture2D> = None;
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging)) }
+                .map_err(|e| format!("创建 NV12 Staging 纹理失败: {e}"))?;
+            let nv12_staging =
+                nv12_staging.ok_or_else(|| "NV12 Staging 纹理为空".to_string())?;
+
+            // 输入：全范围 RGB (0-255)；输出：BT.709 (bit 2) + 演播室范围 16-235 (bits 4..5 = 1)。
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: src_w_i32,
+                bottom: src_h_i32,
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: out_w_i32,
+                bottom: out_h_i32,
+            };
+
+            unsafe {
+                video_context.VideoProcessorSetStreamFrameFormat(
+                    &processor,
+                    0,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                );
+                video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+                video_context.VideoProcessorSetStreamSourceRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&src_rect),
+                );
+                video_context.VideoProcessorSetStreamDestRect(
+                    &processor,
+                    0,
+                    true,
+                    Some(&dst_rect),
+                );
+                video_context.VideoProcessorSetOutputTargetRect(
+                    &processor,
+                    true,
+                    Some(&dst_rect),
+                );
+            }
+
+            Ok(Self {
+                video_context,
+                processor,
+                bgra_in,
+                input_view,
+                nv12_rt,
+                output_view,
+                nv12_staging,
+                src_width,
+                src_height,
+                out_width,
+                out_height,
+            })
+        }
+
+        /// 将源 BGRA GPU 纹理经 VideoProcessor 转换缩放至 NV12，并读回紧密排列的 CPU 缓冲区。
+        pub(super) fn convert_to_nv12(
+            &self,
+            context: &ID3D11DeviceContext,
+            src_tex: &ID3D11Texture2D,
+            dst: &mut [u8],
+        ) -> Result<(), String> {
+            let required_len = nv12_len(self.out_width, self.out_height)
+                .ok_or_else(|| "无效的 NV12 输出尺寸".to_string())?;
+            if dst.len() < required_len {
+                return Err("NV12 目标缓冲区不足".to_string());
+            }
+
+            // 显存内零拷贝到已绑定 InputView 的持久 BGRA 纹理（对 DXGI 共享纹理同样安全）。
+            unsafe {
+                context.CopyResource(&self.bgra_in, src_tex);
+            }
+
+            // `D3D11_VIDEO_PROCESSOR_STREAM.pInputSurface` 使用 `ManuallyDrop`，
+            // Blt 返回后无论成功与否都立即释放克隆出的 COM 引用，避免泄漏。
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+                ..Default::default()
+            }];
+            let blt_result = unsafe {
+                let res = self.video_context.VideoProcessorBlt(
+                    &self.processor,
+                    &self.output_view,
+                    0,
+                    &streams,
+                );
+                ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                res
+            };
+            blt_result.map_err(|e| format!("VideoProcessorBlt 失败: {e}"))?;
+
+            unsafe {
+                context.CopyResource(&self.nv12_staging, &self.nv12_rt);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(&self.nv12_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| format!("映射 NV12 Staging 纹理失败: {e}"))?;
+                let copy_result = copy_nv12_planes(
+                    mapped.pData.cast::<u8>(),
+                    mapped.RowPitch as usize,
+                    self.out_width,
+                    self.out_height,
+                    dst,
+                );
+                // 校验或复制失败时仍须解除映射。
+                context.Unmap(&self.nv12_staging, 0);
+                copy_result
+            }
+        }
+    }
+
+    /// 创建支持 BGRA 与（优先）VideoProcessor 的 D3D11 设备，若驱动不支持 `VIDEO_SUPPORT` 则回退仅 `BGRA_SUPPORT`。
+    pub(super) fn create_d3d11_device(
+        adapter: Option<&IDXGIAdapter1>,
+        driver_type: D3D_DRIVER_TYPE,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_0];
+        let try_create = |flags| -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let res = unsafe {
+                match adapter {
+                    Some(adapter) => D3D11CreateDevice(
+                        adapter,
+                        driver_type,
+                        None,
+                        flags,
+                        Some(&feature_levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    ),
+                    None => D3D11CreateDevice(
+                        None::<&IDXGIAdapter>,
+                        driver_type,
+                        None,
+                        flags,
+                        Some(&feature_levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    ),
+                }
+            };
+            res.map_err(|e| format!("D3D11CreateDevice 失败: {e}"))?;
+            let device = device.ok_or_else(|| "D3D11Device 为空".to_string())?;
+            let context = context.ok_or_else(|| "D3D11DeviceContext 为空".to_string())?;
+            Ok((device, context))
+        };
+
+        try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            .or_else(|_| try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT))
+    }
+
+    /// 从紧密排列的 BGRA 内存创建 GPU 纹理，供静态首帧 NV12 转换及单元测试使用。
+    pub(super) fn create_bgra_texture_from_slice(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+    ) -> Result<ID3D11Texture2D, String> {
+        let expected = dxgi_frame_len(width, height)?;
+        if bgra.len() < expected {
+            return Err("BGRA 源数据长度不足".to_string());
+        }
+        let pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "BGRA 行跨度溢出".to_string())?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr().cast(),
+            SysMemPitch: pitch,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .map_err(|e| format!("创建 BGRA 输入纹理失败: {e}"))?;
+        }
+        tex.ok_or_else(|| "BGRA 输入纹理为空".to_string())
+    }
+
     /// 基于 D3D11 + DXGI Desktop Duplication 的高速桌面捕获器。
     pub struct DxgiCapturer {
         monitor: MonitorInfo,
@@ -906,6 +1740,8 @@ mod win_capture {
         context: ID3D11DeviceContext,
         duplication: Option<IDXGIOutputDuplication>,
         staging: Option<ID3D11Texture2D>,
+        nv12_converter: Option<GpuNv12Converter>,
+        preferred_output: Option<(u32, u32, bool)>,
         width: u32,
         height: u32,
         last_frame: Vec<u8>,
@@ -957,26 +1793,8 @@ mod win_capture {
             adapter: &IDXGIAdapter1,
             output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
         ) -> Result<Self, String> {
+            let (device, context) = create_d3d11_device(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN)?;
             unsafe {
-                let feature_levels = [D3D_FEATURE_LEVEL_11_0];
-                let mut device: Option<ID3D11Device> = None;
-                let mut context: Option<ID3D11DeviceContext> = None;
-                D3D11CreateDevice(
-                    adapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                )
-                .map_err(|e| format!("D3D11CreateDevice 失败: {e}"))?;
-
-                let device = device.ok_or_else(|| "D3D11Device 为空".to_string())?;
-                let context = context.ok_or_else(|| "D3D11DeviceContext 为空".to_string())?;
-
                 let output1: IDXGIOutput1 = output
                     .cast()
                     .map_err(|e| format!("转换 IDXGIOutput1 失败: {e}"))?;
@@ -997,6 +1815,8 @@ mod win_capture {
                     context,
                     duplication: Some(duplication),
                     staging: Some(staging),
+                    nv12_converter: None,
+                    preferred_output: None,
                     width,
                     height,
                     last_frame: vec![0u8; frame_len],
@@ -1008,6 +1828,15 @@ mod win_capture {
             }
         }
 
+        /// 当前 DXGI 有效输出尺寸：启用 GPU NV12 时为转换器输出尺寸，否则为桌面原生尺寸。
+        fn active_output_dimensions(&self) -> (u32, u32) {
+            if let Some(conv) = &self.nv12_converter {
+                (conv.out_width, conv.out_height)
+            } else {
+                (self.width, self.height)
+            }
+        }
+
         /// 放弃当前桌面复制接口，按需创建并复用 GDI 采集器，返回首帧或 GDI 错误。
         fn activate_gdi_fallback(
             &mut self,
@@ -1015,6 +1844,8 @@ mod win_capture {
             wait_timeout_ms: u32,
         ) -> Result<CapturedFrameRef<'_>, String> {
             self.duplication = None;
+            self.nv12_converter = None;
+            self.has_frame = false;
             let gdi = match &mut self.fallback_gdi {
                 Some(gdi) => gdi,
                 slot @ None => {
@@ -1032,13 +1863,25 @@ mod win_capture {
             }
             self.cursor_frame.resize(self.last_frame.len(), 0);
             self.cursor_frame.copy_from_slice(&self.last_frame);
-            overlay_windows_cursor(
-                &mut self.cursor_frame,
-                self.width,
-                self.height,
-                self.monitor.left,
-                self.monitor.top,
-            );
+            if let Some(conv) = &self.nv12_converter {
+                overlay_windows_cursor_nv12(
+                    &mut self.cursor_frame,
+                    self.width,
+                    self.height,
+                    conv.out_width,
+                    conv.out_height,
+                    self.monitor.left,
+                    self.monitor.top,
+                );
+            } else {
+                overlay_windows_cursor(
+                    &mut self.cursor_frame,
+                    self.width,
+                    self.height,
+                    self.monitor.left,
+                    self.monitor.top,
+                );
+            }
             &self.cursor_frame
         }
     }
@@ -1082,6 +1925,7 @@ mod win_capture {
 
     impl FrameSource for DxgiCapturer {
         /// 逐行移除 GPU 纹理的行填充，取得桌面帧后即使复制失败也会尝试归还帧。
+        /// 启用 GPU NV12 时直接通过 D3D11 VideoProcessor 完成颜色转换与缩放；失败时安全回退至 BGRA。
         /// 等待超时返回 Unchanged，其他错误触发 GDI 回退并定时重试 DXGI。
         fn capture_frame_ref(
             &mut self,
@@ -1094,10 +1938,14 @@ mod win_capture {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
             {
                 self.last_dxgi_retry = Some(Instant::now());
-                if let Ok(recovered) = Self::new(&self.monitor) {
+                if let Ok(mut recovered) = Self::new(&self.monitor) {
+                    if let Some((target_w, target_h, prefer_nv12)) = self.preferred_output {
+                        let _ = recovered.configure_output(target_w, target_h, prefer_nv12);
+                    }
                     *self = recovered;
                     info!(
                         monitor = self.monitor.index,
+                        backend = self.backend_name(),
                         "DXGI Desktop Duplication 已恢复，退出 GDI 回退模式"
                     );
                 }
@@ -1134,47 +1982,107 @@ mod win_capture {
                                 let checked_bgra_len = dxgi_frame_len(new_w, new_h)?;
                                 let new_staging =
                                     create_staging_texture(&self.device, new_w, new_h)?;
-                                let new_buf = vec![0u8; checked_bgra_len];
+                                let active_nv12_dims = self.nv12_converter.as_ref().map(|c| {
+                                    (c.src_width, c.src_height, c.out_width, c.out_height)
+                                });
                                 // 纹理和缓冲均准备成功后再提交尺寸，分配失败时下一帧仍会重试。
+                                if let Some((old_src_w, old_src_h, old_out_w, old_out_h)) =
+                                    active_nv12_dims
+                                {
+                                    let unscaled =
+                                        old_out_w == old_src_w && old_out_h == old_src_h;
+                                    let target_w = if unscaled { new_w & !1 } else { old_out_w };
+                                    let target_h = if unscaled { new_h & !1 } else { old_out_h };
+                                    match nv12_len(target_w, target_h)
+                                        .filter(|&len| len <= isize::MAX as usize)
+                                        .ok_or_else(|| {
+                                            "新桌面分辨率无法构造有效偶数 NV12 输出".to_string()
+                                        })
+                                        .and_then(|nv12_bytes| {
+                                            GpuNv12Converter::new(
+                                                &self.device,
+                                                &self.context,
+                                                new_w,
+                                                new_h,
+                                                target_w,
+                                                target_h,
+                                            )
+                                            .map(|conv| (conv, nv12_bytes))
+                                        }) {
+                                        Ok((new_conv, nv12_bytes)) => {
+                                            self.nv12_converter = Some(new_conv);
+                                            self.last_frame = vec![0u8; nv12_bytes];
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                new_w,
+                                                new_h,
+                                                "桌面分辨率变更后重建 GPU NV12 转换器失败，回退至 BGRA 采集"
+                                            );
+                                            self.nv12_converter = None;
+                                            self.last_frame = vec![0u8; checked_bgra_len];
+                                        }
+                                    }
+                                } else {
+                                    self.last_frame = vec![0u8; checked_bgra_len];
+                                }
                                 self.staging = Some(new_staging);
-                                self.last_frame = new_buf;
+                                self.cursor_frame.clear();
                                 self.width = new_w;
                                 self.height = new_h;
                             }
 
-                            let staging = self
-                                .staging
-                                .as_ref()
-                                .ok_or_else(|| "Staging 纹理缺失".to_string())?;
-                            self.context.CopyResource(staging, &tex);
+                            if let Some(err) = self.nv12_converter.as_ref().and_then(|conv| {
+                                conv.convert_to_nv12(&self.context, &tex, &mut self.last_frame)
+                                    .err()
+                            }) {
+                                warn!(
+                                    error = %err,
+                                    "D3D11 VideoProcessor NV12 转换失败，回退至 BGRA 采集"
+                                );
+                                self.nv12_converter = None;
+                                let bgra_bytes = dxgi_frame_len(self.width, self.height)?;
+                                self.last_frame = vec![0u8; bgra_bytes];
+                                self.cursor_frame.clear();
+                            }
 
-                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                            self.context
-                                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                .map_err(|e| format!("映射 Staging 纹理失败: {e}"))?;
+                            if self.nv12_converter.is_none() {
+                                let staging = self
+                                    .staging
+                                    .as_ref()
+                                    .ok_or_else(|| "Staging 纹理缺失".to_string())?;
+                                self.context.CopyResource(staging, &tex);
 
-                            let src_pitch = mapped.RowPitch as usize;
-                            let result = validate_copy_bounds(
-                                src_pitch,
-                                self.width,
-                                self.height,
-                                self.last_frame.len(),
-                            )
-                            .and_then(|row_bytes| {
-                                let src_base = mapped.pData.cast::<u8>();
-                                if src_base.is_null() {
-                                    return Err("DXGI 映射返回空指针".to_string());
-                                }
-                                for y in 0..self.height as usize {
-                                    let src = src_base.add(y * src_pitch);
-                                    let dst = self.last_frame.as_mut_ptr().add(y * row_bytes);
-                                    copy_nonoverlapping(src, dst, row_bytes);
-                                }
-                                Ok(())
-                            });
-                            // 校验失败时仍须解除映射，再由外层归还桌面复制帧。
-                            self.context.Unmap(staging, 0);
-                            result
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                self.context
+                                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                    .map_err(|e| format!("映射 Staging 纹理失败: {e}"))?;
+
+                                let src_pitch = mapped.RowPitch as usize;
+                                let result = validate_copy_bounds(
+                                    src_pitch,
+                                    self.width,
+                                    self.height,
+                                    self.last_frame.len(),
+                                )
+                                .and_then(|row_bytes| {
+                                    let src_base = mapped.pData.cast::<u8>();
+                                    if src_base.is_null() {
+                                        return Err("DXGI 映射返回空指针".to_string());
+                                    }
+                                    for y in 0..self.height as usize {
+                                        let src = src_base.add(y * src_pitch);
+                                        let dst = self.last_frame.as_mut_ptr().add(y * row_bytes);
+                                        copy_nonoverlapping(src, dst, row_bytes);
+                                    }
+                                    Ok(())
+                                });
+                                // 校验失败时仍须解除映射，再由外层归还桌面复制帧。
+                                self.context.Unmap(staging, 0);
+                                result?;
+                            }
+                            Ok(())
                         })();
 
                         let _ = duplication.ReleaseFrame();
@@ -1200,7 +2108,24 @@ mod win_capture {
                         if (width, height) != (self.width, self.height) {
                             return self.activate_gdi_fallback(embed_cursor, wait_timeout_ms);
                         }
-                        self.last_frame.copy_from_slice(bgra);
+                        if let Some(err) = self.nv12_converter.as_ref().and_then(|conv| {
+                            create_bgra_texture_from_slice(&self.device, width, height, bgra)
+                                .and_then(|tex| {
+                                    conv.convert_to_nv12(&self.context, &tex, &mut self.last_frame)
+                                })
+                                .err()
+                        }) {
+                            warn!(
+                                error = %err,
+                                "静止桌面首帧 GPU NV12 转换失败，回退至 BGRA 采集"
+                            );
+                            self.nv12_converter = None;
+                            self.last_frame.resize(bgra.len(), 0);
+                            self.last_frame.copy_from_slice(bgra);
+                            self.cursor_frame.clear();
+                        } else if self.nv12_converter.is_none() {
+                            self.last_frame.copy_from_slice(bgra);
+                        }
                     }
                     Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                         warn!("DXGI 捕获会话失效（桌面切换/锁屏），切换至 GDI BitBlt 兜底");
@@ -1212,10 +2137,11 @@ mod win_capture {
                     }
                 }
             }
+            let (out_w, out_h) = self.active_output_dimensions();
             self.has_frame = true;
             Ok(CapturedFrameRef::Frame {
-                width: self.width,
-                height: self.height,
+                width: out_w,
+                height: out_h,
                 bgra: self.pixels(embed_cursor),
             })
         }
@@ -1232,22 +2158,138 @@ mod win_capture {
             if !self.has_frame {
                 return Ok(None);
             }
-            Ok(Some((self.width, self.height, self.pixels(embed_cursor))))
+            let (out_w, out_h) = self.active_output_dimensions();
+            Ok(Some((out_w, out_h, self.pixels(embed_cursor))))
         }
 
         fn dimensions(&self) -> (u32, u32) {
             if let Some(gdi) = &self.fallback_gdi {
                 gdi.dimensions()
             } else {
-                (self.width, self.height)
+                self.active_output_dimensions()
             }
         }
 
         fn backend_name(&self) -> &'static str {
             if self.fallback_gdi.is_some() {
                 "gdi-fallback"
+            } else if self.nv12_converter.is_some() {
+                "dxgi-nv12"
             } else {
                 "dxgi-dd"
+            }
+        }
+
+        fn pixel_format(&self) -> FramePixelFormat {
+            if self.fallback_gdi.is_some() {
+                FramePixelFormat::Bgra
+            } else if self.nv12_converter.is_some() {
+                FramePixelFormat::Nv12
+            } else {
+                FramePixelFormat::Bgra
+            }
+        }
+
+        fn configure_output(
+            &mut self,
+            target_width: u32,
+            target_height: u32,
+            prefer_nv12: bool,
+        ) -> (u32, u32, FramePixelFormat) {
+            self.preferred_output = Some((target_width, target_height, prefer_nv12));
+            if self.fallback_gdi.is_some() || self.duplication.is_none() {
+                let (w, h) = self.dimensions();
+                return (w, h, FramePixelFormat::Bgra);
+            }
+            if !prefer_nv12 {
+                if self.nv12_converter.take().is_some() {
+                    if let Ok(bgra_bytes) = dxgi_frame_len(self.width, self.height) {
+                        self.last_frame = vec![0u8; bgra_bytes];
+                    }
+                    self.cursor_frame.clear();
+                    self.has_frame = false;
+                }
+                return (self.width, self.height, FramePixelFormat::Bgra);
+            }
+
+            let req_w = if target_width == 0 {
+                self.width & !1
+            } else {
+                target_width & !1
+            };
+            let req_h = if target_height == 0 {
+                self.height & !1
+            } else {
+                target_height & !1
+            };
+            let Some(nv12_bytes) = nv12_len(req_w, req_h).filter(|&len| len <= isize::MAX as usize)
+            else {
+                warn!(
+                    target_width,
+                    target_height,
+                    "请求的目标输出尺寸无法满足 NV12 偶数约束，保持 BGRA 输出"
+                );
+                if self.nv12_converter.take().is_some() {
+                    if let Ok(bgra_bytes) = dxgi_frame_len(self.width, self.height) {
+                        self.last_frame = vec![0u8; bgra_bytes];
+                    }
+                    self.cursor_frame.clear();
+                    self.has_frame = false;
+                }
+                return (self.width, self.height, FramePixelFormat::Bgra);
+            };
+
+            if let Some(existing) = &self.nv12_converter
+                && (
+                    existing.src_width,
+                    existing.src_height,
+                    existing.out_width,
+                    existing.out_height,
+                ) == (self.width, self.height, req_w, req_h)
+            {
+                return (req_w, req_h, FramePixelFormat::Nv12);
+            }
+
+            match GpuNv12Converter::new(
+                &self.device,
+                &self.context,
+                self.width,
+                self.height,
+                req_w,
+                req_h,
+            ) {
+                Ok(conv) => {
+                    self.nv12_converter = Some(conv);
+                    self.last_frame = vec![0u8; nv12_bytes];
+                    self.cursor_frame.clear();
+                    self.has_frame = false;
+                    info!(
+                        src_w = self.width,
+                        src_h = self.height,
+                        out_w = req_w,
+                        out_h = req_h,
+                        "DXGI GPU NV12 转换与缩放管线已启用"
+                    );
+                    (req_w, req_h, FramePixelFormat::Nv12)
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        src_w = self.width,
+                        src_h = self.height,
+                        out_w = req_w,
+                        out_h = req_h,
+                        "初始化 D3D11 VideoProcessor GPU NV12 管线失败，保持 BGRA 输出"
+                    );
+                    if self.nv12_converter.take().is_some() {
+                        if let Ok(bgra_bytes) = dxgi_frame_len(self.width, self.height) {
+                            self.last_frame = vec![0u8; bgra_bytes];
+                        }
+                        self.cursor_frame.clear();
+                        self.has_frame = false;
+                    }
+                    (self.width, self.height, FramePixelFormat::Bgra)
+                }
             }
         }
     }
@@ -1440,5 +2482,200 @@ mod tests {
         assert!(!monitors.is_empty());
         assert!(monitors[0].width >= 64);
         assert!(monitors[0].height >= 64);
+    }
+
+    #[test]
+    fn nv12_len_validates_even_positive_dimensions_and_overflow() {
+        assert_eq!(nv12_len(0, 0), None);
+        assert_eq!(nv12_len(0, 2), None);
+        assert_eq!(nv12_len(2, 0), None);
+        assert_eq!(nv12_len(1, 2), None);
+        assert_eq!(nv12_len(2, 1), None);
+        assert_eq!(nv12_len(3, 2), None);
+        assert_eq!(nv12_len(2, 3), None);
+        assert_eq!(nv12_len(2, 2), Some(6));
+        assert_eq!(nv12_len(4, 4), Some(24));
+        assert_eq!(nv12_len(1920, 1080), Some(1920 * 1080 * 3 / 2));
+        assert_eq!(nv12_len(u32::MAX & !1, u32::MAX & !1), None);
+    }
+
+    #[test]
+    fn validate_nv12_copy_bounds_checks_even_dims_pitch_and_capacity() {
+        assert_eq!(validate_nv12_copy_bounds(4, 4, 2, 12), Ok(4));
+        assert_eq!(validate_nv12_copy_bounds(16, 4, 2, 12), Ok(4));
+        assert_eq!(validate_nv12_copy_bounds(16, 4, 2, 20), Ok(4));
+        assert!(validate_nv12_copy_bounds(3, 4, 2, 12).is_err());
+        assert!(validate_nv12_copy_bounds(4, 4, 2, 11).is_err());
+        assert!(validate_nv12_copy_bounds(4, 3, 2, 12).is_err());
+        assert!(validate_nv12_copy_bounds(4, 4, 3, 24).is_err());
+        assert!(validate_nv12_copy_bounds(4, 0, 2, 12).is_err());
+        assert!(validate_nv12_copy_bounds(usize::MAX, 4, 2, 12).is_err());
+    }
+
+    #[test]
+    fn copy_nv12_planes_packs_padded_and_tight_surfaces_and_rejects_null() {
+        // 4x4 NV12 with row_pitch = 6 (4 Y rows + 2 UV rows = 6 rows * 6 bytes)
+        let width = 4u32;
+        let height = 4u32;
+        let pitch = 6usize;
+        let mut src = vec![0xAAu8; pitch * 6];
+        for y in 0..4usize {
+            for x in 0..4usize {
+                src[y * pitch + x] = (y * 10 + x) as u8;
+            }
+        }
+        for uv_y in 0..2usize {
+            for x in 0..4usize {
+                src[(4 + uv_y) * pitch + x] = (100 + uv_y * 10 + x) as u8;
+            }
+        }
+
+        let mut dst = vec![0u8; nv12_len(width, height).unwrap()];
+        unsafe {
+            copy_nv12_planes(src.as_ptr(), pitch, width, height, &mut dst).unwrap();
+        }
+        assert_eq!(
+            &dst[..16],
+            &[0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]
+        );
+        assert_eq!(&dst[16..], &[100, 101, 102, 103, 110, 111, 112, 113]);
+
+        // Tightly packed fast path (pitch == width)
+        let mut dst_tight = vec![0u8; dst.len()];
+        unsafe {
+            copy_nv12_planes(dst.as_ptr(), width as usize, width, height, &mut dst_tight).unwrap();
+        }
+        assert_eq!(dst_tight, dst);
+
+        // Null pointer rejected cleanly
+        let err = unsafe { copy_nv12_planes(std::ptr::null(), pitch, width, height, &mut dst) };
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn blend_cursor_nv12_composites_bt709_y_and_uv_and_clips_bounds() {
+        // 4x4 BT.709 black background: Y=16, U=128, V=128
+        let mut frame = vec![16u8; 16];
+        frame.extend_from_slice(&[128u8; 8]);
+
+        // 2x2 opaque pure green cursor (B=0, G=255, R=0, A=255) at (0, 0)
+        let green = [0u8, 255, 0, 255];
+        let cursor = [green, green, green, green].concat();
+        blend_cursor_nv12(&mut frame, 4, 4, &cursor, 2, 2, 0, 0);
+
+        let (exp_y, exp_u, exp_v) = bgra_to_bt709_yuv(0, 255, 0);
+        assert_eq!((exp_y, exp_u, exp_v), (172, 41, 26));
+        // Top-left 2x2 Y updated, remaining Y untouched
+        assert_eq!(frame[0], exp_y);
+        assert_eq!(frame[1], exp_y);
+        assert_eq!(frame[4], exp_y);
+        assert_eq!(frame[5], exp_y);
+        assert_eq!(frame[2], 16);
+        assert_eq!(frame[15], 16);
+        // Top-left UV cell updated, other 3 UV cells untouched
+        assert_eq!((frame[16], frame[17]), (exp_u, exp_v));
+        assert_eq!((frame[18], frame[19]), (128, 128));
+        assert_eq!((frame[20], frame[21]), (128, 128));
+        assert_eq!((frame[22], frame[23]), (128, 128));
+
+        // Clipped partial semi-transparent pure white pixel at bottom-right (3, 3)
+        let white_half = [255u8, 255, 255, 128];
+        let clipped_cursor = [white_half, [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]].concat();
+        blend_cursor_nv12(&mut frame, 4, 4, &clipped_cursor, 2, 2, 3, 3);
+        let (white_y, _, _) = bgra_to_bt709_yuv(255, 255, 255);
+        assert_eq!(white_y, 235);
+        let expected_blend_y = ((u16::from(white_y) * 128 + 16 * 127 + 127) / 255) as u8;
+        assert_eq!(frame[15], expected_blend_y);
+
+        // Off-screen and invalid buffer lengths are safely ignored
+        let snapshot = frame.clone();
+        blend_cursor_nv12(&mut frame, 4, 4, &cursor, 2, 2, i32::MIN, i32::MAX);
+        blend_cursor_nv12(&mut frame, 4, 4, &cursor, 2, 2, 10, 10);
+        blend_cursor_nv12(&mut frame, 4, 4, &cursor[..4], 2, 2, 0, 0);
+        blend_cursor_nv12(&mut frame, 3, 4, &cursor, 2, 2, 0, 0);
+        assert_eq!(frame, snapshot);
+    }
+
+    #[test]
+    fn apply_cursor_xor_nv12_inverts_luma_and_chroma_without_double_flip() {
+        // 2x2 BT.709 pure white frame (Y=235, U=128, V=128)
+        let mut frame = vec![235, 235, 235, 235, 128, 128];
+        // Pure monochrome XOR invert on all 4 pixels: black-bg draws white, white-bg draws black
+        let black = [[255u8, 255, 255, 255]; 4].concat();
+        let white = [[0u8, 0, 0, 255]; 4].concat();
+        apply_cursor_xor_nv12(&mut frame, 2, 2, &black, &white, 2, 2, 0, 0);
+        assert_eq!(&frame[..4], &[16, 16, 16, 16]);
+        assert!((frame[4] as i32 - 128).abs() <= 1);
+        assert!((frame[5] as i32 - 128).abs() <= 1);
+
+        // Apply again -> recovers white (proves round-trip invert without double-flip inside one call)
+        apply_cursor_xor_nv12(&mut frame, 2, 2, &black, &white, 2, 2, 0, 0);
+        assert_eq!(&frame[..4], &[235, 235, 235, 235]);
+    }
+
+    #[test]
+    fn frame_source_defaults_remain_bgra_on_synthetic_capturer() {
+        let mut cap = SyntheticCapturer::new(640, 360);
+        assert_eq!(cap.pixel_format(), FramePixelFormat::Bgra);
+        assert_eq!(
+            cap.configure_output(320, 180, true),
+            (640, 360, FramePixelFormat::Bgra)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_nv12_converter_converts_solid_bgra_texture_on_d3d11() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+
+        let Ok((device, context)) =
+            win_capture::create_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE)
+        else {
+            return;
+        };
+        let Ok(converter) =
+            win_capture::GpuNv12Converter::new(&device, &context, 64, 64, 32, 32)
+        else {
+            return;
+        };
+
+        let cases = [
+            // (name, BGRA pixel, expected BT.709 limited-range Y, U, V)
+            ("green", [0u8, 255, 0, 255], 173u8, 42u8, 26u8),
+            ("blue", [255u8, 0, 0, 255], 32u8, 240u8, 118u8),
+            ("white", [255u8, 255, 255, 255], 235u8, 128u8, 128u8),
+        ];
+
+        for (name, pixel, exp_y, exp_u, exp_v) in cases {
+            let mut src_bgra = Vec::with_capacity(64 * 64 * 4);
+            for _ in 0..(64 * 64) {
+                src_bgra.extend_from_slice(&pixel);
+            }
+            let src_tex =
+                win_capture::create_bgra_texture_from_slice(&device, 64, 64, &src_bgra)
+                    .expect("create solid BGRA D3D11 texture");
+            let mut nv12 = vec![0u8; nv12_len(32, 32).unwrap()];
+            converter
+                .convert_to_nv12(&context, &src_tex, &mut nv12)
+                .expect("GPU VideoProcessor BGRA -> NV12");
+
+            let y_plane = &nv12[..32 * 32];
+            let uv_plane = &nv12[32 * 32..];
+            let sample_y = y_plane[16 * 32 + 16];
+            let sample_u = uv_plane[8 * 32 + 16];
+            let sample_v = uv_plane[8 * 32 + 17];
+            assert!(
+                sample_y.abs_diff(exp_y) <= 4,
+                "{name}: Y={sample_y}, expected {exp_y}±4"
+            );
+            assert!(
+                sample_u.abs_diff(exp_u) <= 4,
+                "{name}: U={sample_u}, expected {exp_u}±4"
+            );
+            assert!(
+                sample_v.abs_diff(exp_v) <= 4,
+                "{name}: V={sample_v}, expected {exp_v}±4"
+            );
+        }
     }
 }

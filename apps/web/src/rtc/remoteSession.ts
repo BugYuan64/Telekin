@@ -13,6 +13,7 @@ import { MediaFrameAssembler, type AssembledMediaFrame } from '../media/MediaFra
 import {
   CONTROL_CHANNEL_LABEL,
   FILE_CHANNEL_LABEL,
+  MAX_TOUCH_POINTS,
   MEDIA_CHANNEL_LABEL,
   MEDIA_KEYFRAME_CHANNEL_LABEL,
   POINTER_CHANNEL_LABEL,
@@ -22,11 +23,13 @@ import {
   type AgentReportSnapshot,
   type AgentTaskReport,
   type BuiltinAgentTaskRequest,
+  type ClipboardSyncPayload,
   type ControlMessage,
   type ControlOwnershipState,
   type CursorShapeKind,
   type FeatureActionResult,
   type FileConflictPolicy,
+  type GamepadState,
   type HostFeatureState,
   type HostTelemetry,
   type IceServerConfig,
@@ -35,6 +38,8 @@ import {
   type RemoteCursorState,
   type SessionConsentState,
   type StreamConfig,
+  type TouchEventPhase,
+  type TouchPoint,
   type VirtualDisplayCommand,
 } from '../protocol/messages';
 
@@ -44,9 +49,47 @@ const FILE_CHANNEL_LOW_WATER_BYTES = 128 * 1024;
 const FILE_OFFER_TIMEOUT_MS = 15_000;
 const FILE_DRAIN_POLL_MS = 12;
 const FILE_PROGRESS_EMIT_INTERVAL_MS = 80;
+const TOUCH_RADIUS_MAX_PX = 200;
 const fileIdEncoder = new TextEncoder();
 
-export type FileTransferStatus = 'offering' | 'transferring' | 'completed' | 'skipped' | 'cancelled' | 'error';
+/** 清洗并裁剪多点触控帧：上限 10 点、按触点 ID 去重、归一化坐标与可选压感/半径合法化。 */
+function sanitizeTouchPoints(points: readonly TouchPoint[]): TouchPoint[] {
+  if (!Array.isArray(points) || points.length === 0) return [];
+  const seen = new Set<number>();
+  const sanitized: TouchPoint[] = [];
+  for (const point of points) {
+    if (sanitized.length >= MAX_TOUCH_POINTS) break;
+    if (!point || !Number.isFinite(point.id)) continue;
+    const id = Math.trunc(point.id) >>> 0;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const clean: TouchPoint = {
+      id,
+      x: clampNormalized(point.x),
+      y: clampNormalized(point.y),
+    };
+    if (typeof point.pressure === 'number' && Number.isFinite(point.pressure) && point.pressure > 0) {
+      clean.pressure = Math.min(1, point.pressure);
+    }
+    if (typeof point.radius_x === 'number' && Number.isFinite(point.radius_x)) {
+      clean.radius_x = Math.min(TOUCH_RADIUS_MAX_PX, Math.max(0, point.radius_x));
+    }
+    if (typeof point.radius_y === 'number' && Number.isFinite(point.radius_y)) {
+      clean.radius_y = Math.min(TOUCH_RADIUS_MAX_PX, Math.max(0, point.radius_y));
+    }
+    sanitized.push(clean);
+  }
+  return sanitized;
+}
+
+export type FileTransferStatus =
+  | 'offering'
+  | 'transferring'
+  | 'paused'
+  | 'completed'
+  | 'skipped'
+  | 'cancelled'
+  | 'error';
 
 export interface FileTransferItem {
   transferId: string;
@@ -130,6 +173,7 @@ export interface RemoteSessionCallbacks {
   onMediaStream: (stream: MediaStream) => void;
   onStats: (stats: ConnectionStats) => void;
   onClipboardFromHost: (text: string, seq: number) => void;
+  onClipboardPayloadFromHost?: (payload: ClipboardSyncPayload, seq: number) => void;
   onDataChannelReady: () => void;
   onConnectionClosed: (reason: string) => void;
   onNegotiationSlow?: (iceState: RTCIceConnectionState) => void;
@@ -173,10 +217,14 @@ export class RemoteSessionController {
   private rawMediaFrameListener: ((frame: AssembledMediaFrame) => void) | null = null;
   private consentStateListener: ((state: SessionConsentState) => void) | null = null;
   private fileTransferListener: ((items: FileTransferItem[]) => void) | null = null;
+  private gamepadRumbleListener: ((rumble: { slot: number; large_motor: number; small_motor: number }) => void) | null = null;
   private readonly fileTransfers = new Map<string, FileTransferItem>();
+  private readonly activeFileSources = new Map<string, SendableFile>();
+  private readonly activeFilePumps = new Map<string, number>();
   private readonly pendingFileOffers = new Map<string, PendingFileOffer>();
   private readonly fileDrainWaiters = new Set<() => void>();
   private fileTransferSeq = 0;
+  private filePumpSeq = 0;
   private controlRttMs: number | null = null;
   private clipboardSeq = 0;
   private disposed = false;
@@ -344,6 +392,41 @@ export class RemoteSessionController {
     });
   }
 
+  /** 通过低延迟无序指针通道发送高频多点触控移动帧（空触点列表忽略）。 */
+  public sendTouchMove(points: TouchPoint[]): void {
+    const sanitized = sanitizeTouchPoints(points);
+    if (sanitized.length === 0) return;
+    this.sendPointer({
+      type: 'touch_move',
+      seq: this.nextInputSeq(),
+      points: sanitized,
+    });
+  }
+
+  /**
+   * 发送多点触控生命周期事件：
+   * - `move` 走低延迟 `pointer` 通道；
+   * - `down` / `up` / `cancel` 走可靠有序 `control` 通道，避免触点粘连；
+   * - 仅 `up` 与 `cancel` 允许空触点数组（用于释放/取消全部触点）。
+   */
+  public sendTouchEvent(phase: TouchEventPhase, points: TouchPoint[]): boolean {
+    const sanitized = sanitizeTouchPoints(points);
+    if (phase === 'move') {
+      if (sanitized.length === 0) return false;
+      this.sendTouchMove(sanitized);
+      return this.pointerChannel.readyState === 'open' && !this.disposed;
+    }
+    if (sanitized.length === 0 && phase !== 'cancel' && phase !== 'up') {
+      return false;
+    }
+    return this.sendControl({
+      type: 'touch_event',
+      seq: this.nextInputSeq(),
+      phase,
+      points: sanitized,
+    });
+  }
+
   /** 发送标准 `KeyboardEvent.code` 按键事件。 */
   public sendKeyEvent(code: string, pressed: boolean): void {
     if (!code) return;
@@ -393,15 +476,48 @@ export class RemoteSessionController {
     if (this.lastCursorState) listener?.(this.lastCursorState);
   }
 
-  /** 推送文本至被控端 Windows 剪贴板。 */
-  public sendClipboard(text: string): boolean {
+  /** 推送富文本或图片剪贴板负载至被控端 Windows 剪贴板。 */
+  public sendClipboardPayload(payload: ClipboardSyncPayload): boolean {
     this.clipboardSeq += 1;
     return this.sendControl({
       type: 'clipboard_sync',
-      text,
+      text: payload.text,
       seq: this.clipboardSeq,
       source: 'client',
+      ...(payload.html ? { html: payload.html } : {}),
+      ...(payload.image_png_base64 ? { image_png_base64: payload.image_png_base64 } : {}),
     });
+  }
+
+  /** 推送文本至被控端 Windows 剪贴板。 */
+  public sendClipboard(text: string): boolean {
+    return this.sendClipboardPayload({ text });
+  }
+
+  /** 通知被控端挂载或卸载指定槽位的虚拟游戏手柄。 */
+  public sendGamepadConnect(slot: number, connected: boolean): boolean {
+    return this.sendControl({ type: 'gamepad_connect', slot, connected });
+  }
+
+  /** 通过低延迟指针通道发送高频游戏手柄状态帧。 */
+  public sendGamepadState(state: GamepadState): void {
+    this.sendPointer({
+      type: 'gamepad_state',
+      ...state,
+      seq: this.nextInputSeq(),
+    });
+  }
+
+  /** 注册或注销来自被控端的游戏手柄震动反馈监听器。 */
+  public setGamepadRumbleListener(
+    listener: ((rumble: { slot: number; large_motor: number; small_motor: number }) => void) | null,
+  ): void {
+    this.gamepadRumbleListener = listener;
+  }
+
+  /** 请求被控端重新枚举音频输出与虚拟声卡设备列表。 */
+  public refreshAudioDevices(): boolean {
+    return this.sendControl({ type: 'refresh_audio_devices' });
   }
 
   /** 运行时调整被控端帧率、码率、分辨率上限、显示器或音频开关。 */
@@ -530,10 +646,12 @@ export class RemoteSessionController {
       speedBps: 0,
     };
     this.fileTransfers.set(transferId, item);
+    this.activeFileSources.set(transferId, file);
     this.emitFileTransfers();
 
     if (this.disposed) {
       item.status = 'cancelled';
+      this.activeFileSources.delete(transferId);
       this.emitFileTransfers();
       return transferId;
     }
@@ -550,6 +668,7 @@ export class RemoteSessionController {
       item.status = 'error';
       item.error = '控制通道未就绪';
       item.speedBps = 0;
+      this.activeFileSources.delete(transferId);
       this.resolvePendingFileOffer(transferId, { kind: 'error', reason: item.error });
       this.emitFileTransfers();
       return transferId;
@@ -557,6 +676,7 @@ export class RemoteSessionController {
 
     const offerOutcome = await offerPromise;
     if (offerOutcome.kind !== 'accepted') {
+      this.activeFileSources.delete(transferId);
       return transferId;
     }
 
@@ -564,10 +684,34 @@ export class RemoteSessionController {
       return transferId;
     }
 
-    let offset = Math.max(0, Math.min(fileSize, offerOutcome.offset));
-    const startOffset = offset;
+    await this.pumpFileChunks(transferId, file, offerOutcome.offset);
+    return transferId;
+  }
+
+  /** 从指定字节偏移量按 32 KiB 分片背压流式推送文件内容。 */
+  private async pumpFileChunks(
+    transferId: string,
+    file: SendableFile,
+    startOffset: number,
+  ): Promise<void> {
+    const item = this.fileTransfers.get(transferId);
+    if (!item || this.disposed || item.status !== 'transferring') {
+      return;
+    }
+
+    const token = ++this.filePumpSeq;
+    this.activeFilePumps.set(transferId, token);
+
+    const fileSize = item.fileSize;
+    let offset = Math.max(0, Math.min(fileSize, Number.isFinite(startOffset) ? Math.trunc(startOffset) : 0));
+    const initialOffset = offset;
     const startedAtMs = Date.now();
     let lastEmitAtMs = 0;
+
+    const isPumpActive = () =>
+      !this.disposed &&
+      item.status === 'transferring' &&
+      this.activeFilePumps.get(transferId) === token;
 
     try {
       if (fileSize === 0) {
@@ -575,57 +719,60 @@ export class RemoteSessionController {
           item.status = 'error';
           item.error = '文件传输通道未就绪';
           item.speedBps = 0;
+          this.activeFileSources.delete(transferId);
           this.emitFileTransfers();
-          return transferId;
+          return;
         }
         this.fileChannel.send(encodeFileChunkPacket(transferId, 0, new Uint8Array(0)));
         this.emitFileTransfers();
-        return transferId;
+        return;
       }
 
       while (offset < fileSize) {
-        if (this.disposed || item.status !== 'transferring') {
-          return transferId;
+        if (!isPumpActive()) {
+          return;
         }
         if (this.fileChannel.readyState !== 'open') {
           item.status = 'error';
           item.error = '文件传输通道已关闭';
           item.speedBps = 0;
+          this.activeFileSources.delete(transferId);
           this.emitFileTransfers();
-          return transferId;
+          return;
         }
 
         while (
-          !this.disposed &&
-          item.status === 'transferring' &&
+          isPumpActive() &&
           this.fileChannel.readyState === 'open' &&
           (this.fileChannel.bufferedAmount ?? 0) > FILE_CHANNEL_HIGH_WATER_BYTES
         ) {
           await this.waitForFileChannelDrain();
         }
 
-        if (this.disposed || item.status !== 'transferring') {
-          return transferId;
+        if (!isPumpActive()) {
+          return;
         }
         if (this.fileChannel.readyState !== 'open') {
           item.status = 'error';
           item.error = '文件传输通道已关闭';
           item.speedBps = 0;
+          this.activeFileSources.delete(transferId);
           this.emitFileTransfers();
-          return transferId;
+          return;
         }
 
         const end = Math.min(fileSize, offset + FILE_CHUNK_SIZE_BYTES);
         const buffer = await file.slice(offset, end).arrayBuffer();
-        if (this.disposed || item.status !== 'transferring') {
-          return transferId;
+        if (!isPumpActive()) {
+          return;
         }
         if (this.fileChannel.readyState !== 'open') {
           item.status = 'error';
           item.error = '文件传输通道已关闭';
           item.speedBps = 0;
+          this.activeFileSources.delete(transferId);
           this.emitFileTransfers();
-          return transferId;
+          return;
         }
 
         const chunk = new Uint8Array(buffer);
@@ -633,8 +780,9 @@ export class RemoteSessionController {
           item.status = 'error';
           item.error = '读取文件分片失败';
           item.speedBps = 0;
+          this.activeFileSources.delete(transferId);
           this.emitFileTransfers();
-          return transferId;
+          return;
         }
 
         const packet = encodeFileChunkPacket(transferId, offset, chunk);
@@ -644,7 +792,7 @@ export class RemoteSessionController {
 
         const nowMs = Date.now();
         const elapsedSec = Math.max(0.05, (nowMs - startedAtMs) / 1000);
-        item.speedBps = Math.round((offset - startOffset) / elapsedSec);
+        item.speedBps = Math.round((offset - initialOffset) / elapsedSec);
 
         if (
           offset >= fileSize ||
@@ -656,15 +804,42 @@ export class RemoteSessionController {
         }
       }
     } catch (error) {
-      if (!this.disposed && item.status === 'transferring') {
+      if (isPumpActive()) {
         item.status = 'error';
         item.error = error instanceof Error ? error.message : String(error);
         item.speedBps = 0;
+        this.activeFileSources.delete(transferId);
         this.emitFileTransfers();
       }
+    } finally {
+      if (this.activeFilePumps.get(transferId) === token) {
+        this.activeFilePumps.delete(transferId);
+      }
     }
+  }
 
-    return transferId;
+  /** 暂停正在传输中的文件任务，并通知被控端保留当前已落盘字节。 */
+  public pauseFileTransfer(transferId: string): boolean {
+    if (this.disposed) return false;
+    const item = this.fileTransfers.get(transferId);
+    if (!item || item.status !== 'transferring') return false;
+    item.status = 'paused';
+    item.speedBps = 0;
+    this.activeFilePumps.delete(transferId);
+    this.flushFileDrainWaiters();
+    this.sendControl({ type: 'file_transfer_pause', transfer_id: transferId });
+    this.emitFileTransfers();
+    return true;
+  }
+
+  /** 请求恢复已暂停的文件传输，待被控端返回权威偏移量后继续分片推送。 */
+  public resumeFileTransfer(transferId: string): boolean {
+    if (this.disposed) return false;
+    const item = this.fileTransfers.get(transferId);
+    if (!item || item.status !== 'paused' || !this.activeFileSources.has(transferId)) {
+      return false;
+    }
+    return this.sendControl({ type: 'file_transfer_resume', transfer_id: transferId });
   }
 
   /** 取消进行中的文件传输并通知被控端清理临时 `.part` 文件。 */
@@ -681,6 +856,8 @@ export class RemoteSessionController {
     }
     item.status = 'cancelled';
     item.speedBps = 0;
+    this.activeFileSources.delete(transferId);
+    this.activeFilePumps.delete(transferId);
     this.resolvePendingFileOffer(transferId, { kind: 'cancelled' });
     this.flushFileDrainWaiters();
     this.sendControl({ type: 'file_transfer_cancel', transfer_id: transferId });
@@ -691,8 +868,9 @@ export class RemoteSessionController {
   public clearFinishedFileTransfers(): void {
     let removed = false;
     for (const [transferId, item] of this.fileTransfers) {
-      if (item.status !== 'offering' && item.status !== 'transferring') {
+      if (item.status !== 'offering' && item.status !== 'transferring' && item.status !== 'paused') {
         this.fileTransfers.delete(transferId);
+        this.activeFileSources.delete(transferId);
         removed = true;
       }
     }
@@ -712,11 +890,13 @@ export class RemoteSessionController {
       this.pendingFileOffers.delete(transferId);
     }
     for (const item of this.fileTransfers.values()) {
-      if (item.status === 'offering' || item.status === 'transferring') {
+      if (item.status === 'offering' || item.status === 'transferring' || item.status === 'paused') {
         item.status = 'cancelled';
         item.speedBps = 0;
       }
     }
+    this.activeFileSources.clear();
+    this.activeFilePumps.clear();
     this.flushFileDrainWaiters();
     this.cursorShapeListener = null;
     this.featureStateListener = null;
@@ -729,6 +909,7 @@ export class RemoteSessionController {
     this.lastConsentState = null;
     this.consentStateListener = null;
     this.fileTransferListener = null;
+    this.gamepadRumbleListener = null;
     this.agentOutcomeListener = null;
     this.rawMediaFrameListener = null;
     this.pc.onicecandidate = null;
@@ -896,6 +1077,14 @@ export class RemoteSessionController {
       try {
         const msg = JSON.parse(event.data) as ControlMessage;
         if (msg.type === 'clipboard_sync' && msg.source === 'host') {
+          this.callbacks.onClipboardPayloadFromHost?.(
+            {
+              text: msg.text,
+              html: msg.html,
+              image_png_base64: msg.image_png_base64,
+            },
+            msg.seq,
+          );
           this.callbacks.onClipboardFromHost(msg.text, msg.seq);
         } else if (msg.type === 'host_telemetry') {
           this.lastHostTelemetry = {
@@ -944,14 +1133,35 @@ export class RemoteSessionController {
           this.consentStateListener?.(state);
         } else if (msg.type === 'file_transfer_accept') {
           const item = this.fileTransfers.get(msg.transfer_id);
+          const wasPaused = item?.status === 'paused';
+          const hadPendingOffer = this.pendingFileOffers.has(msg.transfer_id);
           if (item && item.status !== 'cancelled' && item.status !== 'completed' && item.status !== 'skipped' && item.status !== 'error') {
-            item.resolvedName = msg.resolved_name;
-            item.receiveDir = msg.receive_dir;
+            if (msg.resolved_name) item.resolvedName = msg.resolved_name;
+            if (msg.receive_dir) item.receiveDir = msg.receive_dir;
             item.bytesSent = Math.max(0, Math.min(item.fileSize, msg.offset));
             item.status = 'transferring';
             this.emitFileTransfers();
           }
           this.resolvePendingFileOffer(msg.transfer_id, { kind: 'accepted', offset: msg.offset });
+          if (wasPaused && !hadPendingOffer) {
+            this.handleFileResume(msg.transfer_id, msg.offset);
+          }
+        } else if (msg.type === 'file_transfer_paused') {
+          const item = this.fileTransfers.get(msg.transfer_id);
+          if (
+            item &&
+            item.status !== 'completed' &&
+            item.status !== 'skipped' &&
+            item.status !== 'cancelled' &&
+            item.status !== 'error'
+          ) {
+            item.bytesSent = Math.max(0, Math.min(item.fileSize, msg.offset));
+            item.status = 'paused';
+            item.speedBps = 0;
+            this.activeFilePumps.delete(msg.transfer_id);
+            this.flushFileDrainWaiters();
+            this.emitFileTransfers();
+          }
         } else if (msg.type === 'file_transfer_complete') {
           const item = this.fileTransfers.get(msg.transfer_id);
           if (item && item.status !== 'cancelled') {
@@ -961,6 +1171,8 @@ export class RemoteSessionController {
             item.speedBps = 0;
             this.emitFileTransfers();
           }
+          this.activeFileSources.delete(msg.transfer_id);
+          this.activeFilePumps.delete(msg.transfer_id);
           this.resolvePendingFileOffer(msg.transfer_id, { kind: 'completed', skipped: Boolean(msg.skipped) });
         } else if (msg.type === 'file_transfer_error') {
           const item = this.fileTransfers.get(msg.transfer_id);
@@ -970,16 +1182,26 @@ export class RemoteSessionController {
             item.speedBps = 0;
             this.emitFileTransfers();
           }
+          this.activeFileSources.delete(msg.transfer_id);
+          this.activeFilePumps.delete(msg.transfer_id);
           this.resolvePendingFileOffer(msg.transfer_id, { kind: 'error', reason: msg.reason });
         } else if (msg.type === 'file_transfer_cancel') {
           const item = this.fileTransfers.get(msg.transfer_id);
-          if (item && (item.status === 'offering' || item.status === 'transferring')) {
+          if (item && (item.status === 'offering' || item.status === 'transferring' || item.status === 'paused')) {
             item.status = 'cancelled';
             item.speedBps = 0;
             this.emitFileTransfers();
           }
+          this.activeFileSources.delete(msg.transfer_id);
+          this.activeFilePumps.delete(msg.transfer_id);
           this.resolvePendingFileOffer(msg.transfer_id, { kind: 'cancelled' });
           this.flushFileDrainWaiters();
+        } else if (msg.type === 'gamepad_rumble') {
+          this.gamepadRumbleListener?.({
+            slot: msg.slot,
+            large_motor: msg.large_motor,
+            small_motor: msg.small_motor,
+          });
         } else if (msg.type === 'pong_control') {
           this.controlRttMs = Math.max(0, Date.now() - msg.ts_ms);
         }
@@ -1021,10 +1243,17 @@ export class RemoteSessionController {
     this.fileTransferListener?.(this.snapshotFileTransfers());
   }
 
+  private handleFileResume(transferId: string, offset: number): void {
+    const file = this.activeFileSources.get(transferId);
+    if (!file) return;
+    void this.pumpFileChunks(transferId, file, offset);
+  }
+
   private awaitFileOffer(transferId: string): Promise<FileOfferOutcome> {
     return new Promise<FileOfferOutcome>((resolve) => {
       const timer = globalThis.setTimeout(() => {
         this.pendingFileOffers.delete(transferId);
+        this.activeFileSources.delete(transferId);
         const item = this.fileTransfers.get(transferId);
         if (item && item.status === 'offering') {
           item.status = 'error';

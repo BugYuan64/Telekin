@@ -3,7 +3,7 @@
 //! 职责：
 //! - 编解码 `file_transfer` DataChannel 的二进制分片帧：`[u16 LE id_len][id_utf8][u64 LE offset][payload]`；
 //! - 净化远端传入的文件名（防御路径穿越、控制字符与 Windows 保留设备名）；
-//! - 管理临时 `.telekin.part` 写入、冲突策略（重命名 / 覆盖 / 跳过）、完成时原子落盘及断连自动清理。
+//! - 管理临时 `.telekin.part` 写入、暂停/断点续传、冲突策略（重命名 / 覆盖 / 跳过）、完成时原子落盘及断连自动清理。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -196,6 +196,7 @@ struct ActiveTransfer {
     expected_size: u64,
     bytes_written: u64,
     policy: FileConflictPolicy,
+    paused: bool,
 }
 
 /// 单个远程会话内的文件传输接收器。
@@ -300,6 +301,7 @@ impl FileTransferReceiver {
                 expected_size: file_size,
                 bytes_written: 0,
                 policy,
+                paused: false,
             },
         );
 
@@ -311,6 +313,7 @@ impl FileTransferReceiver {
     }
 
     /// 写入一个文件分片；当累计字节数达到目标大小时原子落盘并返回最终路径与总字节数。
+    /// 若该任务当前处于暂停状态，直接返回 `Ok(None)` 忽略在途分片而不取消任务，等待恢复后从权威偏移续传。
     pub fn write_chunk(
         &mut self,
         transfer_id: &str,
@@ -320,6 +323,10 @@ impl FileTransferReceiver {
         let Some(transfer) = self.active.get_mut(transfer_id) else {
             return Err(format!("找不到进行中的文件传输任务 {transfer_id}"));
         };
+
+        if transfer.paused {
+            return Ok(None);
+        }
 
         if offset != transfer.bytes_written {
             let expected = transfer.bytes_written;
@@ -366,6 +373,45 @@ impl FileTransferReceiver {
         }
 
         Ok(None)
+    }
+
+    /// 暂停指定传输任务：刷新临时文件到磁盘，保留 `.telekin.part`，并返回权威已写偏移。
+    pub fn pause(&mut self, transfer_id: &str) -> Result<u64, String> {
+        let Some(transfer) = self.active.get_mut(transfer_id) else {
+            return Err(format!("找不到进行中的文件传输任务 {transfer_id}"));
+        };
+        transfer
+            .file
+            .flush()
+            .map_err(|err| format!("刷新临时文件失败: {err}"))?;
+        transfer.paused = true;
+        Ok(transfer.bytes_written)
+    }
+
+    /// 恢复已暂停的传输任务，返回控制端应继续发送分片的权威起始字节偏移。
+    pub fn resume(&mut self, transfer_id: &str) -> Result<u64, String> {
+        let Some(transfer) = self.active.get_mut(transfer_id) else {
+            return Err(format!("找不到进行中的文件传输任务 {transfer_id}"));
+        };
+        transfer.paused = false;
+        Ok(transfer.bytes_written)
+    }
+
+    /// 查询指定传输任务当前是否处于暂停状态。
+    pub fn is_paused(&self, transfer_id: &str) -> bool {
+        self.active
+            .get(transfer_id)
+            .is_some_and(|transfer| transfer.paused)
+    }
+
+    /// 返回指定进行中任务解析后的目标文件名，供断点恢复回执保持展示名称一致。
+    pub fn resolved_file_name(&self, transfer_id: &str) -> Option<String> {
+        self.active.get(transfer_id).and_then(|transfer| {
+            transfer
+                .final_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
     }
 
     /// 取消指定传输任务并关闭删除其 `.telekin.part` 临时文件。
@@ -668,6 +714,93 @@ mod tests {
 
         // Drop must clean up incomplete .part file.
         assert!(!dir.join("dropped.bin.telekin.part").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receiver_supports_pause_resume_and_ignores_inflight_chunks_while_paused() {
+        let dir = unique_temp_dir("pause-resume");
+        {
+            let mut receiver = FileTransferReceiver::new(Some(dir.clone()));
+
+            let full = b"alpha-beta-gamma";
+            let offer = receiver
+                .begin_offer(
+                    "p1".into(),
+                    "resume.txt",
+                    full.len() as u64,
+                    FileConflictPolicy::Rename,
+                )
+                .unwrap();
+            assert!(matches!(offer, FileOfferResult::Accepted { offset: 0, .. }));
+            assert!(!receiver.is_paused("p1"));
+
+            // 1. 写入首个分片。
+            assert_eq!(receiver.write_chunk("p1", 0, b"alpha-").unwrap(), None);
+            let part_path = dir.join("resume.txt.telekin.part");
+            assert!(part_path.exists());
+
+            // 2. 暂停应刷新文件、保留 .telekin.part 并返回权威已写偏移。
+            assert_eq!(receiver.pause("p1").unwrap(), 6);
+            assert!(receiver.is_paused("p1"));
+            assert!(part_path.exists());
+            assert_eq!(fs::read(&part_path).unwrap(), b"alpha-");
+            // 重复暂停保持幂等。
+            assert_eq!(receiver.pause("p1").unwrap(), 6);
+
+            // 3. 暂停期间到达的在途分片（无论偏移匹配还是偏后）均应被安全忽略且不取消任务。
+            assert_eq!(receiver.write_chunk("p1", 6, b"beta-").unwrap(), None);
+            assert_eq!(receiver.write_chunk("p1", 11, b"gamma").unwrap(), None);
+            assert!(receiver.is_paused("p1"));
+            assert!(part_path.exists());
+            assert_eq!(fs::read(&part_path).unwrap(), b"alpha-");
+
+            // 4. 恢复后返回精确续传偏移并可完成剩余分片与原子落盘。
+            assert_eq!(receiver.resume("p1").unwrap(), 6);
+            assert!(!receiver.is_paused("p1"));
+            assert_eq!(receiver.write_chunk("p1", 6, b"beta-").unwrap(), None);
+            let (saved_path, total) = receiver
+                .write_chunk("p1", 11, b"gamma")
+                .unwrap()
+                .expect("transfer completes after resume");
+            assert_eq!(total, full.len() as u64);
+            assert_eq!(PathBuf::from(&saved_path), dir.join("resume.txt"));
+            assert_eq!(fs::read(dir.join("resume.txt")).unwrap(), full);
+            assert!(!part_path.exists());
+
+            // 5. 不存在或已完成的任务调用 pause/resume 返回 Err，is_paused 返回 false。
+            assert!(receiver.pause("p1").is_err());
+            assert!(receiver.resume("p1").is_err());
+            assert!(!receiver.is_paused("p1"));
+            assert!(receiver.pause("missing").is_err());
+            assert!(receiver.resume("missing").is_err());
+            assert!(!receiver.is_paused("missing"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_on_paused_transfer_removes_part_file() {
+        let dir = unique_temp_dir("cancel-paused");
+        {
+            let mut receiver = FileTransferReceiver::new(Some(dir.clone()));
+
+            let _ = receiver
+                .begin_offer("p2".into(), "paused_cancel.bin", 64, FileConflictPolicy::Rename)
+                .unwrap();
+            assert_eq!(receiver.write_chunk("p2", 0, b"1234").unwrap(), None);
+            assert_eq!(receiver.pause("p2").unwrap(), 4);
+            assert!(receiver.is_paused("p2"));
+
+            let part_path = dir.join("paused_cancel.bin.telekin.part");
+            assert!(part_path.exists());
+
+            receiver.cancel("p2");
+            assert!(!receiver.is_paused("p2"));
+            assert!(!part_path.exists());
+            assert!(!dir.join("paused_cancel.bin").exists());
+            assert!(receiver.resume("p2").is_err());
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

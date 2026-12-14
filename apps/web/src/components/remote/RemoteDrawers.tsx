@@ -1,11 +1,15 @@
 /** Presents the remote clipboard, stream settings, file transfer, and shortcuts using viewport state and actions. */
 
-import { useState, type FormEventHandler, type KeyboardEvent } from 'react';
-import { ChevronLeft, ChevronRight, Copy, RotateCcw, Send } from 'lucide-react';
+import { useRef, useState, type ClipboardEvent, type FormEventHandler, type KeyboardEvent } from 'react';
+import { ChevronLeft, ChevronRight, Copy, ImagePlus, RefreshCw, RotateCcw, Send } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
+import { getUnsupportedProfileReason, type ClientMediaCapabilities } from '../../media/MediaCodecProbe';
 import {
+  MAX_GAMEPAD_SLOTS,
   MAX_VIRTUAL_MONITORS,
+  type AudioDeviceInfo,
+  type AudioProcessingMode,
   type ChromaSubsampling,
   type ColorDepth,
   type FeatureActionResult,
@@ -13,13 +17,21 @@ import {
   type LocalShortcutAction,
   type LocalShortcutBinding,
   type MouseMode,
+  type OsKeyMapMode,
   type PrivilegeLevel,
   type RemoteInputPreferences,
+  type SecondScreenOrientation,
   type VideoCodec,
   type VirtualDisplayCommand,
 } from '../../protocol/messages';
 
 import { FileTransferDrawer, type FileTransferDrawerProps } from './FileTransferDrawer';
+import type { NamedRemoteShortcut } from './MobileMacros';
+import { NamedShortcutsSection } from './NamedShortcutsSection';
+import {
+  mergeRecommendedQualityPatch,
+  validateQualityProfileCompatibility,
+} from './QualitySemantics';
 import { RemoteAgentDrawer, type RemoteAgentDrawerProps } from './RemoteAgentDrawer';
 import {
   DEFAULT_LOCAL_SHORTCUTS,
@@ -112,6 +124,28 @@ const MODIFIER_ONLY_CODES = new Set([
 export type DisplayModePreset = keyof typeof DISPLAY_MODES;
 type FeatureNotice = Pick<FeatureActionResult, 'ok' | 'message'>;
 
+function formatCapturePixelFormat(format: string): string {
+  const normalized = format.toLowerCase();
+  if (normalized === 'nv12_gpu') return COPY.remote.captureFormatNv12Gpu;
+  if (normalized === 'bgra' || normalized === 'dxgi_bgra') return COPY.remote.captureFormatBgra;
+  if (normalized === 'gdi') return COPY.remote.captureFormatGdi;
+  return format;
+}
+
+function getCaptureFormatTone(format: string): 'ok' | 'warn' | undefined {
+  const normalized = format.toLowerCase();
+  if (normalized === 'nv12_gpu') return 'ok';
+  if (normalized === 'gdi') return 'warn';
+  return undefined;
+}
+
+function formatInputBackend(backend: string): string {
+  const normalized = backend.toLowerCase();
+  if (normalized === 'virtual_hid') return COPY.remote.inputBackendVhid;
+  if (normalized === 'send_input' || normalized === 'win32_send_input') return COPY.remote.inputBackendSendInput;
+  return backend;
+}
+
 export interface ClipboardDrawerProps {
   remoteClipboardNotice: string | null;
   clipboardStatus: string | null;
@@ -120,6 +154,11 @@ export interface ClipboardDrawerProps {
   handlePushClipboard: () => void;
   handleCopyLocal: () => void;
   handleReadLocalAndPush: () => void;
+  clipboardHtml?: string | null;
+  clipboardImageDataUrl?: string | null;
+  onPickClipboardImage?: (file: File) => void;
+  onCopyImageLocal?: () => void;
+  onPasteRichClipboard?: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
 }
 
 export interface QualityDrawerProps {
@@ -143,6 +182,7 @@ export interface QualityDrawerProps {
   setChroma: (chroma: ChromaSubsampling) => void;
   colorDepth: ColorDepth;
   setColorDepth: (colorDepth: ColorDepth) => void;
+  clientMediaCaps?: ClientMediaCapabilities | null;
   virtualDisplayDriver?: string | null;
   virtualMonitorCount?: number;
   maxVirtualMonitors?: number;
@@ -158,6 +198,35 @@ export interface QualityDrawerProps {
   inputPrefs: RemoteInputPreferences;
   onInputPrefChange: <K extends keyof RemoteInputPreferences>(key: K, value: RemoteInputPreferences[K]) => void;
   handleApplyQuality: FormEventHandler<HTMLFormElement>;
+  capturePixelFormat?: string | null;
+  inputBackend?: string | null;
+  gpuAdapter?: string | null;
+  codecPolicyNotes?: readonly string[];
+  audioDevices?: readonly AudioDeviceInfo[];
+  activeAudioDeviceId?: string | null;
+  onSelectAudioDevice?: (deviceId: string) => void;
+  onRefreshAudioDevices?: () => void;
+  audioProcessingMode?: AudioProcessingMode;
+  onAudioProcessingModeChange?: (mode: AudioProcessingMode) => void;
+  hostAudioMuted?: boolean;
+  onHostAudioMuteChange?: (muted: boolean) => void;
+  outputAudioDevices?: ReadonlyArray<{ deviceId: string; label: string }>;
+  outputSinkId?: string;
+  onOutputSinkChange?: (sinkId: string) => void;
+  supportsGamepad?: boolean;
+  maxGamepads?: number;
+  gamepadDriver?: string | null;
+  gamepadEnabled?: boolean;
+  onGamepadEnabledChange?: (enabled: boolean) => void;
+  gamepadDeadzone?: number;
+  onGamepadDeadzoneChange?: (deadzone: number) => void;
+  gamepadRumbleEnabled?: boolean;
+  onGamepadRumbleChange?: (enabled: boolean) => void;
+  connectedGamepadCount?: number;
+  secondScreenActive?: boolean;
+  secondScreenOrientation?: SecondScreenOrientation;
+  onSecondScreenOrientationChange?: (orientation: SecondScreenOrientation) => void;
+  onToggleSecondScreen?: () => void;
 }
 
 export interface ShortcutsDrawerProps {
@@ -178,6 +247,13 @@ export interface ShortcutsDrawerProps {
   onLocalShortcutsChange?: (bindings: LocalShortcutBinding[]) => void;
   onResetLocalShortcuts?: () => void;
   defaultTab?: 'remote' | 'local';
+  namedShortcuts?: readonly NamedRemoteShortcut[];
+  runningMacroName?: string | null;
+  onTriggerNamedShortcut?: (item: NamedRemoteShortcut) => void;
+  onStopMacro?: () => void;
+  onUpsertNamedShortcut?: (draft: NamedRemoteShortcut) => { ok: true } | { ok: false; error: string };
+  onDeleteNamedShortcut?: (id: string) => void;
+  onRestoreNamedShortcuts?: () => void;
 }
 
 export interface RemoteDrawersProps {
@@ -213,14 +289,40 @@ export function RemoteDrawers({ activeDrawer, clipboard, quality, shortcuts, fil
   );
 }
 
-/** Displays the shared clipboard draft and local clipboard actions. */
+/** Displays the shared clipboard draft, rich format badges, image preview, and local clipboard actions. */
 function ClipboardDrawer({
-  remoteClipboardNotice, clipboardStatus, clipboardDraft, setClipboardDraft,
-  handlePushClipboard, handleCopyLocal, handleReadLocalAndPush,
+  remoteClipboardNotice,
+  clipboardStatus,
+  clipboardDraft,
+  setClipboardDraft,
+  handlePushClipboard,
+  handleCopyLocal,
+  handleReadLocalAndPush,
+  clipboardHtml = null,
+  clipboardImageDataUrl = null,
+  onPickClipboardImage,
+  onCopyImageLocal,
+  onPasteRichClipboard,
 }: ClipboardDrawerProps) {
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+
   return (
     <>
       <h2 className="card-title">{COPY.remote.clipboardTitle}</h2>
+      {(clipboardHtml || clipboardImageDataUrl) && (
+        <div className="stage3-badges-row" data-testid="clipboard-rich-badges">
+          {clipboardHtml && (
+            <span className="pill" data-tone="accent" data-testid="clipboard-html-badge">
+              {COPY.remote.clipboardRichBadge}
+            </span>
+          )}
+          {clipboardImageDataUrl && (
+            <span className="pill" data-tone="ok" data-testid="clipboard-image-badge">
+              {COPY.remote.clipboardImageBadge}
+            </span>
+          )}
+        </div>
+      )}
       {remoteClipboardNotice && (
         <div className="alert-banner" data-tone="ok">
           <span>{remoteClipboardNotice}</span>
@@ -231,13 +333,39 @@ function ClipboardDrawer({
           {clipboardStatus}
         </div>
       )}
+      {clipboardImageDataUrl && (
+        <div className="clipboard-image-preview" data-testid="clipboard-image-preview">
+          <img
+            src={clipboardImageDataUrl}
+            alt={COPY.remote.clipboardImageBadge}
+            className="clipboard-image-thumb"
+          />
+          {onCopyImageLocal && (
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onCopyImageLocal}
+                data-testid="clipboard-copy-image-btn"
+              >
+                <Copy size={14} aria-hidden="true" />
+                <span>{COPY.remote.clipboardCopyImage}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <textarea
         className="textarea"
         value={clipboardDraft}
         onChange={(e) => setClipboardDraft(e.target.value)}
+        onPaste={onPasteRichClipboard}
         placeholder={COPY.remote.clipboardPlaceholder}
         data-testid="clipboard-textarea"
       />
+      <p className="field-hint" style={{ marginTop: 0 }}>
+        {COPY.remote.clipboardRichHint}
+      </p>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
         <button
           type="button"
@@ -255,6 +383,31 @@ function ClipboardDrawer({
         <button type="button" className="btn btn-sm" onClick={handleReadLocalAndPush}>
           <span>{COPY.remote.clipboardReadLocal}</span>
         </button>
+        {onPickClipboardImage && (
+          <>
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: 'none' }}
+              data-testid="clipboard-image-input"
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0];
+                e.currentTarget.value = '';
+                if (file) onPickClipboardImage(file);
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => imageInputRef.current?.click()}
+              data-testid="clipboard-pick-image-btn"
+            >
+              <ImagePlus size={14} aria-hidden="true" />
+              <span>{COPY.remote.clipboardPickImage}</span>
+            </button>
+          </>
+        )}
       </div>
     </>
   );
@@ -282,6 +435,7 @@ function QualityDrawer({
   setChroma,
   colorDepth,
   setColorDepth,
+  clientMediaCaps = null,
   virtualDisplayDriver,
   virtualMonitorCount = 0,
   maxVirtualMonitors = MAX_VIRTUAL_MONITORS,
@@ -297,12 +451,77 @@ function QualityDrawer({
   inputPrefs,
   onInputPrefChange,
   handleApplyQuality,
+  capturePixelFormat = null,
+  inputBackend = null,
+  gpuAdapter = null,
+  codecPolicyNotes,
+  audioDevices = [],
+  activeAudioDeviceId = null,
+  onSelectAudioDevice,
+  onRefreshAudioDevices,
+  audioProcessingMode = 'raw_stereo',
+  onAudioProcessingModeChange,
+  hostAudioMuted = false,
+  onHostAudioMuteChange,
+  outputAudioDevices,
+  outputSinkId = '',
+  onOutputSinkChange,
+  supportsGamepad = false,
+  maxGamepads = MAX_GAMEPAD_SLOTS,
+  gamepadDriver = null,
+  gamepadEnabled = false,
+  onGamepadEnabledChange,
+  gamepadDeadzone = 0.08,
+  onGamepadDeadzoneChange,
+  gamepadRumbleEnabled = true,
+  onGamepadRumbleChange,
+  connectedGamepadCount = 0,
+  secondScreenActive = false,
+  secondScreenOrientation = 'landscape',
+  onSecondScreenOrientationChange,
+  onToggleSecondScreen,
 }: QualityDrawerProps) {
+  const [qualitySection, setQualitySection] = useState<'all' | 'video' | 'display' | 'audio' | 'input'>('all');
+  const showVideo = qualitySection === 'all' || qualitySection === 'video';
+  const showDisplay = qualitySection === 'all' || qualitySection === 'display';
+  const showAudio = qualitySection === 'all' || qualitySection === 'audio';
+  const showInput = qualitySection === 'all' || qualitySection === 'input';
+
   const monitorCount = host?.monitors.length ?? 1;
   const isSoleScreen = monitorCount <= 1;
   const virtualLimitReached = virtualMonitorCount >= maxVirtualMonitors;
   const createVirtualDisabled = !virtualDisplayDriver || virtualLimitReached;
   const removeVirtualDisabled = !virtualDisplayDriver || isSoleScreen;
+  const unsupportedCodecReason = clientMediaCaps
+    ? getUnsupportedProfileReason(clientMediaCaps, codec, chroma, colorDepth)
+    : null;
+  const qualityCompatIssues = validateQualityProfileCompatibility({
+    codec,
+    chroma,
+    colorDepth,
+    bitrateKbps,
+    maxWidth,
+    fps,
+  });
+  const handleApplyRecommendedCompat = () => {
+    const fixed = mergeRecommendedQualityPatch(
+      { codec, chroma, colorDepth, bitrateKbps, maxWidth, fps },
+      qualityCompatIssues,
+    );
+    setCodec(fixed.codec);
+    setChroma(fixed.chroma);
+    setColorDepth(fixed.colorDepth);
+    setBitrateKbps(fixed.bitrateKbps);
+    setMaxWidth(fixed.maxWidth);
+    setFps(fixed.fps);
+  };
+  const showHostPipeline = Boolean(
+    gpuAdapter || capturePixelFormat || inputBackend || (codecPolicyNotes && codecPolicyNotes.length > 0),
+  );
+  const showOutputSink = Boolean(outputAudioDevices && outputAudioDevices.length > 0 && onOutputSinkChange);
+  const showAudioSettings = Boolean(
+    onSelectAudioDevice || onAudioProcessingModeChange || onHostAudioMuteChange || showOutputSink,
+  );
 
   const stepMonitor = (delta: -1 | 1) => {
     if (delta < 0 && onPrevMonitor) {
@@ -322,6 +541,32 @@ function QualityDrawer({
   return (
     <form className="form-stack" onSubmit={handleApplyQuality}>
       <h2 className="card-title">{COPY.remote.qualityTitle}</h2>
+      <div className="segmented quality-section-nav" role="tablist" aria-label={COPY.remote.qualityTitle} data-testid="quality-section-nav">
+        {(
+          [
+            ['all', COPY.remote.qualityNavAll],
+            ['video', COPY.remote.qualityNavVideo],
+            ['display', COPY.remote.qualityNavDisplay],
+            ['audio', COPY.remote.qualityNavAudio],
+            ['input', COPY.remote.qualityNavInput],
+          ] as const
+        ).map(([sectionId, label]) => (
+          <button
+            key={sectionId}
+            type="button"
+            role="tab"
+            className="segmented-btn"
+            aria-selected={qualitySection === sectionId}
+            data-selected={qualitySection === sectionId}
+            data-testid={`quality-nav-${sectionId}`}
+            onClick={() => setQualitySection(sectionId)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {showVideo && (
+        <>
       <div>
         <label className="field-label" htmlFor="q-fps">
           {COPY.remote.fpsLabel}: {fps} FPS
@@ -374,8 +619,10 @@ function QualityDrawer({
           <option value={0}>{COPY.remote.resolutionNative}</option>
         </select>
       </div>
+        </>
+      )}
 
-      {host && host.monitors.length > 0 && (
+      {showDisplay && host && host.monitors.length > 0 && (
         <div>
           <label className="field-label" htmlFor="q-monitor">
             {COPY.remote.monitorLabel}
@@ -417,6 +664,7 @@ function QualityDrawer({
         </div>
       )}
 
+      {showAudio && (
       <div>
         <label className="field-label" htmlFor="q-volume">
           {COPY.remote.volumeLabel}: {Math.round(audioVolume * 100)}%
@@ -432,7 +680,9 @@ function QualityDrawer({
           style={{ width: '100%' }}
         />
       </div>
+      )}
 
+      {showVideo && (
       <section className="stage3-section">
         <h3 className="card-title">{COPY.remote.codecSectionTitle}</h3>
         <div className="stage3-badges-row">
@@ -477,12 +727,164 @@ function QualityDrawer({
             <option value="bit10_hdr10">{COPY.remote.colorDepth10Hdr}</option>
           </select>
         </label>
+        {unsupportedCodecReason && (
+          <div className="alert-banner" data-tone="warn" role="status" data-testid="codec-capability-gate-notice">
+            <span>{unsupportedCodecReason}</span>
+          </div>
+        )}
+        {qualityCompatIssues.length > 0 && (
+          <div className="alert-banner quality-compat-notice" data-tone={qualityCompatIssues.some((i) => i.severity === 'warn') ? 'warn' : 'accent'} role="status" data-testid="quality-compat-notice">
+            <div className="quality-compat-list">
+              {qualityCompatIssues.map((issue) => (
+                <div key={issue.id}>{issue.message}</div>
+              ))}
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                data-testid="quality-compat-fix-btn"
+                onClick={handleApplyRecommendedCompat}
+              >
+                {COPY.remote.qualityCompatApplyRecommended}
+              </button>
+            </div>
+          </div>
+        )}
       </section>
+      )}
 
+      {(showVideo || showDisplay) && (
       <button type="submit" className="btn btn-primary btn-sm">
         {COPY.remote.applyQuality}
       </button>
+      )}
 
+      {showVideo && showHostPipeline && (
+        <section className="stage3-section" data-testid="host-pipeline-section">
+          <h3 className="card-title">{COPY.remote.hostPipelineSectionTitle}</h3>
+          <div className="stage3-badges-row">
+            {gpuAdapter && (
+              <span className="pill" data-testid="gpu-adapter-pill">
+                {COPY.remote.gpuAdapterPrefix}{gpuAdapter}
+              </span>
+            )}
+            {capturePixelFormat && (
+              <span
+                className="pill"
+                data-tone={getCaptureFormatTone(capturePixelFormat)}
+                data-testid="capture-format-pill"
+              >
+                {COPY.remote.captureFormatPrefix}{formatCapturePixelFormat(capturePixelFormat)}
+              </span>
+            )}
+            {inputBackend && (
+              <span
+                className="pill"
+                data-tone={inputBackend.toLowerCase() === 'virtual_hid' ? 'ok' : undefined}
+                data-testid="input-backend-pill"
+              >
+                {COPY.remote.inputBackendPrefix}{formatInputBackend(inputBackend)}
+              </span>
+            )}
+          </div>
+          {codecPolicyNotes && codecPolicyNotes.length > 0 && (
+            <ul className="gpu-policy-note-list" data-testid="gpu-codec-policy-notes">
+              {codecPolicyNotes.map((note, idx) => (
+                <li key={`${idx}-${note}`}>{note}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+
+      {showAudio && showAudioSettings && (
+        <section className="stage3-section" data-testid="audio-settings-section">
+          <h3 className="card-title">{COPY.remote.audioSectionTitle}</h3>
+          {onSelectAudioDevice && (
+            <div>
+              <label className="field-label" htmlFor="q-audio-device">
+                {COPY.remote.audioDeviceLabel}
+              </label>
+              <div className="audio-device-row">
+                <select
+                  id="q-audio-device"
+                  className="select"
+                  data-testid="audio-device-select"
+                  value={activeAudioDeviceId ?? ''}
+                  onChange={(e) => onSelectAudioDevice(e.currentTarget.value)}
+                >
+                  <option value="">{COPY.remote.audioDeviceDefault}</option>
+                  {audioDevices.map((device) => (
+                    <option key={device.id} value={device.id}>
+                      {device.name}
+                      {device.is_virtual ? ` ${COPY.remote.audioDeviceVirtualTag}` : ''}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon"
+                  data-testid="audio-device-refresh-btn"
+                  title={COPY.remote.audioDeviceRefresh}
+                  aria-label={COPY.remote.audioDeviceRefresh}
+                  disabled={!onRefreshAudioDevices}
+                  onClick={() => onRefreshAudioDevices?.()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+          {onAudioProcessingModeChange && (
+            <label>
+              <span className="field-label">{COPY.remote.audioProcessingLabel}</span>
+              <select
+                className="select"
+                data-testid="audio-processing-select"
+                value={audioProcessingMode}
+                onChange={(e) => onAudioProcessingModeChange(e.currentTarget.value as AudioProcessingMode)}
+              >
+                <option value="raw_stereo">{COPY.remote.audioModeRawStereo}</option>
+                <option value="voice_aec">{COPY.remote.audioModeVoiceAec}</option>
+                <option value="night_normalize">{COPY.remote.audioModeNightNormalize}</option>
+              </select>
+            </label>
+          )}
+          {onHostAudioMuteChange && (
+            <label className="input-prefs-toggle">
+              <input
+                type="checkbox"
+                checked={hostAudioMuted}
+                data-testid="host-audio-mute-toggle"
+                onChange={(e) => onHostAudioMuteChange(e.currentTarget.checked)}
+              />
+              <span className="input-prefs-toggle-body">
+                <span>{COPY.remote.audioHostMuteToggle}</span>
+                <span className="input-prefs-desc">{COPY.remote.audioHostMuteHint}</span>
+              </span>
+            </label>
+          )}
+          {showOutputSink && outputAudioDevices && onOutputSinkChange && (
+            <label>
+              <span className="field-label">{COPY.remote.audioOutputSinkLabel}</span>
+              <select
+                className="select"
+                data-testid="audio-output-sink-select"
+                value={outputSinkId}
+                onChange={(e) => onOutputSinkChange(e.currentTarget.value)}
+              >
+                <option value="">{COPY.remote.audioOutputSinkDefault}</option>
+                {outputAudioDevices.map((device) => (
+                  <option key={device.deviceId} value={device.deviceId}>
+                    {device.label || device.deviceId}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </section>
+      )}
+
+      {showDisplay && (
       <section className="stage3-section">
         <h3 className="card-title">{COPY.remote.virtualDisplayTitle}</h3>
         <div className="stage3-badges-row">
@@ -592,7 +994,105 @@ function QualityDrawer({
           </p>
         )}
       </section>
+      )}
 
+      {showDisplay && onToggleSecondScreen && (
+        <section className="stage3-section" data-testid="second-screen-section">
+          <h3 className="card-title">{COPY.remote.secondScreenTitle}</h3>
+          {secondScreenActive && (
+            <div className="stage3-badges-row">
+              <span className="pill" data-tone="ok" data-testid="second-screen-active-badge">
+                {COPY.remote.secondScreenActiveBadge}
+              </span>
+            </div>
+          )}
+          <p className="field-hint" style={{ marginTop: 0 }}>
+            {COPY.remote.secondScreenDesc}
+          </p>
+          <label>
+            <span className="field-label">{COPY.remote.secondScreenOrientationLabel}</span>
+            <select
+              className="select"
+              data-testid="second-screen-orientation-select"
+              value={secondScreenOrientation}
+              onChange={(e) => onSecondScreenOrientationChange?.(e.currentTarget.value as SecondScreenOrientation)}
+            >
+              <option value="landscape">{COPY.remote.secondScreenLandscape}</option>
+              <option value="portrait">{COPY.remote.secondScreenPortrait}</option>
+            </select>
+          </label>
+          <div className="remote-toolbar-group">
+            <button
+              type="button"
+              className={`btn btn-sm${secondScreenActive ? ' btn-danger' : ' btn-primary'}`}
+              aria-pressed={secondScreenActive}
+              data-testid="second-screen-toggle-btn"
+              onClick={onToggleSecondScreen}
+            >
+              {secondScreenActive ? COPY.remote.secondScreenExit : COPY.remote.secondScreenEnter}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {showInput && onGamepadEnabledChange && (
+        <section className="stage3-section" data-testid="gamepad-settings-section">
+          <h3 className="card-title">{COPY.remote.gamepadSectionTitle}</h3>
+          <div className="stage3-badges-row">
+            <span
+              className="pill"
+              data-tone={supportsGamepad ? 'ok' : 'warn'}
+              data-testid="gamepad-driver-status"
+            >
+              {supportsGamepad
+                ? COPY.remote.gamepadDriverReady(gamepadDriver || 'ViGEmBus', maxGamepads)
+                : COPY.remote.gamepadDriverMissing}
+            </span>
+            <span className="pill" data-testid="gamepad-connected-count">
+              {COPY.remote.gamepadConnectedCount(connectedGamepadCount)}
+            </span>
+          </div>
+          <label className="input-prefs-toggle">
+            <input
+              type="checkbox"
+              checked={gamepadEnabled}
+              data-testid="gamepad-enabled-toggle"
+              onChange={(e) => onGamepadEnabledChange(e.currentTarget.checked)}
+            />
+            <span className="input-prefs-toggle-body">
+              <span>{COPY.remote.gamepadEnableToggle}</span>
+            </span>
+          </label>
+          <label className="input-prefs-toggle">
+            <input
+              type="checkbox"
+              checked={gamepadRumbleEnabled}
+              data-testid="gamepad-rumble-toggle"
+              onChange={(e) => onGamepadRumbleChange?.(e.currentTarget.checked)}
+            />
+            <span className="input-prefs-toggle-body">
+              <span>{COPY.remote.gamepadRumbleToggle}</span>
+            </span>
+          </label>
+          <label className="input-prefs-slider">
+            <span>
+              {COPY.remote.gamepadDeadzoneLabel}{' '}
+              <span className="mono">{Math.round(gamepadDeadzone * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={0.45}
+              step={0.01}
+              value={gamepadDeadzone}
+              data-testid="gamepad-deadzone-slider"
+              onChange={(e) => onGamepadDeadzoneChange?.(e.currentTarget.valueAsNumber)}
+            />
+          </label>
+        </section>
+      )}
+
+      {showInput && (
       <div className="input-prefs-card" data-testid="input-prefs-card">
         <h3 className="card-title">{COPY.remote.inputSettingsTitle}</h3>
 
@@ -666,7 +1166,22 @@ function QualityDrawer({
             </span>
           </label>
         ))}
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span className="field-label" style={{ marginBottom: 0 }}>{COPY.remote.osKeyMapLabel}</span>
+          <select
+            className="select"
+            data-testid="pref-os-key-map"
+            value={inputPrefs.osKeyMapMode ?? 'off'}
+            onChange={(e) => onInputPrefChange('osKeyMapMode', e.currentTarget.value as OsKeyMapMode)}
+          >
+            <option value="off">{COPY.remote.osKeyMapOff}</option>
+            <option value="mac_to_win">{COPY.remote.osKeyMapMacToWin}</option>
+          </select>
+          <span className="input-prefs-desc">{COPY.remote.osKeyMapDesc}</span>
+        </label>
       </div>
+      )}
     </form>
   );
 }
@@ -690,6 +1205,13 @@ function ShortcutsDrawer({
   onLocalShortcutsChange,
   onResetLocalShortcuts,
   defaultTab = 'remote',
+  namedShortcuts,
+  runningMacroName = null,
+  onTriggerNamedShortcut,
+  onStopMacro,
+  onUpsertNamedShortcut,
+  onDeleteNamedShortcut,
+  onRestoreNamedShortcuts,
 }: ShortcutsDrawerProps) {
   const [activeTab, setActiveTab] = useState<'remote' | 'local'>(defaultTab);
   const [recordingAction, setRecordingAction] = useState<LocalShortcutAction | null>(null);
@@ -809,6 +1331,20 @@ function ShortcutsDrawer({
               {COPY.remote.resetInput}
             </button>
           </div>
+
+          {namedShortcuts && onTriggerNamedShortcut && (
+            <section className="stage3-section">
+              <NamedShortcutsSection
+                shortcuts={namedShortcuts}
+                runningMacroName={runningMacroName}
+                onTriggerShortcut={onTriggerNamedShortcut}
+                onStopMacro={onStopMacro}
+                onUpsertShortcut={onUpsertNamedShortcut}
+                onDeleteShortcut={onDeleteNamedShortcut}
+                onRestoreDefaults={onRestoreNamedShortcuts}
+              />
+            </section>
+          )}
 
           <section className="stage3-section">
             <div className="stage3-badges-row">

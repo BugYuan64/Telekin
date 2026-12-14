@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Clock, Copy, Info, Lock, Plus, RefreshCw, ShieldAlert, Star, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, Copy, History, Info, Lock, Plus, RefreshCw, Search, ShieldAlert, Star, X } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 import type { LocalHostEnvInfo, LocalHostStatusSnapshot } from '../../desktop/tauriBridge';
@@ -18,6 +18,12 @@ import {
 } from '../../protocol/messages';
 import { DeviceOsIcon } from './DeviceIcons';
 import { LocalHostPanel } from './LocalHostPanel';
+import {
+  formatElapsedClock,
+  type InboundControlRecord,
+  type OutboundSessionRecord,
+} from './SessionHistory';
+import { SessionHistoryPanel } from './SessionHistoryPanel';
 
 export interface DevicesViewProps {
   user: UserProfile;
@@ -51,6 +57,10 @@ export interface DevicesViewProps {
   onStartLocalHost?: () => void;
   onStopLocalHost?: () => void;
   onReprobeLocalHost?: () => void;
+  outboundHistory?: readonly OutboundSessionRecord[];
+  inboundHistory?: readonly InboundControlRecord[];
+  onClearOutboundHistory?: () => void;
+  onClearInboundHistory?: () => void;
 }
 
 const copy = COPY.devices;
@@ -174,8 +184,14 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   canHostDesktop, localHostEnv, localHostStatus, localHostBusy, localHostError, localHostSettings,
   hostSecurityPrefs, onChangeLocalHostSettings, onChangeHostSecurityPrefs, onToggleMinimizeToTray,
   onStartLocalHost, onStopLocalHost, onReprobeLocalHost,
+  outboundHistory = [], inboundHistory = [], onClearOutboundHistory, onClearInboundHistory,
 }) => {
   const [showBindGuide, setShowBindGuide] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [deviceFilter, setDeviceFilter] = useState<'all' | 'favorites' | 'online'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [controlledElapsedSec, setControlledElapsedSec] = useState(0);
+  const controlledStartedAtRef = useRef<number | null>(null);
   const [copyStatus, setCopyStatus] = useState<'copied' | 'failed' | null>(null);
   const [favoriteHostIds, setFavoriteHostIds] = useState<string[]>(() => loadFavoriteHostIds());
   const copyAttempt = useRef(0);
@@ -184,6 +200,24 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const bindGuideId = useId();
   const recentHostIds = loadRecentHostIds();
   const favoriteSet = new Set(favoriteHostIds);
+
+  useEffect(() => {
+    if (localHostStatus?.lifecycle !== 'controlling') {
+      controlledStartedAtRef.current = null;
+      setControlledElapsedSec(0);
+      return;
+    }
+    if (controlledStartedAtRef.current === null) {
+      controlledStartedAtRef.current = Date.now();
+    }
+    const tick = () => {
+      if (controlledStartedAtRef.current === null) return;
+      setControlledElapsedSec(Math.max(0, Math.floor((Date.now() - controlledStartedAtRef.current) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [localHostStatus?.lifecycle, localHostStatus?.active_client_name]);
 
   const toggleFavoriteHost = (hostId: string) => {
     setFavoriteHostIds((current) => {
@@ -313,7 +347,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       </>
     );
     return {
-      key: `host-${id}`, online: host.online, current: false, favorite: isFavorite,
+      key: `host-${id}`, id, name: host.display_name, online: host.online, current: false, favorite: isFavorite,
       row: <DeviceRow id={id} type="host" name={host.display_name} os="windows" kind="desktop"
         online={host.online} current={false} status={hostRowStatus(host.online, controlled, occupied)}
         onInfo={() => setSelection({ type: 'host', id })} onConnect={canConnect && !connectDisabled ? connect : undefined} actions={actions} />,
@@ -323,7 +357,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   if (effectiveLocalId) {
     const openLocal = () => setSelection({ type: 'local' });
     computers.unshift({
-      key: 'local', online: localOnline, current: true, favorite: false,
+      key: 'local', id: effectiveLocalId, name: localName, online: localOnline, current: true, favorite: false,
       row: <DeviceRow id={effectiveLocalId} type="host" name={localName} os="windows" kind="desktop"
         online={localOnline || localConnecting} current status={localRowStatus} onInfo={openLocal}
         actions={<button type="button" className="pill device-local-action" data-tone={localRowStatus.tone}
@@ -331,13 +365,31 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     });
   }
   for (const device of desktopClients) {
-    computers.push({ key: `client-${device.device_id}`, online: device.online,
-      current: device.device_id === currentDeviceId, favorite: false, row: renderClient(device) });
+    computers.push({ key: `client-${device.device_id}`, id: device.device_id, name: device.display_name,
+      online: device.online, current: device.device_id === currentDeviceId, favorite: false, row: renderClient(device) });
   }
   computers.sort((a, b) =>
     Number(b.online) - Number(a.online)
     || Number(b.current) - Number(a.current)
     || Number(b.favorite) - Number(a.favorite));
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const hasActiveFilter = deviceFilter !== 'all' || normalizedQuery.length > 0;
+  const matchesSearch = (name: string, id: string) =>
+    !normalizedQuery || name.toLowerCase().includes(normalizedQuery) || id.toLowerCase().includes(normalizedQuery);
+  const filteredComputers = computers.filter((item) => {
+    if (deviceFilter === 'favorites' && !item.favorite) return false;
+    if (deviceFilter === 'online' && !item.online) return false;
+    return matchesSearch(item.name, item.id);
+  });
+  const filteredMobileClients = mobileClients.filter((device) => {
+    if (deviceFilter === 'favorites') return false;
+    if (deviceFilter === 'online' && !device.online) return false;
+    return matchesSearch(device.display_name, device.device_id);
+  });
+  const totalUnfilteredDevices = computers.length + mobileClients.length;
+  const totalFilteredDevices = filteredComputers.length + filteredMobileClients.length;
+  const historyTotalCount = outboundHistory.length + (canHostDesktop ? inboundHistory.length : 0);
 
   const recentHosts = recentHostIds
     .map((id) => hostById.get(id))
@@ -361,6 +413,18 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       <header className="devices-header">
         <h1>{copy.allDevicesTitle}</h1>
         <div className="devices-header-actions">
+          <button
+            type="button"
+            className={`device-info-btn${showHistory ? ' is-active' : ''}`}
+            aria-label={showHistory ? copy.historyClose : copy.historyToggle}
+            title={showHistory ? copy.historyClose : copy.historyToggle}
+            aria-expanded={showHistory}
+            data-testid="toggle-history-btn"
+            onClick={() => setShowHistory((open) => !open)}
+          >
+            <History size={18} aria-hidden="true" />
+            {historyTotalCount > 0 && <span className="sr-only">{historyTotalCount}</span>}
+          </button>
           <button type="button" className="device-info-btn" onClick={onRefresh} disabled={!signalingConnected}
             aria-label={copy.refresh} title={copy.refresh}>
             <RefreshCw size={18} aria-hidden="true" />
@@ -372,6 +436,63 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           </button>
         </div>
       </header>
+
+      <div className="devices-toolbar" data-testid="devices-toolbar">
+        <div className="segmented" role="group" aria-label={copy.allDevicesTitle}>
+          <button
+            type="button"
+            className="segmented-btn"
+            data-selected={deviceFilter === 'all'}
+            aria-pressed={deviceFilter === 'all'}
+            data-testid="devices-filter-all"
+            onClick={() => setDeviceFilter('all')}
+          >
+            {copy.filterAll}
+          </button>
+          <button
+            type="button"
+            className="segmented-btn"
+            data-selected={deviceFilter === 'favorites'}
+            aria-pressed={deviceFilter === 'favorites'}
+            data-testid="devices-filter-favorites"
+            onClick={() => setDeviceFilter('favorites')}
+          >
+            {copy.filterFavorites} ({favoriteHostIds.filter((id) => hostById.has(id)).length})
+          </button>
+          <button
+            type="button"
+            className="segmented-btn"
+            data-selected={deviceFilter === 'online'}
+            aria-pressed={deviceFilter === 'online'}
+            data-testid="devices-filter-online"
+            onClick={() => setDeviceFilter('online')}
+          >
+            {copy.filterOnline}
+          </button>
+        </div>
+        <div className="devices-search-wrap">
+          <Search size={14} className="devices-search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            className="input devices-search-input"
+            value={searchQuery}
+            placeholder={copy.searchPlaceholder}
+            aria-label={copy.searchPlaceholder}
+            data-testid="devices-search-input"
+            onChange={(event) => setSearchQuery(event.currentTarget.value)}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="devices-search-clear"
+              aria-label={copy.searchClearAria}
+              onClick={() => setSearchQuery('')}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
 
       {localHostStatus?.lifecycle === 'controlling' && (
         <div
@@ -386,19 +507,49 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                 localHostStatus.active_client_name || copy.otherControllerFallback,
               )}
             </strong>
+            <span className="pill mono" data-tone="accent" data-testid="host-controlled-elapsed">
+              {copy.controlledDurationPrefix} {formatElapsedClock(controlledElapsedSec)}
+            </span>
           </span>
-          {onStopLocalHost && (
-            <button
-              type="button"
-              className="btn btn-sm btn-danger"
-              disabled={localHostBusy === 'stopping'}
-              onClick={onStopLocalHost}
-              data-testid="host-controlled-disconnect-btn"
-            >
-              {COPY.localHost.disconnectControllerBtn}
-            </button>
-          )}
+          <div className="device-row-actions">
+            {effectiveLocalId && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="host-controlled-manage-btn"
+                onClick={() => setSelection({ type: 'local' })}
+              >
+                {copy.controlledManageBtn}
+              </button>
+            )}
+            {onStopLocalHost && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                disabled={localHostBusy === 'stopping'}
+                onClick={onStopLocalHost}
+                data-testid="host-controlled-disconnect-btn"
+              >
+                {COPY.localHost.disconnectControllerBtn}
+              </button>
+            )}
+          </div>
         </div>
+      )}
+
+      {showHistory && (
+        <SessionHistoryPanel
+          outbound={outboundHistory}
+          inbound={inboundHistory}
+          hostsById={hostById}
+          showInboundTab={Boolean(canHostDesktop)}
+          signalingConnected={signalingConnected}
+          isConnecting={isConnecting}
+          selfControllingHostId={selfControllingHostId}
+          onReconnect={(hostId) => onConnect(hostId, false)}
+          onClearOutbound={() => onClearOutboundHistory?.()}
+          onClearInbound={() => onClearInboundHistory?.()}
+        />
       )}
 
       {errorMessage && <div className="alert-banner devices-alert" data-tone="danger" role="alert" data-testid="devices-error-banner">{errorMessage}</div>}
@@ -472,12 +623,33 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </section>
       )}
 
-      <DeviceGroup title={copy.groupComputers} count={computers.length} empty={copy.emptyComputers}>
-        {computers.map(({ key, row }) => <React.Fragment key={key}>{row}</React.Fragment>)}
-      </DeviceGroup>
-      <DeviceGroup title={copy.groupMobileTablet} count={mobileClients.length} empty={copy.emptyMobiles}>
-        {mobileClients.map(renderClient)}
-      </DeviceGroup>
+      {hasActiveFilter && totalUnfilteredDevices > 0 && totalFilteredDevices === 0 ? (
+        <section className="surface-card devices-empty-filtered" data-testid="devices-empty-filtered">
+          <p style={{ margin: 0 }}>{copy.emptyFiltered}</p>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            data-testid="devices-reset-filter-btn"
+            onClick={() => {
+              setDeviceFilter('all');
+              setSearchQuery('');
+            }}
+          >
+            {copy.resetFilterAction}
+          </button>
+        </section>
+      ) : (
+        <>
+          <DeviceGroup title={copy.groupComputers} count={filteredComputers.length} empty={copy.emptyComputers}>
+            {filteredComputers.map(({ key, row }) => <React.Fragment key={key}>{row}</React.Fragment>)}
+          </DeviceGroup>
+          {(!hasActiveFilter || filteredMobileClients.length > 0) && (
+            <DeviceGroup title={copy.groupMobileTablet} count={filteredMobileClients.length} empty={copy.emptyMobiles}>
+              {filteredMobileClients.map(renderClient)}
+            </DeviceGroup>
+          )}
+        </>
+      )}
 
       {selectedName !== undefined && (
         <DeviceDrawer name={selectedName} onClose={closeDrawer}>

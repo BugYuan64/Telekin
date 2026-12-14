@@ -1,6 +1,6 @@
 /** Displays remote session telemetry and dispatches toolbar actions to the viewport. */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   ChevronDown,
@@ -21,6 +21,8 @@ import {
   MousePointer2,
   PhoneOff,
   PictureInPicture2,
+  Pin,
+  PinOff,
   Plus,
   RefreshCw,
   Sliders,
@@ -29,10 +31,11 @@ import {
 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { HostSummary, MediaTransportMode, MouseMode } from '../../protocol/messages';
+import type { HostFeatureState, HostSummary, MediaTransportMode, MouseMode } from '../../protocol/messages';
 import type { ConnectionStats } from '../../rtc/remoteSession';
 import type { RemoteDrawer } from './RemoteDrawers';
 import { QUALITY_PRESETS, type QualityPreset, type QualityPresetId, type ViewScaleMode } from './RemoteInputMath';
+import { TelemetryDiagnosticsPopover } from './TelemetryDiagnosticsPopover';
 
 export type { RemoteDrawer } from './RemoteDrawers';
 
@@ -71,6 +74,7 @@ const DRAWER_OPTIONS = [
 
 export interface RemoteFloatingHudProps {
   host: HostSummary | null;
+  hostFeatureState?: HostFeatureState | null;
   sessionState: keyof typeof COPY.sessionState;
   stats: ConnectionStats | null;
   monitorIndex: number;
@@ -116,6 +120,7 @@ export interface RemoteFloatingHudProps {
 /** Keeps the toolbar accessible through a sleek 32px translucent capsule when collapsed. */
 export function RemoteFloatingHud({
   host,
+  hostFeatureState = null,
   sessionState,
   stats,
   monitorIndex,
@@ -159,7 +164,30 @@ export function RemoteFloatingHud({
 }: RemoteFloatingHudProps) {
   const isControlled = controlledCollapsed !== undefined;
   const [internalCollapsed, setInternalCollapsed] = useState(Boolean(defaultCollapsed));
+  const [hudPinned, setHudPinned] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const autoCollapseTimerRef = useRef<number | null>(null);
   const isCollapsed = isControlled ? controlledCollapsed : internalCollapsed;
+
+  const clearAutoCollapseTimer = () => {
+    if (autoCollapseTimerRef.current !== null) {
+      window.clearTimeout(autoCollapseTimerRef.current);
+      autoCollapseTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearAutoCollapseTimer(), []);
+
+  useEffect(() => {
+    if (isCollapsed) setDiagnosticsOpen(false);
+  }, [isCollapsed]);
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      clearAutoCollapseTimer();
+      setHudPinned(false);
+    }
+  }, [isFullscreen]);
 
   useEffect(() => {
     if (!isControlled && defaultCollapsed) {
@@ -168,8 +196,27 @@ export function RemoteFloatingHud({
   }, [defaultCollapsed, isControlled]);
 
   const setCollapsed = (next: boolean) => {
+    clearAutoCollapseTimer();
     if (!isControlled) setInternalCollapsed(next);
     onCollapsedChange?.(next);
+  };
+
+  const scheduleFullscreenAutoCollapse = () => {
+    clearAutoCollapseTimer();
+    if (
+      !isFullscreen ||
+      hudPinned ||
+      isCollapsed ||
+      drawerTab !== 'none' ||
+      diagnosticsOpen ||
+      isPointerLocked
+    ) {
+      return;
+    }
+    autoCollapseTimerRef.current = window.setTimeout(() => {
+      autoCollapseTimerRef.current = null;
+      setCollapsed(true);
+    }, 1800);
   };
 
   const activeMouseMode: MouseMode = mouseMode ?? (isPointerLocked ? 'game' : 'smart');
@@ -229,6 +276,8 @@ export function RemoteFloatingHud({
         className="remote-floating-hud"
         data-collapsed={isCollapsed}
         style={!isFullscreen && isCollapsed ? { alignSelf: 'center', padding: 0, borderRadius: 999 } : undefined}
+        onMouseEnter={clearAutoCollapseTimer}
+        onMouseLeave={scheduleFullscreenAutoCollapse}
       >
         {isCollapsed ? (
           <button
@@ -274,7 +323,16 @@ export function RemoteFloatingHud({
                   {COPY.remote.adaptiveQualityActive}
                 </span>
               )}
-              <span className="pill mono" data-testid="telemetry-pill" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              <button
+                type="button"
+                className="pill mono telemetry-pill-btn"
+                data-testid="telemetry-pill"
+                aria-expanded={diagnosticsOpen}
+                aria-label={COPY.remote.diagnosticsTriggerAria}
+                title={COPY.remote.diagnosticsTriggerAria}
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+                onClick={() => setDiagnosticsOpen((open) => !open)}
+              >
                 {stats?.rttMs != null ? `${stats.rttMs} ms` : '-- ms'} ·{' '}
                 {displayFps} FPS · {stats?.videoWidth ?? 0}×{stats?.videoHeight ?? 0} ·{' '}
                 {transportMode === 'webcodecs_dc' && (stats?.bitrateKbps ?? 0) === 0
@@ -282,7 +340,7 @@ export function RemoteFloatingHud({
                   : (stats?.bitrateKbps ?? 0)}{' '}
                 kbps
                 {stats?.hostTelemetry?.encoder && ` · ${stats.hostTelemetry.encoder}`}
-              </span>
+              </button>
             </div>
 
             <div className="remote-toolbar-group">
@@ -479,6 +537,22 @@ export function RemoteFloatingHud({
                 {isFullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
                 {isFullscreen ? COPY.remote.exitFullscreen : COPY.remote.fullscreen}
               </button>
+              {isFullscreen && (
+                <button
+                  type="button"
+                  className={`btn btn-sm${hudPinned ? ' btn-primary' : ''}`}
+                  aria-pressed={hudPinned}
+                  title={hudPinned ? COPY.remote.hudUnpinToolbar : COPY.remote.hudPinToolbar}
+                  aria-label={hudPinned ? COPY.remote.hudUnpinToolbar : COPY.remote.hudPinToolbar}
+                  data-testid="hud-pin-btn"
+                  onClick={() => {
+                    clearAutoCollapseTimer();
+                    setHudPinned((pinned) => !pinned);
+                  }}
+                >
+                  {hudPinned ? <Pin size={14} aria-hidden="true" /> : <PinOff size={14} aria-hidden="true" />}
+                </button>
+              )}
               {canCollapse && (
                 <button
                   type="button"
@@ -498,6 +572,16 @@ export function RemoteFloatingHud({
               </button>
             </div>
           </div>
+        )}
+        {!isCollapsed && (
+          <TelemetryDiagnosticsPopover
+            open={diagnosticsOpen}
+            stats={stats}
+            hostFeatureState={hostFeatureState}
+            transportMode={transportMode}
+            webCodecsFps={webCodecsFps}
+            onClose={() => setDiagnosticsOpen(false)}
+          />
         )}
       </div>
     </>

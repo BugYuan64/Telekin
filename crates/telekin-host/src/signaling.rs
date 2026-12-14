@@ -24,8 +24,9 @@ use tracing::{error, info, warn};
 use crate::agent_hub::AgentControlHub;
 use crate::config::{CachedHostSession, HostConfig, clear_cached_session, save_cached_session};
 use crate::encoder::ResolvedEncoder;
+use crate::gpu_policy::{EvaluatedCodecPolicy, detect_and_evaluate_policy};
 use crate::ipc_server::run_ipc_server;
-use crate::media_transport::{HostCodecCapabilities, probe_codec_capabilities};
+use crate::media_transport::{HostCodecCapabilities, probe_codec_capabilities_with_policy};
 use crate::rtc::{HostRtcSession, SessionConsentOptions, select_monitor};
 
 /// 本机用户在收到控制端接入确认弹窗时作出的裁决。
@@ -157,6 +158,7 @@ pub async fn run_host_agent_with_control_and_consent<F>(
         monitors,
         resolved_encoder,
         codec_capabilities: None,
+        gpu_policy: None,
         agent_hub: Arc::clone(&agent_hub),
         trusted_clients,
         consent_handler,
@@ -228,6 +230,7 @@ struct HostAgent<'a> {
     monitors: Vec<MonitorInfo>,
     resolved_encoder: ResolvedEncoder,
     codec_capabilities: Option<HostCodecCapabilities>,
+    gpu_policy: Option<EvaluatedCodecPolicy>,
     agent_hub: Arc<AgentControlHub>,
     trusted_clients: Arc<RwLock<HashSet<String>>>,
     consent_handler: Option<ConsentHandler>,
@@ -460,18 +463,34 @@ impl HostAgent<'_> {
                 if let Some(old) = active_session.take() {
                     old.shutdown().await;
                 }
-                if self.codec_capabilities.is_none() {
+                if self.codec_capabilities.is_none() || self.gpu_policy.is_none() {
                     let ffmpeg_path = config.ffmpeg_path.clone();
-                    self.codec_capabilities = Some(
-                        tokio::task::spawn_blocking(move || probe_codec_capabilities(&ffmpeg_path))
-                            .await
-                            .unwrap_or_default(),
-                    );
+                    let policy_path = config.codec_policy_path.clone();
+                    let extra_encoders = config.disabled_encoders.clone();
+                    let extra_codecs = config.disabled_codecs.clone();
+                    let (policy, caps) = tokio::task::spawn_blocking(move || {
+                        let policy = detect_and_evaluate_policy(
+                            policy_path.as_deref(),
+                            &extra_encoders,
+                            &extra_codecs,
+                        );
+                        let caps = probe_codec_capabilities_with_policy(&ffmpeg_path, &policy);
+                        (policy, caps)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    self.gpu_policy = Some(policy);
+                    self.codec_capabilities = Some(caps);
                 }
                 let codec_caps = self
                     .codec_capabilities
                     .as_ref()
                     .expect("cached codec capabilities")
+                    .clone();
+                let gpu_policy = self
+                    .gpu_policy
+                    .as_ref()
+                    .expect("cached gpu policy")
                     .clone();
                 match HostRtcSession::start_with_codec_capabilities(
                     session_id.clone(),
@@ -483,6 +502,7 @@ impl HostAgent<'_> {
                     out_tx.clone(),
                     Arc::clone(&self.agent_hub),
                     codec_caps,
+                    gpu_policy,
                     SessionConsentOptions {
                         handler: self.consent_handler.clone(),
                         trusted_clients: Arc::clone(&self.trusted_clients),

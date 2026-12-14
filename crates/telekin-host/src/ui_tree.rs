@@ -406,7 +406,10 @@ pub use windows_uia::WindowsUiaProvider;
 mod windows_uia {
     use std::{
         collections::VecDeque,
-        sync::mpsc::{self, RecvTimeoutError, Sender},
+        sync::{
+            OnceLock,
+            mpsc::{self, RecvTimeoutError, Sender},
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -439,9 +442,9 @@ mod windows_uia {
     // 队列只传输请求与普通数据。IUIAutomation 和所有派生接口留在同一个 COM 线程。
     type Job = Box<dyn FnOnce(&IUIAutomation) + Send>;
 
-    /// 使用专用 MTA 线程采集 Windows UIA 并执行控件的原生操作。
+    /// 使用按需启动的专用 MTA 线程采集 Windows UIA 并执行控件的原生操作。
     pub struct WindowsUiaProvider {
-        worker: Option<Sender<Job>>,
+        worker: OnceLock<Option<Sender<Job>>>,
     }
 
     impl Default for WindowsUiaProvider {
@@ -451,10 +454,22 @@ mod windows_uia {
     }
 
     impl WindowsUiaProvider {
-        /// 启动长驻工作线程。后台 COM 初始化失败时，采集报告 `Unavailable`。
+        /// 创建 Windows UIA 提供器，首次发起实际 UIA 请求时再惰性启动 MTA 工作线程，
+        /// 避免未触发 UIA 或立即被替身替换时并发创建/销毁多个 `CUIAutomation` COM 实例。
         pub fn new() -> Self {
+            Self {
+                worker: OnceLock::new(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn is_worker_initialized(&self) -> bool {
+            self.worker.get().is_some()
+        }
+
+        fn spawn_worker() -> Option<Sender<Job>> {
             let (send, receive) = mpsc::channel::<Job>();
-            let worker = thread::Builder::new()
+            thread::Builder::new()
                 .name("telekin-uia-worker".into())
                 .spawn(move || {
                     // SAFETY: 此线程拥有独立的 MTA，并由 ComApartment 配对反初始化。
@@ -477,8 +492,7 @@ mod windows_uia {
                     }
                 })
                 .ok()
-                .map(|_| send);
-            Self { worker }
+                .map(|_| send)
         }
 
         /// 按同一个绝对期限约束排队和等待，过期请求在工作线程上直接丢弃。
@@ -487,7 +501,11 @@ mod windows_uia {
             deadline: Instant,
             run: impl FnOnce(&IUIAutomation, Instant) -> T + Send + 'static,
         ) -> Result<T, RecvTimeoutError> {
-            let worker = self.worker.as_ref().ok_or(RecvTimeoutError::Disconnected)?;
+            let worker = self
+                .worker
+                .get_or_init(Self::spawn_worker)
+                .as_ref()
+                .ok_or(RecvTimeoutError::Disconnected)?;
             let (respond, receive) = mpsc::sync_channel(1);
             worker
                 .send(Box::new(move |automation| {
@@ -1121,6 +1139,22 @@ mod tests {
         let timed_out = SyntheticUiTreeProvider::timed_out().capture_ui_tree(&monitor, &options);
         assert_eq!(timed_out.status, UiTreeStatus::TimedOut);
         assert!(timed_out.elements.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uia_provider_defers_worker_spawn_until_first_request() {
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let provider = WindowsUiaProvider::new();
+                    assert!(!provider.is_worker_initialized());
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     #[cfg(not(windows))]

@@ -13,6 +13,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { AuthView } from './components/auth/AuthView';
 import { DevicesView } from './components/devices/DevicesView';
+import {
+  clearInboundControlHistory,
+  clearOutboundSessionHistory,
+  loadInboundControlHistory,
+  loadOutboundSessionHistory,
+  recordInboundControl,
+  recordOutboundSession,
+  type InboundControlRecord,
+  type OutboundSessionOutcome,
+  type OutboundSessionRecord,
+} from './components/devices/SessionHistory';
 import { RemoteViewport } from './components/remote/RemoteViewport';
 import { SettingsView } from './components/settings/SettingsView';
 import { AppShell, type NavTab } from './components/shell/AppShell';
@@ -41,6 +52,7 @@ import {
   createDefaultClientSettings,
   getDefaultSignalingWsUrl,
   getOrCreateClientDeviceInfo,
+  getRememberedMonitorIndex,
   isValidSignalingWsUrl,
   loadAuthSession,
   loadClientSettings,
@@ -56,6 +68,7 @@ import {
   type AuthSession,
   type ClientDeviceSummary,
   type ClientSettings,
+  type ClipboardSyncPayload,
   type HostSecurityPrefs,
   type HostSummary,
   type IceServerConfig,
@@ -63,7 +76,7 @@ import {
   type SessionConsentState,
 } from './protocol/messages';
 import { logoutAccount, unbindDevice } from './rtc/authApi';
-import { RemoteSessionController, type ConnectionStats } from './rtc/remoteSession';
+import { RemoteSessionController, type ConnectionStats, type IcePathKind } from './rtc/remoteSession';
 import { SignalingClient, type SignalingStatus } from './rtc/signalingClient';
 import {
   DEFAULT_THEMES,
@@ -127,9 +140,19 @@ export const App: React.FC = () => {
   const [slowNegotiationNotice, setSlowNegotiationNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [remoteClipboardText, setRemoteClipboardText] = useState('');
+  const [remoteClipboardPayload, setRemoteClipboardPayload] = useState<ClipboardSyncPayload | null>(null);
   const [remoteClipboardNotice, setRemoteClipboardNotice] = useState<string | null>(null);
+  const [outboundHistory, setOutboundHistory] = useState<OutboundSessionRecord[]>(loadOutboundSessionHistory);
+  const [inboundHistory, setInboundHistory] = useState<InboundControlRecord[]>(loadInboundControlHistory);
 
   const signalingRef = useRef<SignalingClient | null>(null);
+  const activeSessionMetaRef = useRef<{
+    hostId: string;
+    hostName: string;
+    startedAtMs: number;
+    icePath?: IcePathKind;
+  } | null>(null);
+  const inboundControlStartRef = useRef<{ clientName: string; startedAtMs: number } | null>(null);
   const localHostSettingsRef = useRef(localHostSettings);
   localHostSettingsRef.current = localHostSettings;
   const hostSecurityPrefsRef = useRef(hostSecurityPrefs);
@@ -211,11 +234,35 @@ export const App: React.FC = () => {
     await respondHostConsent(req.session_id, decision);
   }, [hostConsentRequest]);
 
-  /** 合并事件或 IPC 返回的快照，仅在服务上线或停止时刷新设备目录。 */
+  /** 合并事件或 IPC 返回的快照，仅在服务上线或停止时刷新设备目录，并记录本机受控历史。 */
   const applyLocalHostStatus = useCallback((next: LocalHostStatusSnapshot) => {
     const previous = localHostStatusRef.current;
     localHostStatusRef.current = next;
     setLocalHostStatus(next);
+    if (next.lifecycle === 'controlling') {
+      const clientName = next.active_client_name?.trim() || COPY.devices.otherControllerFallback;
+      if (!inboundControlStartRef.current || inboundControlStartRef.current.clientName !== clientName) {
+        if (inboundControlStartRef.current) {
+          setInboundHistory(
+            recordInboundControl({
+              clientName: inboundControlStartRef.current.clientName,
+              startedAtMs: inboundControlStartRef.current.startedAtMs,
+              endedAtMs: Date.now(),
+            }),
+          );
+        }
+        inboundControlStartRef.current = { clientName, startedAtMs: Date.now() };
+      }
+    } else if (inboundControlStartRef.current) {
+      setInboundHistory(
+        recordInboundControl({
+          clientName: inboundControlStartRef.current.clientName,
+          startedAtMs: inboundControlStartRef.current.startedAtMs,
+          endedAtMs: Date.now(),
+        }),
+      );
+      inboundControlStartRef.current = null;
+    }
     if (previous?.lifecycle !== next.lifecycle && (next.lifecycle === 'online' || next.lifecycle === 'stopped')) {
       signalingRef.current?.requestHostList();
     }
@@ -276,26 +323,43 @@ export const App: React.FC = () => {
     };
   }, [platform.can_host_desktop, applyLocalHostEnv, applyLocalHostStatus]);
 
-  /** 释放当前 RTC 会话并清空媒体状态，可选向信令端发送结束原因。 */
-  const disposeActiveSession = useCallback((notifyServer: boolean, reason?: string) => {
-    const existing = sessionRef.current;
-    sessionRef.current = null;
-    if (existing) {
-      if (notifyServer) {
-        signalingRef.current?.send({
-          type: 'session_close',
-          session_id: existing.sessionId,
-          reason,
-        });
+  /** 释放当前 RTC 会话并清空媒体状态，可选向信令端发送结束原因并记录会话历史。 */
+  const disposeActiveSession = useCallback(
+    (notifyServer: boolean, reason?: string, outcome: OutboundSessionOutcome = 'normal') => {
+      const existing = sessionRef.current;
+      sessionRef.current = null;
+      const meta = activeSessionMetaRef.current;
+      activeSessionMetaRef.current = null;
+      if (meta) {
+        setOutboundHistory(
+          recordOutboundSession({
+            hostId: meta.hostId,
+            hostName: meta.hostName,
+            startedAtMs: meta.startedAtMs,
+            endedAtMs: Date.now(),
+            outcome,
+            icePath: meta.icePath,
+          }),
+        );
       }
-      existing.dispose();
-    }
-    setMediaStream(null);
-    setStats(null);
-    setConsentState(null);
-    setSlowNegotiationNotice(null);
-    void setMiniWindowMode({ enabled: false, alwaysOnTop: false });
-  }, []);
+      if (existing) {
+        if (notifyServer) {
+          signalingRef.current?.send({
+            type: 'session_close',
+            session_id: existing.sessionId,
+            reason,
+          });
+        }
+        existing.dispose();
+      }
+      setMediaStream(null);
+      setStats(null);
+      setConsentState(null);
+      setSlowNegotiationNotice(null);
+      void setMiniWindowMode({ enabled: false, alwaysOnTop: false });
+    },
+    [],
+  );
 
   const signalingWsUrl = resolveSignalingWsUrl(settings.signalingUrl);
   const apiBaseUrl = resolveApiBaseUrl(settings.signalingUrl);
@@ -373,6 +437,11 @@ export const App: React.FC = () => {
         setSessionState('negotiating');
         setActiveTab('session');
         disposeActiveSession(false);
+        activeSessionMetaRef.current = {
+          hostId: host.host_id,
+          hostName: host.display_name,
+          startedAtMs: Date.now(),
+        };
 
         const mergedIce: IceServerConfig[] = [
           ...settingsRef.current.customIceServers,
@@ -400,6 +469,9 @@ export const App: React.FC = () => {
           },
           onStats: (nextStats) => {
             setStats(nextStats);
+            if (activeSessionMetaRef.current) {
+              activeSessionMetaRef.current.icePath = nextStats.icePath;
+            }
             if (nextStats.iceState === 'connected' || nextStats.iceState === 'completed') {
               setSlowNegotiationNotice(null);
             }
@@ -412,17 +484,27 @@ export const App: React.FC = () => {
               setSlowNegotiationNotice(COPY.remote.negotiationSlowNotice(iceState));
             }
           },
+          onClipboardPayloadFromHost: (payload) => {
+            setRemoteClipboardPayload(payload);
+            setRemoteClipboardText(payload.text);
+            setRemoteClipboardNotice(
+              payload.image_png_base64
+                ? COPY.remote.clipboardImageSyncedFromHost
+                : COPY.remote.clipboardSyncedFromHost,
+            );
+            window.setTimeout(() => setRemoteClipboardNotice(null), 3000);
+          },
           onClipboardFromHost: (text) => {
             setRemoteClipboardText(text);
-            setRemoteClipboardNotice(COPY.remote.clipboardSyncedFromHost);
-            window.setTimeout(() => setRemoteClipboardNotice(null), 3000);
           },
           onDataChannelReady: () => {
             const cur = settingsRef.current;
+            const rememberedMonitor = getRememberedMonitorIndex(host.host_id, host.monitors);
             controller.updateStreamConfig({
               fps: cur.defaultFps,
               bitrate_kbps: cur.defaultBitrateKbps,
               max_width: cur.defaultMaxWidth,
+              ...(rememberedMonitor !== undefined ? { monitor_index: rememberedMonitor } : {}),
             });
           },
           onConnectionClosed: (reason) => {
@@ -441,7 +523,7 @@ export const App: React.FC = () => {
           } else if (state.status === 'approved') {
             setSessionState(sessionStateRef.current === 'connected' ? 'connected' : 'negotiating');
           } else if (state.status === 'rejected') {
-            disposeActiveSession(false);
+            disposeActiveSession(false, 'consent_rejected', 'rejected');
             setErrorMessage(state.reason || COPY.errors.unauthorized);
             setSessionState('closed');
           }
@@ -450,7 +532,7 @@ export const App: React.FC = () => {
         sessionRef.current = controller;
         controller.startOffer().catch((err: unknown) => {
           if (sessionRef.current !== controller) return;
-          disposeActiveSession(false);
+          disposeActiveSession(false, 'offer_failed', 'failed');
           setErrorMessage(err instanceof Error ? err.message : COPY.remote.offerCreateFailed);
           setSessionState('failed');
         });
@@ -478,7 +560,7 @@ export const App: React.FC = () => {
         if (controller?.sessionId === sessionId) {
           controller.handleRemoteAnswer(sdp).catch((err: unknown) => {
             if (sessionRef.current !== controller) return;
-            disposeActiveSession(false);
+            disposeActiveSession(false, 'answer_failed', 'failed');
             setErrorMessage(err instanceof Error ? err.message : COPY.remote.answerApplyFailed);
             setSessionState('failed');
           });
@@ -884,6 +966,16 @@ export const App: React.FC = () => {
           onStartLocalHost={handleManualStartLocalHost}
           onStopLocalHost={handleStopLocalHost}
           onReprobeLocalHost={handleReprobeLocalHost}
+          outboundHistory={outboundHistory}
+          inboundHistory={inboundHistory}
+          onClearOutboundHistory={() => {
+            clearOutboundSessionHistory();
+            setOutboundHistory([]);
+          }}
+          onClearInboundHistory={() => {
+            clearInboundControlHistory();
+            setInboundHistory([]);
+          }}
         />
       )}
 
@@ -898,11 +990,13 @@ export const App: React.FC = () => {
           slowNegotiationNotice={slowNegotiationNotice}
           stats={stats}
           remoteClipboardText={remoteClipboardText}
+          remoteClipboardPayload={remoteClipboardPayload}
           remoteClipboardNotice={remoteClipboardNotice}
           defaultStreamConfig={{
             fps: settings.defaultFps,
             bitrate_kbps: settings.defaultBitrateKbps,
             max_width: settings.defaultMaxWidth,
+            monitor_index: getRememberedMonitorIndex(activeHost?.host_id, activeHost?.monitors),
           }}
           errorMessage={errorMessage}
           consentState={consentState}
