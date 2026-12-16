@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::clipboard::ClipboardBridge;
 use crate::desktop_controller::{DesktopController, HumanTakeoverSignal};
 use crate::ui_tree::sanitize_ui_text;
 
@@ -106,6 +108,8 @@ impl ReportStore {
 /// 主机范围内共用的桌面控制器与 Agent 任务汇报中心。
 pub struct AgentControlHub {
     controller: Arc<AsyncMutex<DesktopController>>,
+    clipboard: Arc<ClipboardBridge>,
+    human_owned: Arc<AtomicBool>,
     takeover_signal: HumanTakeoverSignal,
     builtin_cancel: Mutex<Option<(String, CancellationToken)>>,
     reports: Mutex<ReportStore>,
@@ -139,10 +143,14 @@ impl AgentControlHub {
         monitors: Vec<MonitorInfo>,
         default_agent_config: BuiltinAgentEnvConfig,
     ) -> Arc<Self> {
+        let clipboard = controller.clipboard_bridge();
+        let human_owned = controller.human_owned_flag();
         let takeover_signal = controller.human_takeover_signal();
         let (events_tx, _) = broadcast::channel(128);
         Arc::new(Self {
             controller: Arc::new(AsyncMutex::new(controller)),
+            clipboard,
+            human_owned,
             takeover_signal,
             builtin_cancel: Mutex::default(),
             reports: Mutex::default(),
@@ -158,6 +166,16 @@ impl AgentControlHub {
 
     pub fn controller(&self) -> Arc<AsyncMutex<DesktopController>> {
         Arc::clone(&self.controller)
+    }
+
+    /// 返回脱离 `AsyncMutex<DesktopController>` 的独立剪贴板桥接器，避免剪贴板 I/O 阻塞键鼠输入。
+    pub fn clipboard_bridge(&self) -> Arc<ClipboardBridge> {
+        Arc::clone(&self.clipboard)
+    }
+
+    /// 无锁检查当前是否由人类持有控制权，供剪贴板轮询与远端剪贴板写入快速过滤。
+    pub fn is_human_owned(&self) -> bool {
+        self.human_owned.load(Ordering::Acquire)
     }
 
     pub fn takeover_signal(&self) -> HumanTakeoverSignal {
@@ -1027,5 +1045,38 @@ mod tests {
             snapshot.recent_tasks[0].status,
             AgentTaskStatus::InterruptedByHuman
         );
+    }
+
+    #[tokio::test]
+    async fn clipboard_bridge_and_human_owned_flag_work_without_locking_controller() {
+        let hub = test_hub();
+        assert!(hub.is_human_owned());
+
+        // 即使键鼠控制器互斥锁被长期持有，剪贴板桥接与所有权标志仍可无阻塞访问。
+        let locked = hub.controller().lock_owned().await;
+        let bridge = hub.clipboard_bridge();
+        assert!(hub.is_human_owned());
+        assert!(bridge.poll_local_payload_change().is_none());
+        drop(locked);
+
+        let (lease, _, _) = hub
+            .acquire_external_control("MCP".into(), "检查报表".into(), None)
+            .await
+            .unwrap();
+        assert!(!hub.is_human_owned());
+
+        hub.release_external_control(&lease, None, false)
+            .await
+            .unwrap();
+        assert!(hub.is_human_owned());
+
+        let (_builtin_lease, _task_id, _, _token) = hub
+            .begin_builtin_task("model".into(), "检查报表".into(), 5)
+            .await
+            .unwrap();
+        assert!(!hub.is_human_owned());
+
+        hub.request_human_takeover(Some("person".into())).await;
+        assert!(hub.is_human_owned());
     }
 }

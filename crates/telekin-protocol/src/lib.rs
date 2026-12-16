@@ -17,6 +17,7 @@ pub mod control;
 pub mod ice;
 pub mod ipc;
 pub mod media_frame;
+pub mod quality;
 pub mod signaling;
 
 /// 当前协议主版本号（v2：邮箱账号登录、自动绑定设备、同账号单会话控制）。
@@ -55,6 +56,13 @@ pub use media_frame::{
     DEFAULT_MEDIA_CHUNK_PAYLOAD, MEDIA_FLAG_HDR10, MEDIA_FLAG_KEYFRAME, MEDIA_FLAG_YUV444,
     MEDIA_FRAME_HEADER_LEN, MEDIA_FRAME_MAGIC, MediaChunkHeader, decode_media_chunk,
     encode_media_frame_chunks,
+};
+pub use quality::{
+    QUALITY_BITRATE_MAX_KBPS, QUALITY_BITRATE_MIN_KBPS, QUALITY_BITRATE_ROUND_STEP_KBPS,
+    QUALITY_FPS_EXPONENT, QUALITY_FPS_MAX, QUALITY_FPS_MIN, QUALITY_FPS_STEP, QUALITY_HIGH_FPS_MAX,
+    QUALITY_MAX_FACTOR, QUALITY_MIN_FACTOR, QUALITY_PRESETS_JSON, QUALITY_PROTOCOL_FPS_MAX,
+    QUALITY_PROTOCOL_FPS_MIN, QUALITY_REFERENCE_FPS, QUALITY_SCHEMA_VERSION, QualityTier,
+    effective_bitrate_kbps, quality_fps_factor,
 };
 pub use signaling::{
     ClientDeviceInfo, ClientDeviceSummary, DeviceKind, DeviceOs, ErrorCode, HostCapabilities,

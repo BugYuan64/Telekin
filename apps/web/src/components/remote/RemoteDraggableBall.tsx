@@ -111,7 +111,7 @@ export function RemoteDraggableBall({
   };
 
   const actions = [
-    { label: touchMode === 'direct' ? COPY.remote.touchModeTrackpad : COPY.remote.touchModeDirect, run: onTouchModeToggle },
+    { label: touchMode === 'immersive' ? COPY.remote.touchModeTrackpad : COPY.remote.mobileDock.touchModeImmersive, run: onTouchModeToggle },
     { label: rightClickMode ? COPY.remote.rightClickModeActive : COPY.remote.rightClickMode, run: onRightClickModeToggle, pressed: rightClickMode },
     { label: COPY.remote.dragLock, run: onDragLockToggle, pressed: dragLocked },
     { label: COPY.remote.syncLockKeys, run: onSyncLockKeys },

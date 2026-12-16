@@ -31,19 +31,35 @@ import {
 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type { HostFeatureState, HostSummary, MediaTransportMode, MouseMode } from '../../protocol/messages';
+import {
+  effectiveBitrateFor,
+  getQualityTierSpec,
+  type HostFeatureState,
+  type HostSummary,
+  type MediaTransportMode,
+  type MouseMode,
+  type QualityTier,
+} from '../../protocol/messages';
 import type { ConnectionStats } from '../../rtc/remoteSession';
 import type { RemoteDrawer } from './RemoteDrawers';
-import { QUALITY_PRESETS, type QualityPreset, type QualityPresetId, type ViewScaleMode } from './RemoteInputMath';
+import {
+  QUALITY_PRESETS,
+  QUALITY_TIERS,
+  formatBitrateMbps,
+  resolveQualityTierId,
+  type LegacyQualityPresetId,
+  type QualityPreset,
+  type ViewScaleMode,
+} from './RemoteInputMath';
 import { TelemetryDiagnosticsPopover } from './TelemetryDiagnosticsPopover';
 
 export type { RemoteDrawer } from './RemoteDrawers';
 
-const PRESET_LABELS: Record<QualityPresetId, string> = {
-  smooth: COPY.remote.presetSmooth,
-  balanced: COPY.remote.presetBalanced,
-  ultra: COPY.remote.presetUltra,
-  nativeHighFps: COPY.remote.presetNativeHighFps,
+const TIER_LABELS: Record<QualityTier, string> = {
+  smooth: COPY.remote.tierSmooth,
+  hd: COPY.remote.tierHd,
+  qhd: COPY.remote.tierQhd,
+  native: COPY.remote.tierNative,
 };
 
 const SCALE_OPTIONS: ReadonlyArray<{ mode: ViewScaleMode; label: string }> = [
@@ -78,7 +94,12 @@ export interface RemoteFloatingHudProps {
   sessionState: keyof typeof COPY.sessionState;
   stats: ConnectionStats | null;
   monitorIndex: number;
-  activePreset: QualityPresetId | undefined;
+  activePreset: QualityTier | LegacyQualityPresetId | undefined;
+  activeTier?: QualityTier;
+  targetFps?: number;
+  targetBitrateKbps?: number;
+  manualBitrateEnabled?: boolean;
+  clampNotice?: string | null;
   viewScaleMode: ViewScaleMode;
   zoom: number;
   isFullscreen: boolean;
@@ -104,6 +125,7 @@ export interface RemoteFloatingHudProps {
   onMonitorSelect: (index: number) => void;
   onPrevMonitor?: () => void;
   onNextMonitor?: () => void;
+  onTierSelect?: (tier: QualityTier) => void;
   onPresetSelect: (preset: QualityPreset) => void;
   onScaleModeChange: (mode: ViewScaleMode) => void;
   onZoomChange: (zoom: number) => void;
@@ -125,6 +147,11 @@ export function RemoteFloatingHud({
   stats,
   monitorIndex,
   activePreset,
+  activeTier,
+  targetFps,
+  targetBitrateKbps,
+  manualBitrateEnabled = false,
+  clampNotice = null,
   viewScaleMode,
   zoom,
   isFullscreen,
@@ -137,6 +164,7 @@ export function RemoteFloatingHud({
   onMonitorSelect,
   onPrevMonitor,
   onNextMonitor,
+  onTierSelect,
   onPresetSelect,
   onScaleModeChange,
   onZoomChange,
@@ -228,6 +256,20 @@ export function RemoteFloatingHud({
   const displayFps = transportMode === 'webcodecs_dc'
     ? webCodecsFps || Math.round(stats?.hostTelemetry?.encode_fps ?? 0)
     : stats?.videoFps ?? 0;
+  const resolvedTier = resolveQualityTierId(activeTier ?? activePreset);
+  const summaryFps = targetFps ?? displayFps;
+  const summaryBitrateKbps =
+    targetBitrateKbps ??
+    (resolvedTier && targetFps != null
+      ? effectiveBitrateFor(resolvedTier, targetFps)
+      : transportMode === 'webcodecs_dc' && (stats?.bitrateKbps ?? 0) === 0
+        ? (stats?.hostTelemetry?.bitrate_kbps ?? 0)
+        : (stats?.bitrateKbps ?? 0));
+  const summaryTierLabel = resolvedTier ? getQualityTierSpec(resolvedTier).label : COPY.remote.tierHd;
+  const summaryBitrateLabel =
+    summaryBitrateKbps >= 1000
+      ? `${formatBitrateMbps(summaryBitrateKbps)} Mbps`
+      : `${summaryBitrateKbps} kbps`;
   const audioLabel = audioMuted ? COPY.remote.audioOff : COPY.remote.audioOn;
   const privacyLabel = privacyScreenActive ? COPY.remote.privacyScreenOn : COPY.remote.privacyScreenOff;
   const canCollapse = isFullscreen || compactCollapsible || isControlled || true;
@@ -323,6 +365,15 @@ export function RemoteFloatingHud({
                   {COPY.remote.adaptiveQualityActive}
                 </span>
               )}
+              <span className="pill mono" data-testid="hud-quality-summary" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                {summaryTierLabel} · {summaryFps}fps · {summaryBitrateLabel}
+                {manualBitrateEnabled ? ' (固定)' : ''}
+              </span>
+              {clampNotice && (
+                <span className="pill" data-tone="warn" data-testid="hud-clamp-pill" title={clampNotice}>
+                  {clampNotice}
+                </span>
+              )}
               <button
                 type="button"
                 className="pill mono telemetry-pill-btn"
@@ -383,18 +434,26 @@ export function RemoteFloatingHud({
                   </button>
                 </div>
               )}
-              <div className="segmented" role="group" aria-label={COPY.remote.presetGroupAria} style={{ flexWrap: 'wrap' }}>
-                {QUALITY_PRESETS.map((preset) => (
+              <div className="segmented" role="group" aria-label={COPY.remote.qualityTierGroupAria} style={{ flexWrap: 'wrap' }}>
+                {QUALITY_TIERS.map((tier) => (
                   <button
-                    key={preset.id}
+                    key={tier.id}
                     type="button"
                     className="segmented-btn"
-                    data-selected={activePreset === preset.id}
-                    aria-pressed={activePreset === preset.id}
-                    data-testid={`preset-${preset.id}`}
-                    onClick={() => onPresetSelect(preset)}
+                    data-selected={resolvedTier === tier.id}
+                    aria-pressed={resolvedTier === tier.id}
+                    data-testid={`preset-${tier.id}`}
+                    title={tier.description}
+                    onClick={() => {
+                      if (onTierSelect) {
+                        onTierSelect(tier.id);
+                      } else {
+                        const preset = QUALITY_PRESETS.find((p) => p.id === tier.id) ?? QUALITY_PRESETS[1];
+                        onPresetSelect(preset);
+                      }
+                    }}
                   >
-                    {PRESET_LABELS[preset.id]}
+                    {TIER_LABELS[tier.id]}
                   </button>
                 ))}
               </div>

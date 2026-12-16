@@ -49,6 +49,9 @@ const FILE_CHANNEL_LOW_WATER_BYTES = 128 * 1024;
 const FILE_OFFER_TIMEOUT_MS = 15_000;
 const FILE_DRAIN_POLL_MS = 12;
 const FILE_PROGRESS_EMIT_INTERVAL_MS = 80;
+const POINTER_CHANNEL_HIGH_WATER_BYTES = 8192;
+const POINTER_CHANNEL_LOW_WATER_BYTES = 4096;
+const POINTER_DRAIN_FALLBACK_MS = 16;
 const TOUCH_RADIUS_MAX_PX = 200;
 const fileIdEncoder = new TextEncoder();
 
@@ -186,6 +189,12 @@ export class RemoteSessionController {
   private readonly pointerChannel: RTCDataChannel;
   private readonly controlChannel: RTCDataChannel;
   private inputSeq = 0;
+  private pendingAbsMove: Extract<PointerMessage, { type: 'mouse_move' }> | null = null;
+  private pendingRelMove: Extract<PointerMessage, { type: 'mouse_move_relative' }> | null = null;
+  private pendingWheel: Extract<PointerMessage, { type: 'mouse_wheel' }> | null = null;
+  private pendingTouchMove: Extract<PointerMessage, { type: 'touch_move' }> | null = null;
+  private readonly pendingGamepads = new Map<number, Extract<PointerMessage, { type: 'gamepad_state' }>>();
+  private pointerFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastCursorState: RemoteCursorState | null = null;
   private cursorStateListener: ((state: RemoteCursorState) => void) | null = null;
   private readonly mediaKeyChannel: RTCDataChannel;
@@ -381,6 +390,7 @@ export class RemoteSessionController {
     x?: number,
     y?: number,
   ): void {
+    this.flushPendingPointerIfReady();
     this.sendControl({
       type: 'mouse_button',
       seq: this.nextInputSeq(),
@@ -419,6 +429,7 @@ export class RemoteSessionController {
     if (sanitized.length === 0 && phase !== 'cancel' && phase !== 'up') {
       return false;
     }
+    this.flushPendingPointerIfReady();
     return this.sendControl({
       type: 'touch_event',
       seq: this.nextInputSeq(),
@@ -430,6 +441,7 @@ export class RemoteSessionController {
   /** 发送标准 `KeyboardEvent.code` 按键事件。 */
   public sendKeyEvent(code: string, pressed: boolean): void {
     if (!code) return;
+    this.flushPendingPointerIfReady();
     this.sendControl({ type: 'key_event', code, pressed });
   }
 
@@ -919,6 +931,8 @@ export class RemoteSessionController {
     this.controlChannel.onopen = null;
     this.controlChannel.onmessage = null;
     this.pointerChannel.onmessage = null;
+    this.pointerChannel.onbufferedamountlow = null;
+    this.clearPendingPointer();
     this.cursorStateListener = null;
     this.lastCursorState = null;
     this.mediaChannel.onmessage = null;
@@ -950,12 +964,213 @@ export class RemoteSessionController {
     this.negotiationTimer = null;
   }
 
-  /** 通过低延迟通道发送指针帧，通道未就绪或缓冲积压时丢弃。 */
+  /** 清理尚未冲刷的指针待发消息与兜底定时器。 */
+  private clearPointerFlushTimer(): void {
+    if (this.pointerFlushTimer === null) return;
+    globalThis.clearTimeout(this.pointerFlushTimer);
+    this.pointerFlushTimer = null;
+  }
+
+  private hasPendingPointer(): boolean {
+    return (
+      this.pendingAbsMove !== null ||
+      this.pendingRelMove !== null ||
+      this.pendingWheel !== null ||
+      this.pendingTouchMove !== null ||
+      this.pendingGamepads.size > 0
+    );
+  }
+
+  private clearPendingPointer(): void {
+    this.pendingAbsMove = null;
+    this.pendingRelMove = null;
+    this.pendingWheel = null;
+    this.pendingTouchMove = null;
+    this.pendingGamepads.clear();
+    this.clearPointerFlushTimer();
+  }
+
+  private coalescePendingPointer(message: PointerMessage): void {
+    switch (message.type) {
+      case 'mouse_move':
+        this.pendingAbsMove = message;
+        this.pendingRelMove = null;
+        break;
+      case 'mouse_move_relative':
+        if (this.pendingRelMove) {
+          this.pendingRelMove = {
+            type: 'mouse_move_relative',
+            seq: message.seq,
+            dx: this.pendingRelMove.dx + message.dx,
+            dy: this.pendingRelMove.dy + message.dy,
+          };
+        } else {
+          this.pendingRelMove = message;
+        }
+        break;
+      case 'mouse_wheel':
+        if (this.pendingWheel) {
+          this.pendingWheel = {
+            type: 'mouse_wheel',
+            delta_x: this.pendingWheel.delta_x + message.delta_x,
+            delta_y: this.pendingWheel.delta_y + message.delta_y,
+          };
+        } else {
+          this.pendingWheel = message;
+        }
+        break;
+      case 'touch_move':
+        this.pendingTouchMove = message;
+        break;
+      case 'gamepad_state':
+        this.pendingGamepads.set(message.slot, message);
+        break;
+      case 'cursor_state':
+        break;
+    }
+  }
+
+  private sendPointerRaw(message: PointerMessage): boolean {
+    try {
+      this.pointerChannel.send(JSON.stringify(message));
+      return true;
+    } catch {
+      // 忽略关闭瞬间的发送失败
+      return false;
+    }
+  }
+
+  private flushPendingPointerIfReady(): void {
+    if (
+      !this.disposed &&
+      this.pointerChannel.readyState === 'open' &&
+      this.hasPendingPointer() &&
+      (this.pointerChannel.bufferedAmount ?? 0) <= POINTER_CHANNEL_HIGH_WATER_BYTES
+    ) {
+      this.flushPendingPointer();
+    }
+  }
+
+  /** 在指针通道出现背压时安排缓冲排空冲刷（事件驱动 + 16ms 兜底定时器）。 */
+  private schedulePointerFlush(): void {
+    try {
+      this.pointerChannel.bufferedAmountLowThreshold = POINTER_CHANNEL_LOW_WATER_BYTES;
+    } catch {
+      // 部分测试替身或浏览器环境可能限制写入阈值。
+    }
+    if (this.pointerFlushTimer !== null) return;
+    this.pointerFlushTimer = globalThis.setTimeout(() => {
+      this.pointerFlushTimer = null;
+      this.flushPendingPointer();
+    }, POINTER_DRAIN_FALLBACK_MS);
+  }
+
+  /** 缓冲排空后按序补发各类型待发指针消息，保证最终光标落点、滚轮、触控与手柄帧永不丢失。 */
+  private flushPendingPointer(): void {
+    if (this.disposed || this.pointerChannel.readyState !== 'open') {
+      this.clearPendingPointer();
+      return;
+    }
+    if (!this.hasPendingPointer()) {
+      this.clearPointerFlushTimer();
+      return;
+    }
+
+    const canSend = () =>
+      !this.disposed &&
+      this.pointerChannel.readyState === 'open' &&
+      (this.pointerChannel.bufferedAmount ?? 0) <= POINTER_CHANNEL_HIGH_WATER_BYTES;
+
+    const sendSlot = (msg: PointerMessage): boolean => {
+      if (this.sendPointerRaw(msg)) return true;
+      if (this.disposed || this.pointerChannel.readyState !== 'open') {
+        this.clearPendingPointer();
+      }
+      return false;
+    };
+
+    if (this.pendingAbsMove) {
+      if (!canSend()) {
+        this.schedulePointerFlush();
+        return;
+      }
+      const msg = this.pendingAbsMove;
+      this.pendingAbsMove = null;
+      if (!sendSlot(msg)) return;
+    }
+
+    if (this.pendingRelMove) {
+      if (!canSend()) {
+        this.schedulePointerFlush();
+        return;
+      }
+      const msg = this.pendingRelMove;
+      this.pendingRelMove = null;
+      if (!sendSlot(msg)) return;
+    }
+
+    if (this.pendingWheel) {
+      if (!canSend()) {
+        this.schedulePointerFlush();
+        return;
+      }
+      const msg = this.pendingWheel;
+      this.pendingWheel = null;
+      if (!sendSlot(msg)) return;
+    }
+
+    if (this.pendingTouchMove) {
+      if (!canSend()) {
+        this.schedulePointerFlush();
+        return;
+      }
+      const msg = this.pendingTouchMove;
+      this.pendingTouchMove = null;
+      if (!sendSlot(msg)) return;
+    }
+
+    for (const [slot, msg] of this.pendingGamepads) {
+      if (!canSend()) {
+        this.schedulePointerFlush();
+        return;
+      }
+      this.pendingGamepads.delete(slot);
+      if (!sendSlot(msg)) return;
+    }
+
+    if (!this.hasPendingPointer()) {
+      this.clearPointerFlushTimer();
+    }
+  }
+
+  /** 通过低延迟通道发送指针帧；缓冲积压时按类型分槽合批，排空后按序补发。 */
   private sendPointer(message: PointerMessage): void {
     if (this.disposed || this.pointerChannel.readyState !== 'open') return;
-    // 若发送缓冲区积压，丢弃旧指针帧，避免堆积引入输入延迟
-    if (this.pointerChannel.bufferedAmount > 8192) return;
-    this.pointerChannel.send(JSON.stringify(message));
+    if ((this.pointerChannel.bufferedAmount ?? 0) > POINTER_CHANNEL_HIGH_WATER_BYTES) {
+      this.coalescePendingPointer(message);
+      this.schedulePointerFlush();
+      return;
+    }
+
+    if (this.hasPendingPointer()) {
+      if (message.type === 'mouse_move') {
+        // 新绝对位置直接覆盖旧待发绝对与相对位移，无需先发旧坐标。
+        this.pendingAbsMove = null;
+        this.pendingRelMove = null;
+        this.flushPendingPointer();
+        if ((this.pointerChannel.bufferedAmount ?? 0) > POINTER_CHANNEL_HIGH_WATER_BYTES) {
+          this.pendingAbsMove = message;
+          this.schedulePointerFlush();
+          return;
+        }
+      } else {
+        this.coalescePendingPointer(message);
+        this.flushPendingPointer();
+        return;
+      }
+    }
+
+    this.sendPointerRaw(message);
   }
 
   /** 通过可靠通道排队发送控制帧，连接已释放或通道未就绪时返回 false。 */
@@ -1039,6 +1254,15 @@ export class RemoteSessionController {
       this.callbacks.onDataChannelReady();
       this.requestKeyframe();
       this.requestAgentSnapshot();
+    };
+
+    try {
+      this.pointerChannel.bufferedAmountLowThreshold = POINTER_CHANNEL_LOW_WATER_BYTES;
+    } catch {
+      // 部分测试替身或浏览器环境可能限制写入阈值。
+    }
+    this.pointerChannel.onbufferedamountlow = () => {
+      this.flushPendingPointer();
     };
 
     this.pointerChannel.onmessage = ({ data }) => {

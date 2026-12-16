@@ -1,0 +1,1261 @@
+package com.bugyuan64.telekin.media
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Message
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Single encoded video access unit delivered from `telekin-core`.
+ */
+data class EncodedAu(
+    val data: ByteArray,
+    val ptsUs: Long,
+    val isKeyframe: Boolean,
+    val codecMime: String,
+    val width: Int,
+    val height: Int,
+    val receivedAtMs: Long,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EncodedAu) return false
+        return ptsUs == other.ptsUs &&
+            isKeyframe == other.isKeyframe &&
+            codecMime == other.codecMime &&
+            width == other.width &&
+            height == other.height &&
+            receivedAtMs == other.receivedAtMs &&
+            data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int {
+        var result = data.contentHashCode()
+        result = 31 * result + ptsUs.hashCode()
+        result = 31 * result + isKeyframe.hashCode()
+        result = 31 * result + codecMime.hashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + receivedAtMs.hashCode()
+        return result
+    }
+}
+
+/**
+ * Low-latency bounded video AU queue (pure JVM-testable, zero Android dependencies).
+ *
+ * Policy:
+ * - Capped to [maxDepth] (default 2) so decode latency cannot accumulate.
+ * - Always preserves the latest keyframe over delta frames when full.
+ * - Supports [requeueFront] so a keyframe rejected on temporary codec input saturation stays
+ *   ahead of newer delta frames.
+ * - On dequeue ([poll]), drops non-keyframes older than [staleDeltaThresholdMs] (default 120ms)
+ *   and increments [droppedStale].
+ */
+class VideoAuQueue(
+    val maxDepth: Int = DEFAULT_MAX_DEPTH,
+    val staleDeltaThresholdMs: Long = DEFAULT_STALE_DELTA_THRESHOLD_MS,
+) {
+    private val lock = Any()
+    private val items = ArrayList<EncodedAu>(maxDepth.coerceAtLeast(1) + 1)
+
+    @Volatile
+    var droppedOverflow: Long = 0L
+        private set
+
+    @Volatile
+    var droppedStale: Long = 0L
+        private set
+
+    val size: Int
+        get() = synchronized(lock) { items.size }
+
+    val isEmpty: Boolean
+        get() = synchronized(lock) { items.isEmpty() }
+
+    /**
+     * Non-blocking O(1) offer. Drops the oldest non-keyframe first if the queue is full,
+     * always preserving the latest keyframe.
+     */
+    fun offer(au: EncodedAu): Boolean = synchronized(lock) {
+        if (maxDepth <= 0) {
+            droppedOverflow++
+            return false
+        }
+        while (items.size >= maxDepth) {
+            val oldestDeltaIdx = items.indexOfFirst { !it.isKeyframe }
+            if (oldestDeltaIdx >= 0) {
+                items.removeAt(oldestDeltaIdx)
+                droppedOverflow++
+            } else if (au.isKeyframe || items.size > 1) {
+                // Only keyframes are queued; evict the oldest keyframe so the latest survives.
+                items.removeAt(0)
+                droppedOverflow++
+            } else {
+                // maxDepth == 1 and the sole queued frame is a keyframe while incoming is a delta:
+                // keep the keyframe and drop the incoming delta.
+                droppedOverflow++
+                return false
+            }
+        }
+        items.add(au)
+        true
+    }
+
+    /**
+     * Places a previously polled AU (typically a keyframe rejected when `dequeueInputBuffer`
+     * returns `< 0`) back at the front of the queue (index 0) ahead of any newer P-frames.
+     */
+    fun requeueFront(au: EncodedAu) {
+        synchronized(lock) {
+            if (maxDepth <= 0) {
+                droppedOverflow++
+                return
+            }
+            if (items.size >= maxDepth &&
+                au.isKeyframe &&
+                items.any { it.isKeyframe && it.ptsUs >= au.ptsUs }
+            ) {
+                // A newer keyframe is already queued; do not displace it with an older keyframe.
+                droppedOverflow++
+                return
+            }
+            while (items.size >= maxDepth) {
+                val lastDeltaIdx = items.indexOfLast { !it.isKeyframe }
+                if (lastDeltaIdx >= 0) {
+                    items.removeAt(lastDeltaIdx)
+                    droppedOverflow++
+                } else {
+                    items.removeAt(0)
+                    droppedOverflow++
+                }
+            }
+            items.add(0, au)
+        }
+    }
+
+    /**
+     * Dequeues the next valid AU, skipping non-keyframes older than [staleDeltaThresholdMs].
+     */
+    fun poll(nowMs: Long): EncodedAu? = synchronized(lock) {
+        while (items.isNotEmpty()) {
+            val head = items.removeAt(0)
+            if (!head.isKeyframe && (nowMs - head.receivedAtMs) > staleDeltaThresholdMs) {
+                droppedStale++
+                continue
+            }
+            return head
+        }
+        return null
+    }
+
+    fun peek(): EncodedAu? = synchronized(lock) { items.firstOrNull() }
+
+    fun clear() = synchronized(lock) {
+        items.clear()
+    }
+
+    fun resetStats() = synchronized(lock) {
+        droppedOverflow = 0L
+        droppedStale = 0L
+    }
+
+    companion object {
+        const val DEFAULT_MAX_DEPTH = 2
+        const val DEFAULT_STALE_DELTA_THRESHOLD_MS = 120L
+    }
+}
+
+/**
+ * Pure JVM-testable state machine governing `waitingForKeyframe` recovery transitions so
+ * lost delta frames (queue overflow, stale eviction, or saturated codec input buffers) never
+ * cause subsequent P-frames to be fed into the decoder without a clean keyframe resync.
+ */
+class VideoDecodeRecoveryTracker(
+    initialWaitingForKeyframe: Boolean = true,
+) {
+    var waitingForKeyframe: Boolean = initialWaitingForKeyframe
+        private set
+
+    var lastObservedOverflow: Long = 0L
+        private set
+
+    /**
+     * Checks whether [currentOverflow] increased since the last drain tick.
+     * When true, locks [waitingForKeyframe] = true and returns `true` to request a keyframe.
+     * (If the next polled frame is a keyframe, it will still decode cleanly and clear the lock.)
+     */
+    fun observeOverflow(currentOverflow: Long): Boolean {
+        if (currentOverflow > lastObservedOverflow) {
+            lastObservedOverflow = currentOverflow
+            waitingForKeyframe = true
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Records whether stale delta frames were evicted while polling the queue.
+     * When [droppedStaleDelta] is true, locks [waitingForKeyframe] = true and returns `true`
+     * to request a keyframe.
+     */
+    fun observeStaleDrop(droppedStaleDelta: Boolean): Boolean {
+        if (droppedStaleDelta) {
+            waitingForKeyframe = true
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Returns `true` if [au] can be queued into the codec now. Non-keyframes arriving while
+     * [waitingForKeyframe] is true are skipped (`false`) until a keyframe arrives.
+     */
+    fun shouldFeedFrame(au: EncodedAu): Boolean = !waitingForKeyframe || au.isKeyframe
+
+    /**
+     * Records that [au] was successfully fed to `MediaCodec`.
+     * A queued keyframe re-establishes the reference chain and clears [waitingForKeyframe].
+     */
+    fun onFrameQueued(au: EncodedAu) {
+        if (au.isKeyframe) {
+            waitingForKeyframe = false
+        }
+    }
+
+    /**
+     * Handles `dequeueInputBuffer(...) < 0` (codec input buffer momentarily saturated).
+     *
+     * - If [au] is a keyframe: returns `false` (caller re-queues it at the front of [VideoAuQueue]).
+     * - If [au] is a non-keyframe: dropping this P-frame breaks subsequent P-frame references,
+     *   so this locks [waitingForKeyframe] = true and returns `true` to request a keyframe.
+     */
+    fun onInputBufferUnavailable(au: EncodedAu): Boolean {
+        if (au.isKeyframe) {
+            return false
+        }
+        waitingForKeyframe = true
+        return true
+    }
+
+    /**
+     * Forces the tracker into keyframe-wait mode (on surface detach, reconfigure, or codec error).
+     */
+    fun markWaitingForKeyframe() {
+        waitingForKeyframe = true
+    }
+
+    fun reset(waitingForKeyframe: Boolean = true, overflowBaseline: Long = 0L) {
+        this.waitingForKeyframe = waitingForKeyframe
+        this.lastObservedOverflow = overflowBaseline
+    }
+}
+
+private data class VideoDecoderConfig(
+    val codecMime: String,
+    val width: Int,
+    val height: Int,
+    val sps: ByteArray,
+    val pps: ByteArray,
+    val hdr10: Boolean = false,
+    val yuv444: Boolean = false,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is VideoDecoderConfig) return false
+        return codecMime == other.codecMime &&
+            width == other.width &&
+            height == other.height &&
+            hdr10 == other.hdr10 &&
+            yuv444 == other.yuv444 &&
+            sps.contentEquals(other.sps) &&
+            pps.contentEquals(other.pps)
+    }
+
+    override fun hashCode(): Int {
+        var result = codecMime.hashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + hdr10.hashCode()
+        result = 31 * result + yuv444.hashCode()
+        result = 31 * result + sps.contentHashCode()
+        result = 31 * result + pps.contentHashCode()
+        return result
+    }
+}
+
+/**
+ * Pure JVM-testable state machine governing `Surface` attach/detach/reconfigure/timeout lifecycles
+ * so a stale `surfaceDestroyed`, `onDispose`, or timed-out detach never leaves `MediaCodec`
+ * bound to or rendering onto a destroyed `Surface`.
+ */
+class SurfaceDetachCoordinator {
+    private val lock = Any()
+    private var attachGeneration: Long = 0L
+    private var desiredSurfaceId: Int? = null
+    private var activeSurfaceId: Int? = null
+    private var pendingDetachCount: Int = 0
+    private val invalidatedSurfaceIds = LinkedHashSet<Int>()
+
+    @Volatile
+    var surfaceDetaching: Boolean = false
+        private set
+
+    @Volatile
+    var timedOutDetachCount: Int = 0
+        private set
+
+    fun onAttachRequested(surfaceId: Int): Long = synchronized(lock) {
+        invalidatedSurfaceIds.remove(surfaceId)
+        val gen = ++attachGeneration
+        desiredSurfaceId = surfaceId
+        if (pendingDetachCount == 0) {
+            surfaceDetaching = false
+        }
+        gen
+    }
+
+    fun canCommitAttach(surfaceId: Int, generation: Long): Boolean = synchronized(lock) {
+        !surfaceDetaching &&
+            desiredSurfaceId == surfaceId &&
+            generation == attachGeneration &&
+            surfaceId !in invalidatedSurfaceIds
+    }
+
+    fun markAttached(surfaceId: Int) = synchronized(lock) {
+        activeSurfaceId = surfaceId
+    }
+
+    fun onDetachRequested(targetSurfaceId: Int?): Boolean = synchronized(lock) {
+        if (targetSurfaceId != null) {
+            recordInvalidatedLocked(targetSurfaceId)
+        } else {
+            desiredSurfaceId?.let(::recordInvalidatedLocked)
+            activeSurfaceId?.let(::recordInvalidatedLocked)
+        }
+        if (targetSurfaceId == null || desiredSurfaceId == targetSurfaceId) {
+            desiredSurfaceId = null
+        }
+        val shouldDispatch = targetSurfaceId == null ||
+            activeSurfaceId == targetSurfaceId ||
+            desiredSurfaceId == null
+        pendingDetachCount++
+        surfaceDetaching = true
+        shouldDispatch
+    }
+
+    fun onDetachDispatchFailed() = synchronized(lock) {
+        if (pendingDetachCount > 0) {
+            pendingDetachCount--
+        }
+        if (pendingDetachCount == 0) {
+            surfaceDetaching = false
+        }
+    }
+
+    fun onDetachTimedOut(targetSurfaceId: Int?) = synchronized(lock) {
+        timedOutDetachCount++
+        if (targetSurfaceId != null) {
+            recordInvalidatedLocked(targetSurfaceId)
+        } else {
+            activeSurfaceId?.let(::recordInvalidatedLocked)
+            desiredSurfaceId?.let(::recordInvalidatedLocked)
+        }
+        if (targetSurfaceId == null || desiredSurfaceId == targetSurfaceId) {
+            desiredSurfaceId = null
+        }
+    }
+
+    fun onWorkerHandleDetach(targetSurfaceId: Int?): Boolean = synchronized(lock) {
+        val shouldRelease = targetSurfaceId == null || activeSurfaceId == targetSurfaceId
+        if (shouldRelease) {
+            activeSurfaceId?.let(::recordInvalidatedLocked)
+            activeSurfaceId = null
+        }
+        shouldRelease
+    }
+
+    fun onWorkerFinishDetach(released: Boolean) = synchronized(lock) {
+        if (pendingDetachCount > 0) {
+            pendingDetachCount--
+        }
+        if (pendingDetachCount == 0 && !released) {
+            surfaceDetaching = false
+        }
+    }
+
+    fun isSurfaceValidForCodec(surfaceId: Int): Boolean = synchronized(lock) {
+        !surfaceDetaching &&
+            activeSurfaceId == surfaceId &&
+            surfaceId !in invalidatedSurfaceIds
+    }
+
+    fun onRelease() = synchronized(lock) {
+        desiredSurfaceId?.let(::recordInvalidatedLocked)
+        activeSurfaceId?.let(::recordInvalidatedLocked)
+        desiredSurfaceId = null
+        activeSurfaceId = null
+        surfaceDetaching = true
+    }
+
+    fun activeSurfaceIdentity(): Int? = synchronized(lock) { activeSurfaceId }
+
+    fun desiredSurfaceIdentity(): Int? = synchronized(lock) { desiredSurfaceId }
+
+    private fun recordInvalidatedLocked(surfaceId: Int) {
+        invalidatedSurfaceIds.add(surfaceId)
+        while (invalidatedSurfaceIds.size > MAX_TRACKED_INVALIDATED_SURFACES) {
+            val oldest = invalidatedSurfaceIds.firstOrNull() ?: break
+            invalidatedSurfaceIds.remove(oldest)
+        }
+    }
+
+    companion object {
+        private const val MAX_TRACKED_INVALIDATED_SURFACES = 32
+    }
+}
+
+private data class AttachSurfaceRequest(
+    val surface: Surface,
+    val surfaceId: Int,
+    val attachGeneration: Long,
+)
+
+private data class DetachSurfaceRequest(
+    val targetSurface: Surface?,
+    val targetSurfaceId: Int?,
+    val latch: CountDownLatch,
+)
+
+/**
+ * Hardware-accelerated low-latency [MediaCodec] video decoder rendering directly to a [Surface].
+ *
+ * All [MediaCodec] operations execute exclusively on a dedicated
+ * [Process.THREAD_PRIORITY_URGENT_DISPLAY] worker thread so neither the UI thread nor
+ * Rust/JNI callbacks ever block on codec I/O.
+ */
+class VideoDecoderController(
+    private val onRequestKeyframe: () -> Unit,
+    private val onVideoSizeChanged: (Int, Int) -> Unit,
+    private val onRenderedFps: (Int) -> Unit,
+    private val onError: ((String) -> Unit)? = null,
+    private val onDecoderConfigFallback: ((codecMime: String, hdr10: Boolean, yuv444: Boolean, reason: String) -> Unit)? = null,
+) {
+    val auQueue: VideoAuQueue = VideoAuQueue()
+
+    private val released = AtomicBoolean(false)
+    private val surfaceCoordinator = SurfaceDetachCoordinator()
+
+    private val workerThread = HandlerThread(
+        "TelekinVideoDecoder",
+        Process.THREAD_PRIORITY_URGENT_DISPLAY,
+    ).apply { start() }
+
+    private val workerHandler: Handler = Handler(workerThread.looper) { msg ->
+        handleWorkerMessage(msg)
+        true
+    }
+
+    // Worker-thread-only state below.
+    private var activeSurface: Surface? = null
+    private var activeSurfaceId: Int? = null
+    private var desiredConfig: VideoDecoderConfig? = null
+    private var configuredConfig: VideoDecoderConfig? = null
+    private var codec: MediaCodec? = null
+    private val recoveryTracker = VideoDecodeRecoveryTracker(initialWaitingForKeyframe = true)
+    private var lastKeyframeRequestAtMs: Long = 0L
+    private var lastReportedWidth: Int = 0
+    private var lastReportedHeight: Int = 0
+    private var renderedFramesInWindow: Int = 0
+    private var fpsWindowStartMs: Long = SystemClock.elapsedRealtime()
+    private val bufferInfo = MediaCodec.BufferInfo()
+
+    init {
+        workerHandler.sendEmptyMessageDelayed(MSG_FPS_TICK, FPS_REPORT_INTERVAL_MS)
+    }
+
+    fun attachSurface(surface: Surface) {
+        if (released.get()) return
+        val surfaceId = System.identityHashCode(surface)
+        val gen = surfaceCoordinator.onAttachRequested(surfaceId)
+        workerHandler.obtainMessage(
+            MSG_ATTACH_SURFACE,
+            AttachSurfaceRequest(surface, surfaceId, gen),
+        ).sendToTarget()
+    }
+
+    /**
+     * Detaches the output [Surface] synchronously (bounded wait) so Android's `surfaceDestroyed`
+     * callback never tears down a surface still bound to [MediaCodec].
+     *
+     * When [surface] is non-null, only tears down the codec if [surface] matches the currently
+     * bound surface (preventing a stale `surfaceDestroyed` or `onDispose` callback from detaching
+     * a newly attached surface during rapid rotation). Passing `null` unconditionally detaches.
+     */
+    fun detachSurface(surface: Surface? = null) {
+        if (released.get()) return
+        val targetId = surface?.let { System.identityHashCode(it) }
+        val latch = CountDownLatch(1)
+        surfaceCoordinator.onDetachRequested(targetId)
+        workerHandler.removeMessages(MSG_DRAIN)
+        val req = DetachSurfaceRequest(targetSurface = surface, targetSurfaceId = targetId, latch = latch)
+        val msg = workerHandler.obtainMessage(MSG_DETACH_SURFACE, req)
+        if (workerHandler.sendMessageAtFrontOfQueue(msg)) {
+            try {
+                val completed = latch.await(SURFACE_DETACH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                if (!completed) {
+                    surfaceCoordinator.onDetachTimedOut(targetId)
+                    Log.e(
+                        TAG,
+                        "detachSurface timed out after ${SURFACE_DETACH_TIMEOUT_MS}ms; " +
+                            "invalidated surfaceId=$targetId so worker aborts any pending configure/render",
+                    )
+                }
+            } catch (_: InterruptedException) {
+                surfaceCoordinator.onDetachTimedOut(targetId)
+                Thread.currentThread().interrupt()
+            }
+        } else {
+            surfaceCoordinator.onDetachDispatchFailed()
+        }
+    }
+
+    fun onVideoConfig(
+        codecMime: String,
+        width: Int,
+        height: Int,
+        sps: ByteArray,
+        pps: ByteArray,
+        hdr10: Boolean = false,
+        yuv444: Boolean = false,
+    ) {
+        if (released.get()) return
+        val cfg = VideoDecoderConfig(
+            codecMime = codecMime.ifBlank { MIME_VIDEO_AVC },
+            width = width.coerceAtLeast(16),
+            height = height.coerceAtLeast(16),
+            sps = sps.copyOf(),
+            pps = pps.copyOf(),
+            hdr10 = hdr10,
+            yuv444 = yuv444,
+        )
+        workerHandler.obtainMessage(MSG_CONFIG, cfg).sendToTarget()
+    }
+
+    /**
+     * Non-blocking O(1) entry point safe to call directly from Rust/JNI callback threads.
+     *
+     * Expects [EncodedAu.receivedAtMs] in monotonic milliseconds (`SystemClock.elapsedRealtime()`).
+     * If `receivedAtMs <= 0`, stamps the current monotonic timestamp automatically.
+     */
+    fun enqueueAu(au: EncodedAu) {
+        if (released.get()) return
+        val stamped = if (au.receivedAtMs <= 0L) {
+            au.copy(receivedAtMs = SystemClock.elapsedRealtime())
+        } else {
+            au
+        }
+        auQueue.offer(stamped)
+        if (!surfaceCoordinator.surfaceDetaching && !workerHandler.hasMessages(MSG_DRAIN)) {
+            workerHandler.sendEmptyMessage(MSG_DRAIN)
+        }
+    }
+
+    fun release() {
+        if (!released.compareAndSet(false, true)) return
+        surfaceCoordinator.onRelease()
+        auQueue.clear()
+        val latch = CountDownLatch(1)
+        workerHandler.removeCallbacksAndMessages(null)
+        val msg = workerHandler.obtainMessage(MSG_RELEASE, latch)
+        if (workerHandler.sendMessageAtFrontOfQueue(msg)) {
+            try {
+                latch.await(RELEASE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        workerThread.quitSafely()
+    }
+
+    private fun handleWorkerMessage(msg: Message) {
+        when (msg.what) {
+            MSG_ATTACH_SURFACE -> {
+                val req = msg.obj as? AttachSurfaceRequest ?: return
+                if (!surfaceCoordinator.canCommitAttach(req.surfaceId, req.attachGeneration) ||
+                    !req.surface.isValid
+                ) {
+                    return
+                }
+                if (activeSurface !== req.surface) {
+                    activeSurface = req.surface
+                    activeSurfaceId = req.surfaceId
+                    surfaceCoordinator.markAttached(req.surfaceId)
+                    reconfigureIfReady(forceReconfigure = true)
+                    scheduleImmediateDrain()
+                }
+            }
+
+            MSG_DETACH_SURFACE -> {
+                val req = msg.obj as? DetachSurfaceRequest
+                try {
+                    val target = req?.targetSurface
+                    val targetId = req?.targetSurfaceId
+                    val coordinatorSaysRelease = surfaceCoordinator.onWorkerHandleDetach(targetId)
+                    if (coordinatorSaysRelease || target == null || activeSurface === target) {
+                        activeSurface = null
+                        activeSurfaceId = null
+                        stopAndReleaseCodec()
+                        recoveryTracker.markWaitingForKeyframe()
+                    }
+                } finally {
+                    surfaceCoordinator.onWorkerFinishDetach(released.get())
+                    req?.latch?.countDown()
+                }
+                if (!released.get() && !surfaceCoordinator.surfaceDetaching && activeSurface != null && !auQueue.isEmpty) {
+                    scheduleImmediateDrain()
+                }
+            }
+
+            MSG_CONFIG -> {
+                val cfg = msg.obj as? VideoDecoderConfig ?: return
+                val changed = desiredConfig != cfg
+                desiredConfig = cfg
+                if (changed || codec == null) {
+                    reconfigureIfReady(forceReconfigure = changed)
+                    scheduleImmediateDrain()
+                }
+            }
+
+            MSG_DRAIN -> {
+                drainPipeline()
+            }
+
+            MSG_FPS_TICK -> {
+                reportFpsWindow()
+                if (!released.get()) {
+                    workerHandler.sendEmptyMessageDelayed(MSG_FPS_TICK, FPS_REPORT_INTERVAL_MS)
+                }
+            }
+
+            MSG_RELEASE -> {
+                activeSurface = null
+                activeSurfaceId = null
+                desiredConfig = null
+                stopAndReleaseCodec()
+                (msg.obj as? CountDownLatch)?.countDown()
+            }
+        }
+    }
+
+    private fun drainPipeline() {
+        if (released.get() || surfaceCoordinator.surfaceDetaching) return
+        val surface = activeSurface
+        val surfaceId = activeSurfaceId
+        if (surface == null || surfaceId == null || !surface.isValid ||
+            !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+        ) {
+            if (codec != null) {
+                activeSurface = null
+                activeSurfaceId = null
+                stopAndReleaseCodec()
+                recoveryTracker.markWaitingForKeyframe()
+            }
+            return
+        }
+
+        // Detect queue overflow since last drain: lock waitingForKeyframe and request resync.
+        // If the next polled frame is a keyframe, it will decode cleanly and clear the lock.
+        if (recoveryTracker.observeOverflow(auQueue.droppedOverflow)) {
+            requestKeyframeThrottled()
+        }
+
+        val nowMs = SystemClock.elapsedRealtime()
+        val staleBefore = auQueue.droppedStale
+        val au = auQueue.poll(nowMs)
+        if (recoveryTracker.observeStaleDrop(auQueue.droppedStale > staleBefore)) {
+            requestKeyframeThrottled()
+        }
+
+        if (au != null) {
+            processAccessUnit(au)
+        }
+
+        drainOutputBuffers()
+
+        if (!released.get() && !surfaceCoordinator.surfaceDetaching && !auQueue.isEmpty && !workerHandler.hasMessages(MSG_DRAIN)) {
+            workerHandler.sendEmptyMessage(MSG_DRAIN)
+        }
+    }
+
+    private fun processAccessUnit(au: EncodedAu) {
+        if (released.get() || surfaceCoordinator.surfaceDetaching) return
+
+        // Bootstrap config from an inline keyframe if onVideoConfig was not called yet.
+        val existingConfig = desiredConfig
+        if (existingConfig == null) {
+            if (au.width > 0 && au.height > 0 && au.isKeyframe) {
+                val mime = au.codecMime.ifBlank { MIME_VIDEO_AVC }
+                val (sps, pps) = extractInlineConfigForMime(mime, au.data)
+                desiredConfig = VideoDecoderConfig(
+                    codecMime = mime,
+                    width = au.width,
+                    height = au.height,
+                    sps = sps,
+                    pps = pps,
+                )
+            } else {
+                recoveryTracker.markWaitingForKeyframe()
+                requestKeyframeThrottled()
+                return
+            }
+        } else if (
+            au.width > 0 &&
+            au.height > 0 &&
+            (au.width != existingConfig.width ||
+                au.height != existingConfig.height ||
+                (au.codecMime.isNotBlank() &&
+                    !au.codecMime.equals(existingConfig.codecMime, ignoreCase = true)))
+        ) {
+            val targetMime = au.codecMime.ifBlank { existingConfig.codecMime }
+            val mimeChanged = !targetMime.equals(existingConfig.codecMime, ignoreCase = true)
+            val (extractedSps, extractedPps) = if (au.isKeyframe) {
+                extractInlineConfigForMime(targetMime, au.data)
+            } else {
+                ByteArray(0) to ByteArray(0)
+            }
+            val nextSps = when {
+                extractedSps.isNotEmpty() -> extractedSps
+                mimeChanged -> ByteArray(0)
+                else -> existingConfig.sps
+            }
+            val nextPps = when {
+                extractedPps.isNotEmpty() -> extractedPps
+                mimeChanged -> ByteArray(0)
+                else -> existingConfig.pps
+            }
+            desiredConfig = existingConfig.copy(
+                codecMime = targetMime,
+                width = au.width,
+                height = au.height,
+                sps = nextSps,
+                pps = nextPps,
+            )
+            reconfigureIfReady(forceReconfigure = true)
+        } else if (
+            au.isKeyframe &&
+            existingConfig.sps.isEmpty() &&
+            existingConfig.pps.isEmpty() &&
+            (existingConfig.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) ||
+                existingConfig.codecMime.equals(MIME_VIDEO_HEVC, ignoreCase = true))
+        ) {
+            val (extractedSps, extractedPps) = extractInlineConfigForMime(existingConfig.codecMime, au.data)
+            if (extractedSps.isNotEmpty() || extractedPps.isNotEmpty()) {
+                desiredConfig = existingConfig.copy(
+                    sps = extractedSps,
+                    pps = extractedPps,
+                )
+                reconfigureIfReady(forceReconfigure = true)
+            }
+        }
+
+        if (codec == null) {
+            reconfigureIfReady(forceReconfigure = false)
+        }
+        val activeCodec = codec ?: return
+
+        if (!recoveryTracker.shouldFeedFrame(au)) {
+            requestKeyframeThrottled()
+            return
+        }
+
+        try {
+            val inputIndex = activeCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+            if (inputIndex < 0) {
+                // Codec input buffers momentarily saturated: preserve keyframes at the head,
+                // and for dropped P-frames lock onto waitingForKeyframe to prevent corruption.
+                if (au.isKeyframe) {
+                    auQueue.requeueFront(au)
+                } else if (recoveryTracker.onInputBufferUnavailable(au)) {
+                    requestKeyframeThrottled()
+                }
+                drainOutputBuffers()
+                scheduleShortDrain()
+                return
+            }
+
+            val inputBuffer = activeCodec.getInputBuffer(inputIndex)
+            if (inputBuffer == null || inputBuffer.capacity() < au.data.size) {
+                activeCodec.queueInputBuffer(inputIndex, 0, 0, au.ptsUs, 0)
+                handleCodecFailure("Input buffer too small for AU (${au.data.size} bytes)")
+                return
+            }
+
+            inputBuffer.clear()
+            inputBuffer.put(au.data)
+            val flags = if (au.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            activeCodec.queueInputBuffer(inputIndex, 0, au.data.size, au.ptsUs, flags)
+            recoveryTracker.onFrameQueued(au)
+            scheduleShortDrain()
+        } catch (t: Throwable) {
+            handleCodecFailure("MediaCodec queueInputBuffer failed: ${t.message}")
+        }
+    }
+
+    private fun drainOutputBuffers() {
+        if (released.get() || surfaceCoordinator.surfaceDetaching) return
+        val surface = activeSurface
+        val surfaceId = activeSurfaceId
+        if (surface == null || surfaceId == null || !surface.isValid ||
+            !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+        ) {
+            return
+        }
+        val activeCodec = codec ?: return
+
+        try {
+            var drained = 0
+            while (drained < MAX_OUTPUT_DRAIN_PER_TICK) {
+                if (released.get() || surfaceCoordinator.surfaceDetaching ||
+                    !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+                ) {
+                    break
+                }
+                val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
+                when {
+                    outIndex >= 0 -> {
+                        val render = !surfaceCoordinator.surfaceDetaching &&
+                            surfaceCoordinator.isSurfaceValidForCodec(surfaceId) &&
+                            bufferInfo.size > 0 &&
+                            activeSurface?.isValid == true
+                        activeCodec.releaseOutputBuffer(outIndex, render)
+                        if (render) {
+                            renderedFramesInWindow++
+                        }
+                        drained++
+                    }
+
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        handleOutputFormatChanged(activeCodec.outputFormat)
+                    }
+
+                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        break
+                    }
+
+                    else -> {
+                        break
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            handleCodecFailure("MediaCodec dequeueOutputBuffer failed: ${t.message}")
+        }
+    }
+
+    private fun handleOutputFormatChanged(format: MediaFormat) {
+        val width = if (
+            format.containsKey("crop-left") && format.containsKey("crop-right")
+        ) {
+            format.getInteger("crop-right") - format.getInteger("crop-left") + 1
+        } else if (format.containsKey(MediaFormat.KEY_WIDTH)) {
+            format.getInteger(MediaFormat.KEY_WIDTH)
+        } else {
+            desiredConfig?.width ?: 0
+        }
+
+        val height = if (
+            format.containsKey("crop-top") && format.containsKey("crop-bottom")
+        ) {
+            format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1
+        } else if (format.containsKey(MediaFormat.KEY_HEIGHT)) {
+            format.getInteger(MediaFormat.KEY_HEIGHT)
+        } else {
+            desiredConfig?.height ?: 0
+        }
+
+        if (width > 0 && height > 0 && (width != lastReportedWidth || height != lastReportedHeight)) {
+            lastReportedWidth = width
+            lastReportedHeight = height
+            onVideoSizeChanged(width, height)
+        }
+    }
+
+    private fun reconfigureIfReady(forceReconfigure: Boolean) {
+        if (released.get() || surfaceCoordinator.surfaceDetaching) return
+        val surface = activeSurface
+        val surfaceId = activeSurfaceId
+        val cfg = desiredConfig
+        if (surface == null || surfaceId == null || !surface.isValid || cfg == null ||
+            !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+        ) {
+            return
+        }
+        if (!forceReconfigure && codec != null && configuredConfig == cfg) return
+
+        stopAndReleaseCodec()
+        recoveryTracker.markWaitingForKeyframe()
+
+        val created = try {
+            MediaCodec.createDecoderByType(cfg.codecMime)
+        } catch (t: Throwable) {
+            val reason = "Unable to create decoder for ${cfg.codecMime}: ${t.message}"
+            handleCodecFailure(reason)
+            notifyFallbackIfAdvanced(cfg, reason)
+            return
+        }
+
+        // Re-check surface validity right before binding Surface to MediaCodec.
+        if (released.get() || surfaceCoordinator.surfaceDetaching ||
+            !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+        ) {
+            runCatching { created.release() }
+            return
+        }
+
+        var configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = true)
+        if (!configuredOk && !released.get() && !surfaceCoordinator.surfaceDetaching &&
+            surface.isValid && surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+        ) {
+            try {
+                created.reset()
+            } catch (_: Throwable) {
+                // Ignore reset failure; fallback configure will catch if invalid.
+            }
+            configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = false)
+        }
+
+        if (!configuredOk) {
+            try {
+                created.release()
+            } catch (_: Throwable) {
+                // Ignore cleanup failure.
+            }
+            val reason = "Failed to configure MediaCodec for ${cfg.codecMime} ${cfg.width}x${cfg.height} (hdr10=${cfg.hdr10}, yuv444=${cfg.yuv444})"
+            handleCodecFailure(reason)
+            notifyFallbackIfAdvanced(cfg, reason)
+            return
+        }
+
+        // Final surface detach check right before starting decoder so a dying Surface is never started.
+        if (released.get() || surfaceCoordinator.surfaceDetaching ||
+            !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+        ) {
+            runCatching { created.release() }
+            return
+        }
+
+        try {
+            created.start()
+            codec = created
+            configuredConfig = cfg
+            if (cfg.width != lastReportedWidth || cfg.height != lastReportedHeight) {
+                lastReportedWidth = cfg.width
+                lastReportedHeight = cfg.height
+                onVideoSizeChanged(cfg.width, cfg.height)
+            }
+            requestKeyframeThrottled()
+        } catch (t: Throwable) {
+            try {
+                created.release()
+            } catch (_: Throwable) {
+                // Ignore cleanup failure.
+            }
+            val reason = "MediaCodec start failed: ${t.message}"
+            handleCodecFailure(reason)
+            notifyFallbackIfAdvanced(cfg, reason)
+        }
+    }
+
+    private fun notifyFallbackIfAdvanced(cfg: VideoDecoderConfig, reason: String) {
+        val isAdvanced = cfg.hdr10 ||
+            cfg.yuv444 ||
+            !cfg.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true)
+        if (isAdvanced) {
+            onDecoderConfigFallback?.invoke(cfg.codecMime, cfg.hdr10, cfg.yuv444, reason)
+        }
+    }
+
+    private fun configureCodec(
+        mediaCodec: MediaCodec,
+        cfg: VideoDecoderConfig,
+        surface: Surface,
+        enableLowLatencyHints: Boolean,
+    ): Boolean {
+        return try {
+            val format = MediaFormat.createVideoFormat(cfg.codecMime, cfg.width, cfg.height)
+            when {
+                cfg.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) -> {
+                    if (cfg.sps.isNotEmpty()) {
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(ensureAnnexB(cfg.sps)))
+                    }
+                    if (cfg.pps.isNotEmpty()) {
+                        format.setByteBuffer("csd-1", ByteBuffer.wrap(ensureAnnexB(cfg.pps)))
+                    }
+                }
+
+                cfg.codecMime.equals(MIME_VIDEO_HEVC, ignoreCase = true) -> {
+                    val combined = concatAnnexB(cfg.sps, cfg.pps)
+                    if (combined.isNotEmpty()) {
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(combined))
+                    }
+                }
+
+                cfg.codecMime.equals(MIME_VIDEO_AV1, ignoreCase = true) -> {
+                    // AV1 decoders parse inline Sequence Header OBUs directly; csd-0 is not required.
+                }
+
+                else -> {
+                    val combined = concatAnnexB(cfg.sps, cfg.pps)
+                    if (combined.isNotEmpty()) {
+                        format.setByteBuffer("csd-0", ByteBuffer.wrap(combined))
+                    }
+                }
+            }
+
+            if (cfg.hdr10) {
+                format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
+
+            if (enableLowLatencyHints) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            }
+
+            mediaCodec.configure(format, surface, null, 0)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaCodec.configure(lowLatency=$enableLowLatencyHints) failed", t)
+            false
+        }
+    }
+
+    private fun handleCodecFailure(reason: String) {
+        Log.e(TAG, reason)
+        stopAndReleaseCodec()
+        recoveryTracker.markWaitingForKeyframe()
+        onError?.invoke(reason)
+        requestKeyframeThrottled()
+    }
+
+    private fun stopAndReleaseCodec() {
+        val existing = codec ?: return
+        codec = null
+        configuredConfig = null
+        try {
+            existing.stop()
+        } catch (_: Throwable) {
+            // Codec may already be in an error or uninitialized state.
+        }
+        try {
+            existing.release()
+        } catch (_: Throwable) {
+            // Ignore release errors during teardown.
+        }
+    }
+
+    private fun requestKeyframeThrottled() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastKeyframeRequestAtMs >= KEYFRAME_REQUEST_COOLDOWN_MS) {
+            lastKeyframeRequestAtMs = now
+            onRequestKeyframe()
+        }
+    }
+
+    private fun reportFpsWindow() {
+        val now = SystemClock.elapsedRealtime()
+        val elapsedMs = now - fpsWindowStartMs
+        if (elapsedMs >= FPS_REPORT_INTERVAL_MS) {
+            val fps = ((renderedFramesInWindow * 1000L) / elapsedMs.coerceAtLeast(1L)).toInt()
+            renderedFramesInWindow = 0
+            fpsWindowStartMs = now
+            onRenderedFps(fps)
+        }
+    }
+
+    private fun scheduleImmediateDrain() {
+        if (!released.get() && !surfaceCoordinator.surfaceDetaching && !workerHandler.hasMessages(MSG_DRAIN)) {
+            workerHandler.sendEmptyMessage(MSG_DRAIN)
+        }
+    }
+
+    private fun scheduleShortDrain() {
+        if (!released.get() && !surfaceCoordinator.surfaceDetaching && !workerHandler.hasMessages(MSG_DRAIN)) {
+            workerHandler.sendEmptyMessageDelayed(MSG_DRAIN, SHORT_DRAIN_DELAY_MS)
+        }
+    }
+
+    private fun extractInlineConfigForMime(mime: String, data: ByteArray): Pair<ByteArray, ByteArray> =
+        when {
+            mime.equals(MIME_VIDEO_AVC, ignoreCase = true) -> extractH264SpsPps(data)
+            mime.equals(MIME_VIDEO_HEVC, ignoreCase = true) -> extractHevcParameterSets(data) to ByteArray(0)
+            else -> ByteArray(0) to ByteArray(0)
+        }
+
+    private fun ensureAnnexB(nal: ByteArray): ByteArray {
+        if (nal.size >= 4 && nal[0] == 0.toByte() && nal[1] == 0.toByte() &&
+            ((nal[2] == 0.toByte() && nal[3] == 1.toByte()) || nal[2] == 1.toByte())
+        ) {
+            return nal
+        }
+        if (nal.size >= 3 && nal[0] == 0.toByte() && nal[1] == 0.toByte() && nal[2] == 1.toByte()) {
+            return nal
+        }
+        val out = ByteArray(4 + nal.size)
+        out[0] = 0
+        out[1] = 0
+        out[2] = 0
+        out[3] = 1
+        System.arraycopy(nal, 0, out, 4, nal.size)
+        return out
+    }
+
+    private fun concatAnnexB(first: ByteArray, second: ByteArray): ByteArray {
+        val a = if (first.isNotEmpty()) ensureAnnexB(first) else ByteArray(0)
+        val b = if (second.isNotEmpty()) ensureAnnexB(second) else ByteArray(0)
+        val out = ByteArray(a.size + b.size)
+        System.arraycopy(a, 0, out, 0, a.size)
+        System.arraycopy(b, 0, out, a.size, b.size)
+        return out
+    }
+
+    companion object {
+        private const val TAG = "VideoDecoderController"
+
+        private const val MSG_ATTACH_SURFACE = 1
+        private const val MSG_DETACH_SURFACE = 2
+        private const val MSG_CONFIG = 3
+        private const val MSG_DRAIN = 4
+        private const val MSG_FPS_TICK = 5
+        private const val MSG_RELEASE = 6
+
+        private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
+        private const val MAX_OUTPUT_DRAIN_PER_TICK = 8
+        private const val SHORT_DRAIN_DELAY_MS = 4L
+        private const val KEYFRAME_REQUEST_COOLDOWN_MS = 1_000L
+        private const val FPS_REPORT_INTERVAL_MS = 1_000L
+        private const val SURFACE_DETACH_TIMEOUT_MS = 2_000L
+        private const val RELEASE_TIMEOUT_MS = 800L
+
+        private const val HEVC_NAL_VPS = 32
+        private const val HEVC_NAL_SPS = 33
+        private const val HEVC_NAL_PPS = 34
+
+        private fun findAnnexBStartCodes(data: ByteArray): List<Int> {
+            val starts = ArrayList<Int>(6)
+            var i = 0
+            while (i + 2 < data.size) {
+                if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
+                    if (data[i + 2] == 1.toByte()) {
+                        starts.add(i)
+                        i += 3
+                        continue
+                    } else if (i + 3 < data.size &&
+                        data[i + 2] == 0.toByte() &&
+                        data[i + 3] == 1.toByte()
+                    ) {
+                        starts.add(i)
+                        i += 4
+                        continue
+                    }
+                }
+                i++
+            }
+            return starts
+        }
+
+        /**
+         * Best-effort Annex-B H.264 SPS (NAL type 7) / PPS (NAL type 8) extractor for keyframes
+         * arriving before an explicit `onVideoConfig` callback.
+         */
+        internal fun extractH264SpsPps(data: ByteArray): Pair<ByteArray, ByteArray> {
+            var sps = ByteArray(0)
+            var pps = ByteArray(0)
+            val starts = findAnnexBStartCodes(data)
+            for (idx in starts.indices) {
+                val start = starts[idx]
+                val end = if (idx + 1 < starts.size) starts[idx + 1] else data.size
+                val prefixLen = if (start + 3 < data.size &&
+                    data[start + 2] == 0.toByte() &&
+                    data[start + 3] == 1.toByte()
+                ) {
+                    4
+                } else {
+                    3
+                }
+                val nalHeaderPos = start + prefixLen
+                if (nalHeaderPos >= end) continue
+                val nalType = data[nalHeaderPos].toInt() and 0x1F
+                if (nalType == 7 && sps.isEmpty()) {
+                    sps = data.copyOfRange(start, end)
+                } else if (nalType == 8 && pps.isEmpty()) {
+                    pps = data.copyOfRange(start, end)
+                }
+            }
+            return sps to pps
+        }
+
+        /**
+         * Best-effort Annex-B HEVC parameter-set extractor collecting VPS (NAL type 32),
+         * SPS (NAL type 33), and PPS (NAL type 34) concatenated in canonical Annex-B order
+         * for `MediaFormat`'s `csd-0` buffer.
+         */
+        internal fun extractHevcParameterSets(data: ByteArray): ByteArray {
+            var vps = ByteArray(0)
+            var sps = ByteArray(0)
+            var pps = ByteArray(0)
+            val starts = findAnnexBStartCodes(data)
+            for (idx in starts.indices) {
+                val start = starts[idx]
+                val end = if (idx + 1 < starts.size) starts[idx + 1] else data.size
+                val prefixLen = if (start + 3 < data.size &&
+                    data[start + 2] == 0.toByte() &&
+                    data[start + 3] == 1.toByte()
+                ) {
+                    4
+                } else {
+                    3
+                }
+                val nalHeaderPos = start + prefixLen
+                if (nalHeaderPos + 1 >= end) continue
+                val nalType = ((data[nalHeaderPos].toInt() and 0xFF) ushr 1) and 0x3F
+                when (nalType) {
+                    HEVC_NAL_VPS -> if (vps.isEmpty()) vps = data.copyOfRange(start, end)
+                    HEVC_NAL_SPS -> if (sps.isEmpty()) sps = data.copyOfRange(start, end)
+                    HEVC_NAL_PPS -> if (pps.isEmpty()) pps = data.copyOfRange(start, end)
+                }
+            }
+            val total = vps.size + sps.size + pps.size
+            if (total == 0) return ByteArray(0)
+            val out = ByteArray(total)
+            var offset = 0
+            if (vps.isNotEmpty()) {
+                System.arraycopy(vps, 0, out, offset, vps.size)
+                offset += vps.size
+            }
+            if (sps.isNotEmpty()) {
+                System.arraycopy(sps, 0, out, offset, sps.size)
+                offset += sps.size
+            }
+            if (pps.isNotEmpty()) {
+                System.arraycopy(pps, 0, out, offset, pps.size)
+            }
+            return out
+        }
+    }
+}

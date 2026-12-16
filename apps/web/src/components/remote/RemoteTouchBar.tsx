@@ -1,6 +1,6 @@
 /** Presents touch and mouse controls and delegates remote input to the viewport. */
 
-import { Hand, MousePointer2 } from 'lucide-react';
+import { MousePointer2 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
 import type { MouseButtonKind, TouchMode } from '../../protocol/messages';
@@ -49,11 +49,10 @@ export function RemoteTouchBar({
           <button
             type="button"
             className="segmented-btn"
-            data-selected={touchMode === 'direct' ? 'true' : 'false'}
-            onClick={() => setTouchMode('direct')}
+            data-selected={touchMode === 'immersive' ? 'true' : 'false'}
+            onClick={() => setTouchMode('immersive')}
           >
-            <Hand size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
-            {COPY.remote.touchModeDirect}
+            {COPY.remote.mobileDock.touchModeImmersive}
           </button>
           <button
             type="button"
@@ -64,23 +63,11 @@ export function RemoteTouchBar({
             <MousePointer2 size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
             {COPY.remote.touchModeTrackpad}
           </button>
-          <button
-            type="button"
-            className="segmented-btn"
-            data-selected={touchMode === 'immersive' ? 'true' : 'false'}
-            onClick={() => setTouchMode('immersive')}
-          >
-            {COPY.remote.mobileDock.touchModeImmersive}
-          </button>
         </div>
         <span className="field-hint" style={{ marginTop: 0 }}>
           {touchMode === 'immersive'
             ? COPY.remote.mobileDock.touchModeImmersiveDesc
-            : touchMode === 'tablet_touch'
-              ? COPY.remote.mobileDock.touchModeTabletDesc
-              : touchMode === 'trackpad'
-                ? COPY.remote.touchPadHint
-                : COPY.remote.directTouchHint}
+            : COPY.remote.touchPadHint}
         </span>
       </div>
 

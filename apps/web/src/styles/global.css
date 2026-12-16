@@ -1562,6 +1562,8 @@ button.device-row-main:focus-visible {
 
 .virtual-cursor {
   position: absolute;
+  left: 0;
+  top: 0;
   width: 18px;
   height: 18px;
   border-radius: 999px;
@@ -1571,6 +1573,7 @@ button.device-row-main:focus-visible {
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 6;
+  will-change: transform;
 }
 
 /* ==================== 手机/安卓横屏专属远控布局 ==================== */
@@ -1613,20 +1616,22 @@ button.device-row-main:focus-visible {
   box-shadow: none;
 }
 
-/* 移动端常驻高对比指针光标（锚点严格对齐箭头尖端）。 */
+/* 移动端常驻高对比指针光标（按视频画幅等比缩放，纯 GPU transform 合成，避免高频重排与 drop-shadow 重绘）。 */
 .mobile-virtual-cursor {
   position: absolute;
-  width: 22px;
-  height: 26px;
-  transform: translate(-2px, -2px);
+  left: 0;
+  top: 0;
+  width: 12px;
+  height: 14px;
+  line-height: 0;
+  transform: translate(-11.4%, -9.6%);
   pointer-events: none;
   z-index: 8;
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.72));
-  will-change: left, top;
+  will-change: transform;
 }
 
 .mobile-virtual-cursor[data-cursor-shape='pointer'] {
-  transform: translate(-7px, -2px);
+  transform: translate(-31.8%, -9.6%);
 }
 
 .mobile-virtual-cursor[data-cursor-shape='text'],
@@ -4387,6 +4392,102 @@ h2.agent-heading {
   gap: 6px;
   font-size: 12px;
   line-height: 1.45;
+}
+
+.quality-tier-chips {
+  display: flex;
+  width: 100%;
+}
+
+.quality-tier-chips .segmented-btn {
+  flex: 1 1 0;
+  padding-inline: 8px;
+}
+
+.quality-slider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.quality-bitrate-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--tk-border-hairline);
+  background-color: color-mix(in srgb, var(--bg-elevated) 55%, transparent);
+}
+
+.quality-bitrate-value {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.quality-disclosure {
+  border: 1px solid var(--tk-border-hairline);
+  border-radius: var(--radius-sm);
+  background-color: color-mix(in srgb, var(--bg-elevated) 42%, transparent);
+  padding: 8px 10px;
+}
+
+.quality-disclosure-nested {
+  margin-top: 4px;
+  background-color: color-mix(in srgb, var(--bg-surface) 60%, transparent);
+}
+
+.quality-disclosure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  list-style: none;
+  user-select: none;
+}
+
+.quality-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.quality-disclosure-summary::before {
+  content: '▸';
+  display: inline-block;
+  margin-right: 4px;
+  color: var(--tk-text-muted);
+  transition: transform 150ms ease;
+}
+
+.quality-disclosure[open] > .quality-disclosure-summary::before {
+  transform: rotate(90deg);
+}
+
+.quality-disclosure-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tk-border-hairline);
+}
+
+.quality-manual-bitrate-controls[data-disabled='true'] {
+  opacity: 0.6;
+}
+
+.quality-bitrate-number {
+  width: 104px;
+  height: 30px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  text-align: right;
 }
 
 .sr-only {

@@ -1,0 +1,68 @@
+{
+  "schema_version": 2,
+  "fps": {
+    "min": 15,
+    "max": 60,
+    "step": 15,
+    "high_fps_max": 120,
+    "protocol_min": 5,
+    "protocol_max": 120
+  },
+  "bitrate": {
+    "min_kbps": 300,
+    "max_kbps": 50000,
+    "round_step_kbps": 100,
+    "reference_fps": 30,
+    "fps_exponent": 0.7,
+    "min_factor": 0.6,
+    "max_factor": 2.0
+  },
+  "tiers": [
+    {
+      "id": "smooth",
+      "label": "流畅",
+      "max_width": 1280,
+      "base_bitrate_kbps": 2000,
+      "description": "720p · 弱网 / 省流兜底"
+    },
+    {
+      "id": "hd",
+      "label": "高清",
+      "max_width": 1920,
+      "base_bitrate_kbps": 4500,
+      "description": "1080p · 移动与桌面均衡清晰"
+    },
+    {
+      "id": "qhd",
+      "label": "超清",
+      "max_width": 2560,
+      "base_bitrate_kbps": 9000,
+      "description": "2K · 桌面与大屏主力高档"
+    },
+    {
+      "id": "native",
+      "label": "原画",
+      "max_width": 0,
+      "base_bitrate_kbps": 16000,
+      "description": "原始尺寸 · 设备解码上限内原生（≤4K）"
+    }
+  ],
+  "defaults": {
+    "desktop": {
+      "tier": "hd",
+      "fps": 60
+    },
+    "mobile_wifi": {
+      "tier": "hd",
+      "fps": 60
+    },
+    "mobile_cellular": {
+      "tier": "hd",
+      "fps": 30
+    },
+    "mobile_unknown": {
+      "tier": "hd",
+      "fps": 30
+    }
+  }
+}

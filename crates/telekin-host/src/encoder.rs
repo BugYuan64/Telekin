@@ -9,7 +9,7 @@
 //! 采集节拍、RTP 发送及关键帧请求由会话层管理。
 
 use std::io::{Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -18,11 +18,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use telekin_protocol::{ChromaSubsampling, ColorDepth, VideoCodec};
+use telekin_protocol::{ChromaSubsampling, ColorDepth, QualityTier, VideoCodec};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::config::{EncoderPreference, resolve_ffmpeg_binary};
+use crate::config::{EncoderPreference, new_hidden_command, resolve_ffmpeg_binary};
 use crate::media_transport::HostCodecCapabilities;
 
 /// 探测后确定的具体 FFmpeg H.264 编码器实现。
@@ -184,7 +184,7 @@ pub fn probe_encoder_excluding(
 
 /// 尝试用候选编码器输出一段黑帧，探测进程启动失败或退出状态异常均视为不可用。
 fn test_encoder_available(ffmpeg_path: &str, enc: ResolvedEncoder) -> bool {
-    let mut cmd = Command::new(ffmpeg_path);
+    let mut cmd = new_hidden_command(ffmpeg_path);
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -204,84 +204,138 @@ fn test_encoder_available(ffmpeg_path: &str, enc: ResolvedEncoder) -> bool {
     cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
-/// 为探测与实际编码设置相同的后端参数，根据帧率和码率配置 GOP 与低延迟选项。
+/// H.264 编码质量/速度档位（按画质档位分级，运行期掉帧时自动回退至 `Speed`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EncoderQualityLevel {
+    /// 速度优先（兼容旧客户端及流畅/高清档：`p1` / `ultrafast` / `veryfast` / `speed`）。
+    #[default]
+    Speed,
+    /// 平衡清晰（超清 2K 档：`p2` / `superfast` / `faster` / `balanced` + Main Profile）。
+    Balanced,
+    /// 高清锐度（原画档：`p3` / `veryfast` / `medium` / `quality` + High Profile）。
+    Quality,
+}
+
+/// 将协议 `QualityTier` 映射为编码器质量分级（旧客户端省略 `quality_tier` 时维持 `Speed` 不变）。
+pub const fn encoder_quality_level_for_tier(tier: Option<QualityTier>) -> EncoderQualityLevel {
+    match tier {
+        None | Some(QualityTier::Smooth | QualityTier::Hd) => EncoderQualityLevel::Speed,
+        Some(QualityTier::Qhd) => EncoderQualityLevel::Balanced,
+        Some(QualityTier::Native) => EncoderQualityLevel::Quality,
+    }
+}
+
+/// 为探测与实际编码设置相同的后端参数，根据帧率和码率配置 GOP 与低延迟选项（默认速度优先）。
 fn h264_encoder_args(enc: ResolvedEncoder, fps: u32, bitrate_kbps: u32) -> Vec<String> {
+    h264_encoder_args_for_quality(enc, fps, bitrate_kbps, EncoderQualityLevel::Speed)
+}
+
+/// 按编码质量分级构造 H.264 FFmpeg 编码参数；始终保持 `-bf 0` 与零缓冲低延迟配置。
+pub fn h264_encoder_args_for_quality(
+    enc: ResolvedEncoder,
+    fps: u32,
+    bitrate_kbps: u32,
+    quality: EncoderQualityLevel,
+) -> Vec<String> {
     let gop = fps.clamp(15, 60).to_string();
     let bitrate = format!("{bitrate_kbps}k");
     let maxrate = format!("{}k", (bitrate_kbps as f32 * 1.25) as u32);
     let bufsize = format!("{}k", (bitrate_kbps / 2).max(300));
 
     match enc {
-        ResolvedEncoder::Amf => Vec::from([
-            "-pix_fmt",
-            "nv12",
-            "-c:v",
-            "h264_amf",
-            "-usage",
-            "ultralowlatency",
-            "-profile:v",
-            "constrained_baseline",
-            "-rc",
-            "cbr",
-            "-b:v",
-            &bitrate,
-            "-maxrate",
-            &maxrate,
-            "-bufsize",
-            &bufsize,
-            "-g",
-            &gop,
-            "-bf",
-            "0",
-            "-header_insertion_mode",
-            "idr",
-        ]),
-        ResolvedEncoder::Nvenc => Vec::from([
-            "-pix_fmt",
-            "nv12",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p1",
-            "-tune",
-            "ull",
-            "-profile:v",
-            "baseline",
-            "-rc",
-            "cbr",
-            "-b:v",
-            &bitrate,
-            "-maxrate",
-            &maxrate,
-            "-bufsize",
-            &bufsize,
-            "-g",
-            &gop,
-            "-bf",
-            "0",
-            "-zerolatency",
-            "1",
-        ]),
-        ResolvedEncoder::Qsv => Vec::from([
-            "-pix_fmt",
-            "nv12",
-            "-c:v",
-            "h264_qsv",
-            "-preset",
-            "veryfast",
-            "-profile:v",
-            "baseline",
-            "-b:v",
-            &bitrate,
-            "-maxrate",
-            &maxrate,
-            "-bufsize",
-            &bufsize,
-            "-g",
-            &gop,
-            "-bf",
-            "0",
-        ]),
+        ResolvedEncoder::Amf => {
+            let (amf_quality, profile) = match quality {
+                EncoderQualityLevel::Speed => ("speed", "constrained_baseline"),
+                EncoderQualityLevel::Balanced => ("balanced", "main"),
+                EncoderQualityLevel::Quality => ("quality", "high"),
+            };
+            Vec::from([
+                "-pix_fmt",
+                "nv12",
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "ultralowlatency",
+                "-quality",
+                amf_quality,
+                "-profile:v",
+                profile,
+                "-rc",
+                "cbr",
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+                "-g",
+                &gop,
+                "-bf",
+                "0",
+                "-header_insertion_mode",
+                "idr",
+            ])
+        }
+        ResolvedEncoder::Nvenc => {
+            let (preset, profile) = match quality {
+                EncoderQualityLevel::Speed => ("p1", "baseline"),
+                EncoderQualityLevel::Balanced => ("p2", "main"),
+                EncoderQualityLevel::Quality => ("p3", "high"),
+            };
+            Vec::from([
+                "-pix_fmt",
+                "nv12",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                preset,
+                "-tune",
+                "ull",
+                "-profile:v",
+                profile,
+                "-rc",
+                "cbr",
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+                "-g",
+                &gop,
+                "-bf",
+                "0",
+                "-zerolatency",
+                "1",
+            ])
+        }
+        ResolvedEncoder::Qsv => {
+            let (preset, profile) = match quality {
+                EncoderQualityLevel::Speed => ("veryfast", "baseline"),
+                EncoderQualityLevel::Balanced => ("faster", "main"),
+                EncoderQualityLevel::Quality => ("medium", "high"),
+            };
+            Vec::from([
+                "-pix_fmt",
+                "nv12",
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                preset,
+                "-profile:v",
+                profile,
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+                "-g",
+                &gop,
+                "-bf",
+                "0",
+            ])
+        }
         ResolvedEncoder::Mf => Vec::from([
             "-pix_fmt",
             "nv12",
@@ -296,34 +350,41 @@ fn h264_encoder_args(enc: ResolvedEncoder, fps: u32, bitrate_kbps: u32) -> Vec<S
             "-bf",
             "0",
         ]),
-        ResolvedEncoder::X264 => Vec::from([
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-profile:v",
-            "baseline",
-            "-b:v",
-            &bitrate,
-            "-maxrate",
-            &maxrate,
-            "-bufsize",
-            &bufsize,
-            "-g",
-            &gop,
-            "-keyint_min",
-            &gop,
-            "-sc_threshold",
-            "0",
-            "-bf",
-            "0",
-            "-x264-params",
-            "repeat-headers=1",
-        ]),
+        ResolvedEncoder::X264 => {
+            let (preset, profile) = match quality {
+                EncoderQualityLevel::Speed => ("ultrafast", "baseline"),
+                EncoderQualityLevel::Balanced => ("superfast", "main"),
+                EncoderQualityLevel::Quality => ("veryfast", "high"),
+            };
+            Vec::from([
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                preset,
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                profile,
+                "-b:v",
+                &bitrate,
+                "-maxrate",
+                &maxrate,
+                "-bufsize",
+                &bufsize,
+                "-g",
+                &gop,
+                "-keyint_min",
+                &gop,
+                "-sc_threshold",
+                "0",
+                "-bf",
+                "0",
+                "-x264-params",
+                "repeat-headers=1",
+            ])
+        }
     }
     .into_iter()
     .map(str::to_owned)
@@ -463,7 +524,7 @@ impl H264EncoderPipe {
             ));
         }
 
-        let mut cmd = Command::new(resolve_ffmpeg_binary(ffmpeg_path));
+        let mut cmd = new_hidden_command(resolve_ffmpeg_binary(ffmpeg_path));
         cmd.args(build_input_ffmpeg_args(params, input_format));
 
         cmd.args(args)
@@ -772,7 +833,7 @@ pub fn profile_supports_nv12_input(profile: VideoEncodeProfile) -> bool {
     profile.chroma == ChromaSubsampling::Yuv420 && profile.color_depth == ColorDepth::Bit8
 }
 
-/// 选择编码器、像素格式和输出封装。软件编码器使用各自支持的平面格式。
+/// 选择编码器、像素格式和输出封装（默认速度优先 preset）。
 pub fn build_profile_ffmpeg_args(
     profile: VideoEncodeProfile,
     fallback_h264: ResolvedEncoder,
@@ -780,13 +841,32 @@ pub fn build_profile_ffmpeg_args(
     fps: u32,
     bitrate_kbps: u32,
 ) -> (String, Vec<String>, &'static str) {
+    build_profile_ffmpeg_args_with_quality(
+        profile,
+        fallback_h264,
+        caps,
+        fps,
+        bitrate_kbps,
+        EncoderQualityLevel::Speed,
+    )
+}
+
+/// 选择编码器、像素格式和输出封装，并按 `quality` 分级选择 H.264 4:2:0 编码 preset 与 Profile。
+pub fn build_profile_ffmpeg_args_with_quality(
+    profile: VideoEncodeProfile,
+    fallback_h264: ResolvedEncoder,
+    caps: &HostCodecCapabilities,
+    fps: u32,
+    bitrate_kbps: u32,
+    quality: EncoderQualityLevel,
+) -> (String, Vec<String>, &'static str) {
     use ResolvedEncoder::{Amf, Mf, Nvenc, Qsv};
     let yuv444 = profile.chroma == ChromaSubsampling::Yuv444;
     let hdr10 = profile.color_depth == ColorDepth::Bit10Hdr10;
     if profile == VideoEncodeProfile::default() {
         return (
             fallback_h264.label().into(),
-            h264_encoder_args(fallback_h264, fps, bitrate_kbps),
+            h264_encoder_args_for_quality(fallback_h264, fps, bitrate_kbps, quality),
             "avi",
         );
     }
@@ -1125,6 +1205,26 @@ impl VideoEncoder {
         caps: &HostCodecCapabilities,
         input_format: InputPixelFormat,
     ) -> Result<(Self, mpsc::Receiver<EncodedAccessUnit>), String> {
+        Self::spawn_with_profile_input_and_quality(
+            ffmpeg_path,
+            encoder,
+            params,
+            profile,
+            caps,
+            input_format,
+            EncoderQualityLevel::Speed,
+        )
+    }
+
+    pub fn spawn_with_profile_input_and_quality(
+        ffmpeg_path: &str,
+        encoder: ResolvedEncoder,
+        params: EncoderParams,
+        profile: VideoEncodeProfile,
+        caps: &HostCodecCapabilities,
+        input_format: InputPixelFormat,
+        quality: EncoderQualityLevel,
+    ) -> Result<(Self, mpsc::Receiver<EncodedAccessUnit>), String> {
         if input_format == InputPixelFormat::Nv12 && !profile_supports_nv12_input(profile) {
             return Err(format!(
                 "编码配置 {profile:?} 不支持 NV12 输入，需要 BGRA 原始帧"
@@ -1137,8 +1237,14 @@ impl VideoEncoder {
         {
             return Err(format!("FFmpeg 未报告所需的编码能力：{profile:?}"));
         }
-        let args =
-            build_profile_ffmpeg_args(profile, encoder, caps, params.fps, params.bitrate_kbps);
+        let args = build_profile_ffmpeg_args_with_quality(
+            profile,
+            encoder,
+            caps,
+            params.fps,
+            params.bitrate_kbps,
+            quality,
+        );
         let keyframe = |unit: &EncodedAccessUnit| unit.is_keyframe;
         let (pipe, units) = match profile.codec {
             VideoCodec::H264 => {
@@ -1859,5 +1965,117 @@ mod tests {
             .expect("NV12 must be rejected for YUV444/HDR10 profiles");
             assert!(err.contains("NV12"));
         }
+    }
+
+    #[test]
+    fn h264_and_profile_gop_clamped_to_15_60_for_one_second_idr_recovery() {
+        for (fps, expected_gop) in [(120, "60"), (60, "60"), (30, "30"), (20, "20"), (10, "15")] {
+            for enc in [
+                ResolvedEncoder::Amf,
+                ResolvedEncoder::Nvenc,
+                ResolvedEncoder::Qsv,
+                ResolvedEncoder::Mf,
+                ResolvedEncoder::X264,
+            ] {
+                let args = h264_encoder_args(enc, fps, 4000);
+                assert_eq!(option(&args, "-g"), expected_gop);
+                if enc == ResolvedEncoder::X264 {
+                    assert_eq!(option(&args, "-keyint_min"), expected_gop);
+                }
+            }
+            let (_, hevc_args, _) = build_profile_ffmpeg_args(
+                VideoEncodeProfile {
+                    codec: VideoCodec::H265,
+                    ..Default::default()
+                },
+                ResolvedEncoder::Nvenc,
+                &full_caps(),
+                fps,
+                4000,
+            );
+            assert_eq!(option(&hevc_args, "-g"), expected_gop);
+        }
+    }
+
+    #[test]
+    fn quality_tier_maps_to_graded_presets_profiles_and_preserves_low_latency_flags() {
+        assert_eq!(encoder_quality_level_for_tier(None), EncoderQualityLevel::Speed);
+        assert_eq!(
+            encoder_quality_level_for_tier(Some(QualityTier::Smooth)),
+            EncoderQualityLevel::Speed
+        );
+        assert_eq!(
+            encoder_quality_level_for_tier(Some(QualityTier::Hd)),
+            EncoderQualityLevel::Speed
+        );
+        assert_eq!(
+            encoder_quality_level_for_tier(Some(QualityTier::Qhd)),
+            EncoderQualityLevel::Balanced
+        );
+        assert_eq!(
+            encoder_quality_level_for_tier(Some(QualityTier::Native)),
+            EncoderQualityLevel::Quality
+        );
+
+        // NVENC: p1/baseline -> p2/main -> p3/high, always -tune ull -zerolatency 1 -bf 0
+        for (level, preset, profile) in [
+            (EncoderQualityLevel::Speed, "p1", "baseline"),
+            (EncoderQualityLevel::Balanced, "p2", "main"),
+            (EncoderQualityLevel::Quality, "p3", "high"),
+        ] {
+            let args = h264_encoder_args_for_quality(ResolvedEncoder::Nvenc, 60, 14600, level);
+            assert_eq!(option(&args, "-preset"), preset);
+            assert_eq!(option(&args, "-profile:v"), profile);
+            assert_eq!(option(&args, "-tune"), "ull");
+            assert_eq!(option(&args, "-zerolatency"), "1");
+            assert_eq!(option(&args, "-bf"), "0");
+        }
+
+        // libx264: ultrafast/baseline -> superfast/main -> veryfast/high, always zerolatency & repeat-headers
+        for (level, preset, profile) in [
+            (EncoderQualityLevel::Speed, "ultrafast", "baseline"),
+            (EncoderQualityLevel::Balanced, "superfast", "main"),
+            (EncoderQualityLevel::Quality, "veryfast", "high"),
+        ] {
+            let args = h264_encoder_args_for_quality(ResolvedEncoder::X264, 60, 14600, level);
+            assert_eq!(option(&args, "-preset"), preset);
+            assert_eq!(option(&args, "-profile:v"), profile);
+            assert_eq!(option(&args, "-tune"), "zerolatency");
+            assert_eq!(option(&args, "-bf"), "0");
+            assert_eq!(option(&args, "-x264-params"), "repeat-headers=1");
+        }
+
+        // QSV: veryfast/baseline -> faster/main -> medium/high
+        for (level, preset, profile) in [
+            (EncoderQualityLevel::Speed, "veryfast", "baseline"),
+            (EncoderQualityLevel::Balanced, "faster", "main"),
+            (EncoderQualityLevel::Quality, "medium", "high"),
+        ] {
+            let args = h264_encoder_args_for_quality(ResolvedEncoder::Qsv, 60, 14600, level);
+            assert_eq!(option(&args, "-preset"), preset);
+            assert_eq!(option(&args, "-profile:v"), profile);
+            assert_eq!(option(&args, "-bf"), "0");
+        }
+
+        // AMF: speed/constrained_baseline -> balanced/main -> quality/high, always ultralowlatency
+        for (level, quality_flag, profile) in [
+            (EncoderQualityLevel::Speed, "speed", "constrained_baseline"),
+            (EncoderQualityLevel::Balanced, "balanced", "main"),
+            (EncoderQualityLevel::Quality, "quality", "high"),
+        ] {
+            let args = h264_encoder_args_for_quality(ResolvedEncoder::Amf, 60, 14600, level);
+            assert_eq!(option(&args, "-quality"), quality_flag);
+            assert_eq!(option(&args, "-profile:v"), profile);
+            assert_eq!(option(&args, "-usage"), "ultralowlatency");
+            assert_eq!(option(&args, "-bf"), "0");
+            assert_eq!(option(&args, "-header_insertion_mode"), "idr");
+        }
+    }
+
+    #[test]
+    fn native_max_width_zero_preserves_unscaled_source_dimensions() {
+        assert_eq!(compute_output_dimensions(3840, 2160, 0), (3840, 2160));
+        assert_eq!(compute_output_dimensions(2560, 1440, 0), (2560, 1440));
+        assert_eq!(compute_output_dimensions(1920, 1080, 0), (1920, 1080));
     }
 }

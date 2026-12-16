@@ -12,7 +12,7 @@
 #[cfg(windows)]
 use std::io::Read;
 #[cfg(windows)]
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
@@ -267,7 +267,7 @@ fn spawn_opus_encoder(
     processing_mode: AudioProcessingMode,
     tx: mpsc::Sender<Bytes>,
 ) -> Result<(Child, std::process::ChildStdin, thread::JoinHandle<()>), String> {
-    let mut cmd = Command::new(ffmpeg_path);
+    let mut cmd = crate::config::new_hidden_command(ffmpeg_path);
     cmd.args([
         "-hide_banner",
         "-loglevel",

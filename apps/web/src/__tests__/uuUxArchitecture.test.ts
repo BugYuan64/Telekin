@@ -552,5 +552,9 @@ describe('v0.9.5 HUD Diagnostics, Sectioned QualityDrawer & Mobile Second Screen
     );
     expect(mobileHtml).toContain('data-testid="mobile-second-screen-card"');
     expect(mobileHtml).toContain('data-testid="mobile-second-screen-toggle"');
+    expect(mobileHtml).toContain('data-testid="mobile-touch-mode-immersive"');
+    expect(mobileHtml).toContain('data-testid="mobile-touch-mode-trackpad"');
+    expect(mobileHtml).not.toContain('data-testid="mobile-touch-mode-direct"');
+    expect(mobileHtml).not.toContain('data-testid="mobile-touch-mode-tablet_touch"');
   });
 });

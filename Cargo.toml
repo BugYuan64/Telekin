@@ -5,13 +5,15 @@ members = [
     "crates/telekin-signaling",
     "crates/telekin-host",
     "crates/telekin-mcp",
+    "crates/telekin-core",
+    "crates/telekin-ffi",
 ]
 exclude = [
     "apps/web/src-tauri",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 
@@ -28,3 +30,8 @@ uuid = { version = "1.16", features = ["v4"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 toml = "0.8"
 futures-util = "0.3"
+
+[profile.release]
+# 保持默认 unwind 以确保 telekin-ffi 边界 catch_unwind 安全，同时启用 thin LTO 与符号剥离缩减 Android .so 体积。
+lto = "thin"
+strip = "symbols"

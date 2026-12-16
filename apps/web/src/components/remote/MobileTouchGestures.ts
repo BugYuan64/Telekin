@@ -1,17 +1,14 @@
 /**
- * 移动端触控手势数学、惯性滚动物理、双击按住拖拽识别、多点触控帧构建与模式互斥校验。
+ * 移动端触控手势数学、惯性滚动物理、双击按住拖拽识别与多点触控帧构建。
  *
  * 职责：
  * - 提供无 DOM 副作用的纯函数手势计算，便于远程视口复用与单元测试；
- * - 提供轻量级 rAF 惯性滚动控制器，支持随时取消与清理；
- * - 统一校验平板多点触控模式与按键映射浮层的显式互斥规则。
+ * - 提供轻量级 rAF 惯性滚动控制器，支持随时取消与清理。
  */
 
-import { COPY } from '../../copy/zhCN';
 import {
   MAX_TOUCH_POINTS,
   clampNormalized,
-  type TouchMode,
   type TouchPoint,
 } from '../../protocol/messages';
 
@@ -60,15 +57,6 @@ export interface ScrollVelocitySample {
 export interface TapDragMemory {
   lastTapAtMs: number;
   lastTapPoint: { x: number; y: number };
-}
-
-export type MobileModeConflictKind = 'tablet_touch_vs_key_mapping';
-
-export interface MobileModeValidationResult {
-  allowed: boolean;
-  conflict?: MobileModeConflictKind;
-  message?: string;
-  resolutionLabel?: string;
 }
 
 function finiteOrZero(value: number): number {
@@ -382,52 +370,4 @@ export function buildNormalizedTouchPoints(
   }
 
   return result;
-}
-
-/** 校验目标触控模式与按键映射开关组合是否冲突（平板多点与按键映射显式互斥）。 */
-export function validateMobileModeCombination(
-  nextTouchMode: TouchMode,
-  nextKeyMappingEnabled: boolean,
-): MobileModeValidationResult {
-  if (nextTouchMode === 'tablet_touch' && nextKeyMappingEnabled) {
-    return {
-      allowed: false,
-      conflict: 'tablet_touch_vs_key_mapping',
-      message: COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
-      resolutionLabel: COPY.remote.mobileDock.modeConflictSwitchToImmersive,
-    };
-  }
-  return { allowed: true };
-}
-
-/** 校验在当前按键映射状态下切换到指定触控模式是否允许。 */
-export function validateTouchModeSwitch(
-  nextTouchMode: TouchMode,
-  currentKeyMappingEnabled: boolean,
-): MobileModeValidationResult {
-  if (nextTouchMode === 'tablet_touch' && currentKeyMappingEnabled) {
-    return {
-      allowed: false,
-      conflict: 'tablet_touch_vs_key_mapping',
-      message: COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
-      resolutionLabel: COPY.remote.mobileDock.modeConflictDisableKeyMap,
-    };
-  }
-  return { allowed: true };
-}
-
-/** 校验在当前触控模式下切换按键映射开关是否允许。 */
-export function validateKeyMappingToggle(
-  nextEnabled: boolean,
-  currentTouchMode: TouchMode,
-): MobileModeValidationResult {
-  if (nextEnabled && currentTouchMode === 'tablet_touch') {
-    return {
-      allowed: false,
-      conflict: 'tablet_touch_vs_key_mapping',
-      message: COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
-      resolutionLabel: COPY.remote.mobileDock.modeConflictSwitchToImmersive,
-    };
-  }
-  return { allowed: true };
 }

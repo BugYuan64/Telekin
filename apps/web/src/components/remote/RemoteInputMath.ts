@@ -1,12 +1,30 @@
 /** Pure geometry, cursor mapping, and adaptive quality rules for the remote viewport. */
 
-import { clampNormalized, type CursorShapeKind } from '../../protocol/messages';
+import {
+  QUALITY_BITRATE_SPEC,
+  QUALITY_FPS_SPEC,
+  QUALITY_TIER_SPECS,
+  clampNormalized,
+  effectiveBitrateFor,
+  getQualityTierSpec,
+  inferQualityTierFromMaxWidth,
+  migrateLegacyPresetId,
+  parseQualityTier,
+  type CursorShapeKind,
+  type QualityTier,
+  type QualityTierSpec,
+} from '../../protocol/messages';
 
 export type ViewScaleMode = 'fit' | 'fill' | 'native';
-export type QualityPresetId = 'smooth' | 'balanced' | 'ultra' | 'nativeHighFps';
+export type QualityPresetId = QualityTier;
+export type LegacyQualityPresetId = 'smooth' | 'balanced' | 'ultra' | 'nativeHighFps';
+export type QualityTierOption = QualityTierSpec;
 
 export interface QualityPreset extends AdaptiveQualityTarget {
-  id: QualityPresetId;
+  id: QualityTier;
+  label: string;
+  baseBitrateKbps: number;
+  description: string;
 }
 
 export interface VideoBox {
@@ -16,12 +34,222 @@ export interface VideoBox {
   height: number;
 }
 
-export const QUALITY_PRESETS: readonly QualityPreset[] = [
-  { id: 'smooth', fps: 30, bitrateKbps: 2000, maxWidth: 1280 },
-  { id: 'balanced', fps: 60, bitrateKbps: 6000, maxWidth: 1920 },
-  { id: 'ultra', fps: 60, bitrateKbps: 15000, maxWidth: 2560 },
-  { id: 'nativeHighFps', fps: 120, bitrateKbps: 25000, maxWidth: 0 },
-];
+/** 唯一数据源派生的 4 档画质规格（流畅 / 高清 / 超清 / 原画）。 */
+export const QUALITY_TIERS: readonly QualityTierOption[] = QUALITY_TIER_SPECS;
+
+/** 与 `QUALITY_TIERS` 对齐的 4 档列表（基准 30fps 码率；切档时应保留当前 fps 并按公式重算实际码率）。 */
+export const QUALITY_PRESETS: readonly QualityPreset[] = QUALITY_TIERS.map((tier) => ({
+  id: tier.id,
+  label: tier.label,
+  fps: QUALITY_BITRATE_SPEC.reference_fps,
+  bitrateKbps: tier.baseBitrateKbps,
+  baseBitrateKbps: tier.baseBitrateKbps,
+  maxWidth: tier.maxWidth,
+  description: tier.description,
+}));
+
+/** 将规范档位名、别名（fhd）或旧预设 ID（balanced/ultra/nativeHighFps）归一化为当前 4 档之一。 */
+export function resolveQualityTierId(
+  tierOrPreset: QualityTier | LegacyQualityPresetId | string | undefined,
+): QualityTier | undefined {
+  if (!tierOrPreset) return undefined;
+  const parsed = parseQualityTier(tierOrPreset);
+  if (parsed) return parsed;
+  return migrateLegacyPresetId(tierOrPreset)?.tier;
+}
+
+export interface DecoupledStreamState {
+  qualityTier: QualityTier;
+  fps: number;
+  maxWidth: number;
+  bitrateKbps: number;
+  customBitrateKbps: number | null;
+  allowHighFps: boolean;
+}
+
+/** 切换画质档位：更新分辨率上限与自动码率（若未开启手动覆盖），绝不修改帧率。 */
+export function applyQualityTierSelection(
+  current: DecoupledStreamState,
+  nextTier: QualityTier,
+): DecoupledStreamState {
+  const spec = getQualityTierSpec(nextTier);
+  return {
+    ...current,
+    qualityTier: nextTier,
+    maxWidth: spec.maxWidth,
+    bitrateKbps: effectiveBitrateFor(nextTier, current.fps, current.customBitrateKbps),
+  };
+}
+
+/** 调整帧率滑块：更新帧率与自动码率（若未开启手动覆盖），绝不修改画质档位与分辨率上限。 */
+export function applyFpsSelection(
+  current: DecoupledStreamState,
+  nextFps: number,
+): DecoupledStreamState {
+  const maxFps = current.allowHighFps ? QUALITY_FPS_SPEC.high_fps_max : QUALITY_FPS_SPEC.max;
+  const clampedFps = Math.min(maxFps, Math.max(QUALITY_FPS_SPEC.min, Math.round(nextFps)));
+  return {
+    ...current,
+    fps: clampedFps,
+    bitrateKbps: effectiveBitrateFor(current.qualityTier, clampedFps, current.customBitrateKbps),
+  };
+}
+
+/** 设置或清除手动码率覆盖（传入 `null` 恢复自动缩放）。 */
+export function applyManualBitrateOverride(
+  current: DecoupledStreamState,
+  customBitrateKbps: number | null,
+): DecoupledStreamState {
+  const normalizedCustom =
+    customBitrateKbps != null && Number.isFinite(customBitrateKbps)
+      ? effectiveBitrateFor(current.qualityTier, current.fps, customBitrateKbps)
+      : null;
+  return {
+    ...current,
+    customBitrateKbps: normalizedCustom,
+    bitrateKbps: effectiveBitrateFor(current.qualityTier, current.fps, normalizedCustom),
+  };
+}
+
+/** 格式化码率为 `X.X` Mbps 字符串。 */
+export function formatBitrateMbps(bitrateKbps: number): string {
+  const safe = Number.isFinite(bitrateKbps) && bitrateKbps > 0 ? bitrateKbps : 0;
+  return (safe / 1000).toFixed(1);
+}
+
+export interface StreamClampRequest {
+  qualityTier?: QualityTier;
+  fps: number;
+  maxWidth: number;
+}
+
+export interface StreamDecodeTierLimit {
+  maxWidth: number;
+  maxFps: number;
+}
+
+export interface StreamCapabilityLimits {
+  hostMaxFps?: number | null;
+  deviceMaxFps?: number | null;
+  deviceMaxWidth?: number | null;
+  perWidthMaxFps?: readonly StreamDecodeTierLimit[] | null;
+  sourceWidth?: number | null;
+}
+
+export interface ClampedStreamDisplay {
+  effectiveFps: number;
+  effectiveMaxWidth: number;
+  fpsClamped: boolean;
+  widthClamped: boolean;
+  clampNotice: string | null;
+}
+
+function classifyResolutionLabel(width: number, qualityTier?: QualityTier): string {
+  if (width >= 3840) return '4K';
+  if (width >= 2560) return '2K';
+  if (width >= 1920) return '1080p';
+  if (width >= 1280) return '720p';
+  if (qualityTier === 'native') return '4K';
+  return `${width}px`;
+}
+
+/**
+ * 计算主机/本机解码能力限制后的实际生效参数与非静默回显文案。
+ * 例如 4K30 设备选择 `native + 60fps` 时，返回 `effectiveFps = 30, fpsClamped = true, clampNotice = '本机 4K 仅支持 30fps，已限制'`。
+ */
+export function resolveClampedStreamDisplay(
+  requested: StreamClampRequest,
+  limits: StreamCapabilityLimits,
+): ClampedStreamDisplay {
+  const requestedFps = Number.isFinite(requested.fps) ? Math.round(requested.fps) : QUALITY_FPS_SPEC.max;
+  const requestedWidth = Number.isFinite(requested.maxWidth) ? Math.max(0, Math.round(requested.maxWidth)) : 1920;
+  const tier = requested.qualityTier ?? inferQualityTierFromMaxWidth(requestedWidth);
+
+  const deviceMaxWidth =
+    typeof limits.deviceMaxWidth === 'number' && Number.isFinite(limits.deviceMaxWidth) && limits.deviceMaxWidth > 0
+      ? Math.round(limits.deviceMaxWidth)
+      : null;
+  const sourceWidth =
+    typeof limits.sourceWidth === 'number' && Number.isFinite(limits.sourceWidth) && limits.sourceWidth > 0
+      ? Math.round(limits.sourceWidth)
+      : null;
+
+  let effectiveMaxWidth = requestedWidth;
+  let widthClamped = false;
+  if (deviceMaxWidth != null) {
+    if (requestedWidth === 0) {
+      if ((sourceWidth != null && sourceWidth > deviceMaxWidth) || (sourceWidth == null && deviceMaxWidth < 3840)) {
+        effectiveMaxWidth = deviceMaxWidth;
+        widthClamped = true;
+      }
+    } else if (requestedWidth > deviceMaxWidth) {
+      effectiveMaxWidth = deviceMaxWidth;
+      widthClamped = true;
+    }
+  }
+
+  const probeWidth =
+    effectiveMaxWidth > 0
+      ? effectiveMaxWidth
+      : sourceWidth ?? deviceMaxWidth ?? (tier === 'native' ? 3840 : getQualityTierSpec(tier).maxWidth || 3840);
+
+  let perWidthCap: number | null = null;
+  if (limits.perWidthMaxFps && limits.perWidthMaxFps.length > 0) {
+    const valid = limits.perWidthMaxFps
+      .filter((entry) => Number.isFinite(entry.maxWidth) && entry.maxWidth > 0 && Number.isFinite(entry.maxFps) && entry.maxFps > 0)
+      .slice()
+      .sort((a, b) => a.maxWidth - b.maxWidth);
+    if (valid.length > 0) {
+      const matched = valid.find((entry) => entry.maxWidth >= probeWidth) ?? valid[valid.length - 1];
+      perWidthCap = Math.round(matched.maxFps);
+    }
+  }
+
+  const rawDeviceFps =
+    typeof limits.deviceMaxFps === 'number' && Number.isFinite(limits.deviceMaxFps) && limits.deviceMaxFps > 0
+      ? Math.round(limits.deviceMaxFps)
+      : null;
+  const deviceCapFps =
+    rawDeviceFps != null && perWidthCap != null
+      ? Math.min(rawDeviceFps, perWidthCap)
+      : rawDeviceFps ?? perWidthCap;
+
+  const hostCapFps =
+    typeof limits.hostMaxFps === 'number' && Number.isFinite(limits.hostMaxFps) && limits.hostMaxFps > 0
+      ? Math.round(limits.hostMaxFps)
+      : null;
+
+  const overallCapFps =
+    deviceCapFps != null && hostCapFps != null
+      ? Math.min(deviceCapFps, hostCapFps)
+      : deviceCapFps ?? hostCapFps;
+
+  const fpsClamped = overallCapFps != null && requestedFps > overallCapFps;
+  const effectiveFps = fpsClamped && overallCapFps != null ? overallCapFps : requestedFps;
+
+  let clampNotice: string | null = null;
+  if (fpsClamped && widthClamped) {
+    clampNotice = `本机解码上限为 ${effectiveMaxWidth}px / ${effectiveFps}fps，已限制`;
+  } else if (fpsClamped) {
+    const clampedByDevice = deviceCapFps != null && (hostCapFps == null || deviceCapFps <= hostCapFps);
+    if (clampedByDevice) {
+      const resLabel = classifyResolutionLabel(probeWidth, tier);
+      clampNotice = `本机 ${resLabel} 仅支持 ${effectiveFps}fps，已限制`;
+    } else {
+      clampNotice = `主机仅支持 ${effectiveFps}fps，已限制`;
+    }
+  } else if (widthClamped) {
+    clampNotice = `本机解码上限为 ${effectiveMaxWidth}px，已限制`;
+  }
+
+  return {
+    effectiveFps,
+    effectiveMaxWidth,
+    fpsClamped,
+    widthClamped,
+    clampNotice,
+  };
+}
 
 /** Maps a CSS viewport to an even, supported virtual-display size in physical pixels. */
 export function computeMatchedDisplayMode(

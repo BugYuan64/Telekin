@@ -49,6 +49,7 @@ import {
 } from './desktop/tauriBridge';
 import {
   DEFAULT_SIGNALING_WS_URL,
+  STREAM_CONFIG_SCHEMA_VERSION,
   createDefaultClientSettings,
   getDefaultSignalingWsUrl,
   getOrCreateClientDeviceInfo,
@@ -60,6 +61,7 @@ import {
   loadLocalHostSettings,
   recordRecentHostId,
   resolveApiBaseUrl,
+  resolveDefaultStreamConfig,
   resolveSignalingWsUrl,
   saveAuthSession,
   saveClientSettings,
@@ -73,6 +75,7 @@ import {
   type HostSummary,
   type IceServerConfig,
   type LocalHostSettings,
+  type QualityTier,
   type SessionConsentState,
 } from './protocol/messages';
 import { logoutAccount, unbindDevice } from './rtc/authApi';
@@ -108,7 +111,9 @@ function localHostErrorMessage(error: unknown, fallback: string): string {
 /** 装配登录和工作台，管理账号、信令、远程会话与本地配置的生命周期。 */
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('devices');
-  const [settings, setSettings] = useState<ClientSettings>(loadClientSettings);
+  const [settings, setSettings] = useState<ClientSettings>(() =>
+    loadClientSettings(undefined, { isMobileClient: isMobileOrTouchClient() }),
+  );
   const [themeState, setThemeState] = useState<PersistedThemeState>(loadThemeState);
   const [authSession, setAuthSession] = useState<AuthSession | null>(loadAuthSession);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
@@ -374,6 +379,8 @@ export const App: React.FC = () => {
   const currentDeviceInfoRef = useRef(currentDeviceInfo);
   currentDeviceInfoRef.current = currentDeviceInfo;
   const isMobileClient = isMobileOrTouchClient(platform.os);
+  const isMobileClientRef = useRef(isMobileClient);
+  isMobileClientRef.current = isMobileClient;
   const hasActiveSession = sessionState === 'pending_consent' || sessionState === 'negotiating' || sessionState === 'connected';
   const immersiveSession = isMobileClient && activeTab === 'session' && hasActiveSession;
 
@@ -498,12 +505,10 @@ export const App: React.FC = () => {
             setRemoteClipboardText(text);
           },
           onDataChannelReady: () => {
-            const cur = settingsRef.current;
+            const resolved = resolveDefaultStreamConfig(settingsRef.current, isMobileClientRef.current);
             const rememberedMonitor = getRememberedMonitorIndex(host.host_id, host.monitors);
             controller.updateStreamConfig({
-              fps: cur.defaultFps,
-              bitrate_kbps: cur.defaultBitrateKbps,
-              max_width: cur.defaultMaxWidth,
+              ...resolved,
               ...(rememberedMonitor !== undefined ? { monitor_index: rememberedMonitor } : {}),
             });
           },
@@ -857,6 +862,43 @@ export const App: React.FC = () => {
     saveClientSettings(next);
   };
 
+  /** 关闭一次性的 v1 -> v2 画质默认升级提示并持久化。 */
+  const handleDismissMigrationNotice = useCallback(() => {
+    setSettings((current) => {
+      if (!current.streamConfigMigrationNotice) return current;
+      const next: ClientSettings = { ...current, streamConfigMigrationNotice: null };
+      saveClientSettings(next);
+      return next;
+    });
+  }, []);
+
+  /** 记住用户在远控会话内主动调节的画质档位、帧率与码率覆盖，避免后续重连被默认值覆盖。 */
+  const handlePersistStreamConfig = useCallback((patch: {
+    qualityTier: QualityTier;
+    fps: number;
+    maxWidth: number;
+    bitrateKbps: number;
+    customBitrateKbps: number | null;
+    allowHighFps: boolean;
+  }) => {
+    setSettings((current) => {
+      const next: ClientSettings = {
+        ...current,
+        streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+        streamConfigCustomized: true,
+        defaultQualityTier: patch.qualityTier,
+        defaultFps: patch.fps,
+        defaultMaxWidth: patch.maxWidth,
+        defaultBitrateKbps: patch.bitrateKbps,
+        customBitrateKbps: patch.customBitrateKbps,
+        allowHighFps: patch.allowHighFps,
+        streamConfigMigrationNotice: null,
+      };
+      saveClientSettings(next);
+      return next;
+    });
+  }, []);
+
   /** 持久化目标主题，并在过渡提交时同步应用状态。 */
   const handleSwitchActiveTheme = (nextMode: ThemeMode) => {
     const next = { ...latestRequestedThemeRef.current, mode: nextMode };
@@ -993,11 +1035,14 @@ export const App: React.FC = () => {
           remoteClipboardPayload={remoteClipboardPayload}
           remoteClipboardNotice={remoteClipboardNotice}
           defaultStreamConfig={{
-            fps: settings.defaultFps,
-            bitrate_kbps: settings.defaultBitrateKbps,
-            max_width: settings.defaultMaxWidth,
+            ...resolveDefaultStreamConfig(settings, isMobileClient),
             monitor_index: getRememberedMonitorIndex(activeHost?.host_id, activeHost?.monitors),
           }}
+          allowHighFps={settings.allowHighFps}
+          customBitrateKbps={settings.customBitrateKbps}
+          migrationNotice={settings.streamConfigMigrationNotice ?? null}
+          onDismissMigrationNotice={handleDismissMigrationNotice}
+          onPersistStreamConfig={handlePersistStreamConfig}
           errorMessage={errorMessage}
           consentState={consentState}
           onGoDevices={() => setActiveTab('devices')}

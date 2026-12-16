@@ -8,6 +8,11 @@ import { getUnsupportedProfileReason, type ClientMediaCapabilities } from '../..
 import {
   MAX_GAMEPAD_SLOTS,
   MAX_VIRTUAL_MONITORS,
+  QUALITY_BITRATE_SPEC,
+  QUALITY_FPS_SPEC,
+  effectiveBitrateFor,
+  getQualityTierSpec,
+  inferQualityTierFromMaxWidth,
   type AudioDeviceInfo,
   type AudioProcessingMode,
   type ChromaSubsampling,
@@ -19,6 +24,7 @@ import {
   type MouseMode,
   type OsKeyMapMode,
   type PrivilegeLevel,
+  type QualityTier,
   type RemoteInputPreferences,
   type SecondScreenOrientation,
   type VideoCodec,
@@ -33,6 +39,12 @@ import {
   validateQualityProfileCompatibility,
 } from './QualitySemantics';
 import { RemoteAgentDrawer, type RemoteAgentDrawerProps } from './RemoteAgentDrawer';
+import {
+  QUALITY_TIERS,
+  formatBitrateMbps,
+  resolveClampedStreamDisplay,
+  type ClampedStreamDisplay,
+} from './RemoteInputMath';
 import {
   DEFAULT_LOCAL_SHORTCUTS,
   formatComboForDisplay,
@@ -163,10 +175,21 @@ export interface ClipboardDrawerProps {
 
 export interface QualityDrawerProps {
   host: HostSummary | null;
+  qualityTier?: QualityTier;
+  onSelectQualityTier?: (tier: QualityTier) => void;
   fps: number;
   setFps: (fps: number) => void;
+  onChangeFps?: (fps: number) => void;
   bitrateKbps: number;
   setBitrateKbps: (bitrateKbps: number) => void;
+  manualBitrateEnabled?: boolean;
+  onToggleManualBitrate?: (enabled: boolean) => void;
+  onRestoreAutoBitrate?: () => void;
+  allowHighFps?: boolean;
+  onToggleAllowHighFps?: (enabled: boolean) => void;
+  clampDisplay?: ClampedStreamDisplay | null;
+  migrationNotice?: string | null;
+  onDismissMigrationNotice?: () => void;
   maxWidth: number;
   setMaxWidth: (maxWidth: number) => void;
   monitorIndex: number;
@@ -416,10 +439,21 @@ function ClipboardDrawer({
 /** Renders stream and display controls together with immediately applied input preferences. */
 function QualityDrawer({
   host,
+  qualityTier,
+  onSelectQualityTier,
   fps,
   setFps,
+  onChangeFps,
   bitrateKbps,
   setBitrateKbps,
+  manualBitrateEnabled = false,
+  onToggleManualBitrate,
+  onRestoreAutoBitrate,
+  allowHighFps,
+  onToggleAllowHighFps,
+  clampDisplay = null,
+  migrationNotice = null,
+  onDismissMigrationNotice,
   maxWidth,
   setMaxWidth,
   monitorIndex,
@@ -488,6 +522,66 @@ function QualityDrawer({
   const showInput = qualitySection === 'all' || qualitySection === 'input';
 
   const monitorCount = host?.monitors.length ?? 1;
+  const activeMonitor = host?.monitors.find((m) => m.index === monitorIndex) ?? host?.monitors[0];
+  const activeTier: QualityTier = qualityTier ?? inferQualityTierFromMaxWidth(maxWidth);
+  const activeTierSpec = getQualityTierSpec(activeTier);
+  const highFpsUnlocked = allowHighFps ?? fps > QUALITY_FPS_SPEC.max;
+  const fpsMin = QUALITY_FPS_SPEC.min;
+  const fpsMax = highFpsUnlocked ? QUALITY_FPS_SPEC.high_fps_max : QUALITY_FPS_SPEC.max;
+  const fpsStep = QUALITY_FPS_SPEC.step;
+  const effectiveBitrate = manualBitrateEnabled ? bitrateKbps : effectiveBitrateFor(activeTier, fps);
+  const effectiveBitrateMbps = formatBitrateMbps(effectiveBitrate);
+  const effectiveClamp = clampDisplay ?? resolveClampedStreamDisplay(
+    { qualityTier: activeTier, fps, maxWidth },
+    {
+      hostMaxFps: host?.capabilities?.max_fps,
+      deviceMaxFps: clientMediaCaps?.recommendedMaxFps,
+      sourceWidth: activeMonitor?.width,
+    },
+  );
+  const supportsH265 = Boolean(clientMediaCaps?.h265_8bit || clientMediaCaps?.h265_hdr10);
+  const supportsAv1 = Boolean(clientMediaCaps?.av1_8bit || clientMediaCaps?.av1_10bit);
+  const supportsYuv444 = Boolean(clientMediaCaps?.h264_444);
+  const supportsHdr10 = Boolean(clientMediaCaps?.h265_hdr10 || clientMediaCaps?.av1_10bit);
+  const canSelectH265 = supportsH265 || codec === 'h265';
+  const canSelectAv1 = supportsAv1 || codec === 'av1';
+  const canSelectYuv444 = supportsYuv444 || chroma === 'yuv444';
+  const canSelectHdr10 = supportsHdr10 || colorDepth === 'bit10_hdr10';
+  const anyExperimentalCodecAvailable = canSelectH265 || canSelectAv1 || canSelectYuv444 || canSelectHdr10;
+
+  const handleTierSelect = (nextTier: QualityTier) => {
+    if (onSelectQualityTier) {
+      onSelectQualityTier(nextTier);
+      return;
+    }
+    const spec = getQualityTierSpec(nextTier);
+    setMaxWidth(spec.maxWidth);
+    if (!manualBitrateEnabled) {
+      setBitrateKbps(effectiveBitrateFor(nextTier, fps));
+    }
+  };
+
+  const handleFpsChange = (nextFps: number) => {
+    const clampedFps = Math.min(fpsMax, Math.max(fpsMin, Math.round(nextFps)));
+    if (onChangeFps) {
+      onChangeFps(clampedFps);
+      return;
+    }
+    setFps(clampedFps);
+    if (!manualBitrateEnabled) {
+      setBitrateKbps(effectiveBitrateFor(activeTier, clampedFps));
+    }
+  };
+
+  const handleRestoreAuto = () => {
+    if (onRestoreAutoBitrate) {
+      onRestoreAutoBitrate();
+      return;
+    }
+    onToggleManualBitrate?.(false);
+    setBitrateKbps(effectiveBitrateFor(activeTier, fps));
+  };
+
   const isSoleScreen = monitorCount <= 1;
   const virtualLimitReached = virtualMonitorCount >= maxVirtualMonitors;
   const createVirtualDisabled = !virtualDisplayDriver || virtualLimitReached;
@@ -567,58 +661,96 @@ function QualityDrawer({
       </div>
       {showVideo && (
         <>
-      <div>
-        <label className="field-label" htmlFor="q-fps">
-          {COPY.remote.fpsLabel}: {fps} FPS
-        </label>
-        <select
-          id="q-fps"
-          className="select"
-          value={fps}
-          onChange={(e) => setFps(Number(e.target.value))}
-        >
-          <option value={15}>{COPY.remote.fpsOption15}</option>
-          <option value={30}>{COPY.remote.fpsOption30}</option>
-          <option value={45}>{COPY.remote.fpsOption45}</option>
-          <option value={60}>{COPY.remote.fpsOption60}</option>
-          <option value={90}>{COPY.remote.fpsOption90}</option>
-          <option value={120}>{COPY.remote.fpsOption120}</option>
-        </select>
-      </div>
+          {migrationNotice && (
+            <div className="alert-banner" data-tone="accent" role="status" data-testid="stream-config-migration-notice">
+              <span>{migrationNotice}</span>
+              {onDismissMigrationNotice && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  data-testid="dismiss-migration-notice-btn"
+                  onClick={onDismissMigrationNotice}
+                >
+                  {COPY.remote.dismissNotice}
+                </button>
+              )}
+            </div>
+          )}
 
-      <div>
-        <label className="field-label" htmlFor="q-bitrate">
-          {COPY.remote.bitrateLabel}: {bitrateKbps} kbps
-        </label>
-        <input
-          id="q-bitrate"
-          type="range"
-          min={800}
-          max={50000}
-          step={100}
-          value={bitrateKbps}
-          onChange={(e) => setBitrateKbps(Number(e.target.value))}
-          style={{ width: '100%' }}
-        />
-      </div>
+          <div>
+            <span className="field-label">{COPY.remote.qualityTierGroupAria}</span>
+            <div
+              className="segmented quality-tier-chips"
+              role="group"
+              aria-label={COPY.remote.qualityTierGroupAria}
+              data-testid="quality-tier-group"
+            >
+              {QUALITY_TIERS.map((tier) => (
+                <button
+                  key={tier.id}
+                  type="button"
+                  className="segmented-btn"
+                  data-selected={activeTier === tier.id}
+                  aria-pressed={activeTier === tier.id}
+                  data-testid={`preset-${tier.id}`}
+                  onClick={() => handleTierSelect(tier.id)}
+                >
+                  {tier.label}
+                </button>
+              ))}
+            </div>
+            <p className="field-hint" style={{ marginTop: 6 }} data-testid="quality-tier-description">
+              {activeTierSpec.description}
+            </p>
+          </div>
 
-      <div>
-        <label className="field-label" htmlFor="q-width">
-          {COPY.remote.maxWidthLabel}
-        </label>
-        <select
-          id="q-width"
-          className="select"
-          value={maxWidth}
-          onChange={(e) => setMaxWidth(Number(e.target.value))}
-        >
-          <option value={1280}>{COPY.remote.resolution720p}</option>
-          <option value={1920}>{COPY.remote.resolution1080p}</option>
-          <option value={2560}>{COPY.remote.resolution2k}</option>
-          <option value={3840}>{COPY.remote.resolution4k}</option>
-          <option value={0}>{COPY.remote.resolutionNative}</option>
-        </select>
-      </div>
+          <div>
+            <div className="quality-slider-header">
+              <label className="field-label" htmlFor="q-fps" style={{ marginBottom: 0 }}>
+                {COPY.remote.fpsSliderLabel}: <span className="mono">{fps} fps</span>
+              </label>
+              <span className="field-hint mono" style={{ marginTop: 0 }}>
+                {COPY.remote.fpsRangeHint(fpsMin, fpsMax)}
+              </span>
+            </div>
+            <input
+              id="q-fps"
+              type="range"
+              min={fpsMin}
+              max={fpsMax}
+              step={fpsStep}
+              value={Math.min(fpsMax, Math.max(fpsMin, fps))}
+              data-testid="quality-fps-slider"
+              onChange={(e) => handleFpsChange(Number(e.target.value))}
+              style={{ width: '100%' }}
+            />
+            {effectiveClamp.clampNotice && (
+              <div className="alert-banner" data-tone="warn" role="status" data-testid="quality-clamp-notice" style={{ marginTop: 8 }}>
+                <span>{effectiveClamp.clampNotice}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="quality-bitrate-summary" data-testid="effective-bitrate-row">
+            <div>
+              <span className="field-label" style={{ marginBottom: 2 }}>{COPY.remote.effectiveBitrateLabel}</span>
+              <div className="mono quality-bitrate-value" data-testid="effective-bitrate-text">
+                {manualBitrateEnabled
+                  ? COPY.remote.effectiveBitrateManual(effectiveBitrateMbps)
+                  : COPY.remote.effectiveBitrateAuto(effectiveBitrateMbps)}
+              </div>
+            </div>
+            {manualBitrateEnabled && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="restore-auto-bitrate-btn"
+                onClick={handleRestoreAuto}
+              >
+                {COPY.remote.restoreAutoBitrate}
+              </button>
+            )}
+          </div>
         </>
       )}
 
@@ -683,73 +815,190 @@ function QualityDrawer({
       )}
 
       {showVideo && (
-      <section className="stage3-section">
-        <h3 className="card-title">{COPY.remote.codecSectionTitle}</h3>
-        <div className="stage3-badges-row">
-          <span className="pill" data-tone={useWebCodecsCanvas ? 'accent' : undefined}>
-            {useWebCodecsCanvas ? COPY.remote.transportWebCodecs : COPY.remote.transportWebRtc}
-          </span>
-        </div>
-        <label>
-          <span className="field-label">{COPY.remote.codecLabel}</span>
-          <select
-            className="select"
-            data-testid="codec-select"
-            value={codec}
-            onChange={(e) => setCodec(e.currentTarget.value as VideoCodec)}
-          >
-            <option value="h264">{COPY.remote.codecH264}</option>
-            <option value="h265">{COPY.remote.codecH265}</option>
-            <option value="av1">{COPY.remote.codecAv1}</option>
-          </select>
-        </label>
-        <label>
-          <span className="field-label">{COPY.remote.chromaLabel}</span>
-          <select
-            className="select"
-            data-testid="chroma-select"
-            value={chroma}
-            onChange={(e) => setChroma(e.currentTarget.value as ChromaSubsampling)}
-          >
-            <option value="yuv420">{COPY.remote.chroma420}</option>
-            <option value="yuv444">{COPY.remote.chroma444}</option>
-          </select>
-        </label>
-        <label>
-          <span className="field-label">{COPY.remote.colorDepthLabel}</span>
-          <select
-            className="select"
-            data-testid="color-depth-select"
-            value={colorDepth}
-            onChange={(e) => setColorDepth(e.currentTarget.value as ColorDepth)}
-          >
-            <option value="bit8">{COPY.remote.colorDepth8}</option>
-            <option value="bit10_hdr10">{COPY.remote.colorDepth10Hdr}</option>
-          </select>
-        </label>
-        {unsupportedCodecReason && (
-          <div className="alert-banner" data-tone="warn" role="status" data-testid="codec-capability-gate-notice">
-            <span>{unsupportedCodecReason}</span>
-          </div>
-        )}
-        {qualityCompatIssues.length > 0 && (
-          <div className="alert-banner quality-compat-notice" data-tone={qualityCompatIssues.some((i) => i.severity === 'warn') ? 'warn' : 'accent'} role="status" data-testid="quality-compat-notice">
-            <div className="quality-compat-list">
-              {qualityCompatIssues.map((issue) => (
-                <div key={issue.id}>{issue.message}</div>
-              ))}
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                data-testid="quality-compat-fix-btn"
-                onClick={handleApplyRecommendedCompat}
-              >
-                {COPY.remote.qualityCompatApplyRecommended}
-              </button>
+      <details className="quality-disclosure" data-testid="quality-advanced-disclosure">
+        <summary className="quality-disclosure-summary">{COPY.remote.advancedQualitySummary}</summary>
+        <div className="quality-disclosure-body">
+          <label className="input-prefs-toggle">
+            <input
+              type="checkbox"
+              checked={highFpsUnlocked}
+              data-testid="unlock-high-fps-toggle"
+              onChange={(e) => {
+                const nextUnlocked = e.currentTarget.checked;
+                onToggleAllowHighFps?.(nextUnlocked);
+                if (!nextUnlocked && fps > QUALITY_FPS_SPEC.max) {
+                  handleFpsChange(QUALITY_FPS_SPEC.max);
+                }
+              }}
+            />
+            <span className="input-prefs-toggle-body">
+              <span>{COPY.remote.unlockHighFpsToggle}</span>
+              <span className="input-prefs-desc">{COPY.remote.unlockHighFpsDesc}</span>
+            </span>
+          </label>
+
+          <label className="input-prefs-toggle">
+            <input
+              type="checkbox"
+              checked={manualBitrateEnabled}
+              data-testid="manual-bitrate-toggle"
+              onChange={(e) => {
+                const nextManual = e.currentTarget.checked;
+                if (onToggleManualBitrate) {
+                  onToggleManualBitrate(nextManual);
+                } else if (!nextManual) {
+                  setBitrateKbps(effectiveBitrateFor(activeTier, fps));
+                }
+              }}
+            />
+            <span className="input-prefs-toggle-body">
+              <span>{COPY.remote.manualBitrateToggle}</span>
+              <span className="input-prefs-desc">{COPY.remote.manualBitrateDesc}</span>
+            </span>
+          </label>
+
+          <div className="quality-manual-bitrate-controls" data-disabled={!manualBitrateEnabled}>
+            <div className="quality-slider-header">
+              <label className="field-label" htmlFor="q-bitrate" style={{ marginBottom: 0 }}>
+                {COPY.remote.bitrateLabel}: <span className="mono">{effectiveBitrate} kbps</span>
+              </label>
+              <input
+                type="number"
+                className="input mono quality-bitrate-number"
+                min={QUALITY_BITRATE_SPEC.min_kbps}
+                max={QUALITY_BITRATE_SPEC.max_kbps}
+                step={QUALITY_BITRATE_SPEC.round_step_kbps}
+                disabled={!manualBitrateEnabled}
+                value={effectiveBitrate}
+                aria-label={COPY.remote.bitrateLabel}
+                data-testid="manual-bitrate-input"
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  if (Number.isFinite(next)) setBitrateKbps(next);
+                }}
+              />
             </div>
+            <input
+              id="q-bitrate"
+              type="range"
+              min={QUALITY_BITRATE_SPEC.min_kbps}
+              max={QUALITY_BITRATE_SPEC.max_kbps}
+              step={QUALITY_BITRATE_SPEC.round_step_kbps}
+              disabled={!manualBitrateEnabled}
+              value={effectiveBitrate}
+              data-testid="manual-bitrate-slider"
+              onChange={(e) => setBitrateKbps(Number(e.target.value))}
+              style={{ width: '100%' }}
+            />
           </div>
-        )}
-      </section>
+
+          <div>
+            <label className="field-label" htmlFor="q-width">
+              {COPY.remote.customMaxWidthLabel}
+            </label>
+            <select
+              id="q-width"
+              className="select"
+              data-testid="custom-max-width-select"
+              value={maxWidth}
+              onChange={(e) => setMaxWidth(Number(e.target.value))}
+            >
+              <option value={1280}>{COPY.remote.resolution720p}</option>
+              <option value={1920}>{COPY.remote.resolution1080p}</option>
+              <option value={2560}>{COPY.remote.resolution2k}</option>
+              <option value={3840}>{COPY.remote.resolution4k}</option>
+              <option value={0}>{COPY.remote.resolutionNative}</option>
+            </select>
+            <p className="field-hint" style={{ marginTop: 4 }}>
+              {COPY.remote.customMaxWidthFollowTier}
+            </p>
+          </div>
+
+          <details
+            className="quality-disclosure quality-disclosure-nested"
+            data-testid="quality-experimental-codec-disclosure"
+          >
+            <summary className="quality-disclosure-summary">
+              <span>{COPY.remote.experimentalCodecSummary}</span>
+              <span className="pill" data-tone="warn">{COPY.remote.experimentalCodecBadge}</span>
+            </summary>
+            <div className="quality-disclosure-body">
+              <div className="stage3-badges-row">
+                <span className="pill" data-tone={useWebCodecsCanvas ? 'accent' : undefined}>
+                  {useWebCodecsCanvas ? COPY.remote.transportWebCodecs : COPY.remote.transportWebRtc}
+                </span>
+              </div>
+              <p className="field-hint" style={{ marginTop: 0 }}>
+                {COPY.remote.experimentalCodecDesc}
+              </p>
+              {!anyExperimentalCodecAvailable && (
+                <p className="field-hint" style={{ marginTop: 0 }} data-testid="experimental-codec-unavailable-hint">
+                  {COPY.remote.experimentalCodecNoneAvailable}
+                </p>
+              )}
+              <label>
+                <span className="field-label">{COPY.remote.codecLabel}</span>
+                <select
+                  className="select"
+                  data-testid="codec-select"
+                  value={codec}
+                  onChange={(e) => setCodec(e.currentTarget.value as VideoCodec)}
+                >
+                  <option value="h264">{COPY.remote.codecH264}</option>
+                  {canSelectH265 && <option value="h265">{COPY.remote.codecH265}</option>}
+                  {canSelectAv1 && <option value="av1">{COPY.remote.codecAv1}</option>}
+                </select>
+              </label>
+              <label>
+                <span className="field-label">{COPY.remote.chromaLabel}</span>
+                <select
+                  className="select"
+                  data-testid="chroma-select"
+                  value={chroma}
+                  onChange={(e) => setChroma(e.currentTarget.value as ChromaSubsampling)}
+                >
+                  <option value="yuv420">{COPY.remote.chroma420}</option>
+                  {canSelectYuv444 && <option value="yuv444">{COPY.remote.chroma444}</option>}
+                </select>
+              </label>
+              <label>
+                <span className="field-label">{COPY.remote.colorDepthLabel}</span>
+                <select
+                  className="select"
+                  data-testid="color-depth-select"
+                  value={colorDepth}
+                  onChange={(e) => setColorDepth(e.currentTarget.value as ColorDepth)}
+                >
+                  <option value="bit8">{COPY.remote.colorDepth8}</option>
+                  {canSelectHdr10 && <option value="bit10_hdr10">{COPY.remote.colorDepth10Hdr}</option>}
+                </select>
+              </label>
+              {unsupportedCodecReason && (
+                <div className="alert-banner" data-tone="warn" role="status" data-testid="codec-capability-gate-notice">
+                  <span>{unsupportedCodecReason}</span>
+                </div>
+              )}
+              {qualityCompatIssues.length > 0 && (
+                <div className="alert-banner quality-compat-notice" data-tone={qualityCompatIssues.some((i) => i.severity === 'warn') ? 'warn' : 'accent'} role="status" data-testid="quality-compat-notice">
+                  <div className="quality-compat-list">
+                    {qualityCompatIssues.map((issue) => (
+                      <div key={issue.id}>{issue.message}</div>
+                    ))}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      data-testid="quality-compat-fix-btn"
+                      onClick={handleApplyRecommendedCompat}
+                    >
+                      {COPY.remote.qualityCompatApplyRecommended}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </details>
+        </div>
+      </details>
       )}
 
       {(showVideo || showDisplay) && (

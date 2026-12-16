@@ -571,6 +571,66 @@ fn cursor_rows(
     }))
 }
 
+/// 按采集源尺寸 `(src_w, src_h)` 与输出帧尺寸 `(out_w, out_h)` 等比缩放光标尺寸，
+/// 避免高分屏在 GPU 缩屏输出 NV12（如 2.5K/4K 降至 720p）后把未缩放的系统光标贴到小画幅上显得过大。
+#[cfg(any(windows, test))]
+fn scale_cursor_dimensions(
+    cursor_w: u32,
+    cursor_h: u32,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> (u32, u32) {
+    if cursor_w == 0 || cursor_h == 0 || src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+        return (cursor_w.max(1), cursor_h.max(1));
+    }
+    if out_w == src_w && out_h == src_h {
+        return (cursor_w, cursor_h);
+    }
+    let scaled_w = ((u64::from(cursor_w) * u64::from(out_w) + u64::from(src_w) / 2)
+        / u64::from(src_w))
+        .clamp(1, u64::from(out_w)) as u32;
+    let scaled_h = ((u64::from(cursor_h) * u64::from(out_h) + u64::from(src_h) / 2)
+        / u64::from(src_h))
+        .clamp(1, u64::from(out_h)) as u32;
+    (scaled_w, scaled_h)
+}
+
+/// 光标精灵缓存键：按系统光标句柄与目标渲染尺寸标识可复用的已提取精灵。
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorSpriteCacheKey {
+    icon_handle: isize,
+    width: u32,
+    height: u32,
+}
+
+/// 跟踪当前 `CursorSurface` 中已提取的光标精灵键与 XOR 标志，避免逐帧重复 GDI 绘制与像素扫描。
+#[cfg(any(windows, test))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CursorSpriteCache {
+    key: Option<CursorSpriteCacheKey>,
+    has_xor: bool,
+}
+
+#[cfg(any(windows, test))]
+impl CursorSpriteCache {
+    fn get(&self, key: CursorSpriteCacheKey) -> Option<bool> {
+        (self.key == Some(key)).then_some(self.has_xor)
+    }
+
+    fn store(&mut self, key: CursorSpriteCacheKey, has_xor: bool) {
+        self.key = Some(key);
+        self.has_xor = has_xor;
+    }
+
+    fn invalidate(&mut self) {
+        self.key = None;
+        self.has_xor = false;
+    }
+}
+
 /// 供视频管线独占使用的采集接口，各实现返回同一 BGRA 帧格式。
 pub trait FrameSource: Send {
     /// 采集一帧 BGRA 画面。DXGI 等待超时时复用缓存帧，采集失败时返回错误。
@@ -873,9 +933,9 @@ mod win_capture {
     use windows::core::Interface;
 
     use super::{
-        CapturedFrameRef, FramePixelFormat, FramePixels, FrameSource, apply_cursor_xor_nv12,
-        bgra_len, blend_cursor_bgra, blend_cursor_nv12, copy_nv12_planes, cursor_rows, nv12_len,
-        validate_copy_bounds,
+        CapturedFrameRef, CursorSpriteCache, CursorSpriteCacheKey, FramePixelFormat, FramePixels,
+        FrameSource, apply_cursor_xor_nv12, bgra_len, blend_cursor_bgra, blend_cursor_nv12,
+        copy_nv12_planes, cursor_rows, nv12_len, scale_cursor_dimensions, validate_copy_bounds,
     };
 
     /// 独占设备上下文及其选入的 32 位 BGRA 位图。绘制后先刷新 GDI，再访问像素。
@@ -1046,7 +1106,27 @@ mod win_capture {
 
         /// 按光标原生尺寸绘制，目标 DC 自动裁剪超出边界的部分。
         fn draw(&self, dc: HDC, x: i32, y: i32) -> windows::core::Result<()> {
-            unsafe { DrawIconEx(dc, x, y, self.icon, 0, 0, 0, None, DI_NORMAL) }
+            self.draw_scaled(dc, x, y, self.width, self.height)
+        }
+
+        /// 按目标像素尺寸绘制系统光标；目标尺寸与原生一致时传 0 使用原生尺寸，缩屏时交由 GDI 按目标尺寸高质量绘制。
+        fn draw_scaled(
+            &self,
+            dc: HDC,
+            x: i32,
+            y: i32,
+            target_w: u32,
+            target_h: u32,
+        ) -> windows::core::Result<()> {
+            let (cx, cy) = if target_w == self.width && target_h == self.height {
+                (0, 0)
+            } else {
+                (
+                    i32::try_from(target_w).unwrap_or(0),
+                    i32::try_from(target_h).unwrap_or(0),
+                )
+            };
+            unsafe { DrawIconEx(dc, x, y, self.icon, cx, cy, 0, None, DI_NORMAL) }
         }
     }
 
@@ -1067,26 +1147,39 @@ mod win_capture {
         }
     }
 
-    /// 同一采集线程的光标绘制缓冲区，尺寸变化时才重建 DIB。
+    /// 同一采集线程的光标绘制缓冲区，尺寸变化时才重建 DIB，并按 `(句柄, 宽, 高)` 缓存提取结果。
     struct CursorSurface {
         width: u32,
         height: u32,
         dib: Dib,
         black: Vec<u8>,
         sprite: Vec<u8>,
+        cache: CursorSpriteCache,
     }
 
     impl CursorSurface {
         /// 在纯色背景上绘制，刷新后才允许 CPU 读取或再次填充位图。
         fn draw_on_background(&mut self, cursor: &Cursor, background: u8) -> bool {
             self.dib.clear(background);
-            let drawn = cursor.draw(self.dib.dc, 0, 0).is_ok();
+            let drawn = cursor
+                .draw_scaled(self.dib.dc, 0, 0, self.width, self.height)
+                .is_ok();
             let flushed = unsafe { GdiFlush().as_bool() };
             drawn && flushed
         }
 
         /// 用黑白两次绘制恢复直通道 Alpha 光标精灵，返回是否存在 XOR 反转像素。
+        /// 同一光标句柄与目标尺寸命中缓存时直接复用，跳过 `DrawIconEx`、`GdiFlush` 与像素提取循环。
         fn capture_sprite(&mut self, cursor: &Cursor) -> Option<bool> {
+            let key = CursorSpriteCacheKey {
+                icon_handle: cursor.icon.0 as isize,
+                width: self.width,
+                height: self.height,
+            };
+            if let Some(has_xor) = self.cache.get(key) {
+                return Some(has_xor);
+            }
+            self.cache.invalidate();
             if !self.draw_on_background(cursor, 0) {
                 return None;
             }
@@ -1125,6 +1218,7 @@ mod win_capture {
                 }
                 pixel[3] = alpha;
             }
+            self.cache.store(key, has_xor);
             Some(has_xor)
         }
     }
@@ -1133,22 +1227,23 @@ mod win_capture {
         static CURSOR_SURFACE: RefCell<Option<CursorSurface>> = const { RefCell::new(None) };
     }
 
-    /// 复用当前线程的光标 DIB，尺寸变化时重建并执行回调。
-    fn with_cursor_surface(cursor: &Cursor, f: impl FnOnce(&mut CursorSurface)) {
+    /// 复用当前线程的光标 DIB，目标尺寸变化时重建并执行回调。
+    fn with_cursor_surface(target_w: u32, target_h: u32, f: impl FnOnce(&mut CursorSurface)) {
         CURSOR_SURFACE.with_borrow_mut(|cached| {
             if !cached
                 .as_ref()
-                .is_some_and(|s| (s.width, s.height) == (cursor.width, cursor.height))
+                .is_some_and(|s| (s.width, s.height) == (target_w, target_h))
             {
-                let Ok(dib) = Dib::new(HDC::default(), cursor.width, cursor.height) else {
+                let Ok(dib) = Dib::new(HDC::default(), target_w, target_h) else {
                     return;
                 };
                 *cached = Some(CursorSurface {
-                    width: cursor.width,
-                    height: cursor.height,
+                    width: target_w,
+                    height: target_h,
                     black: vec![0; dib.len],
                     sprite: vec![0; dib.len],
                     dib,
+                    cache: CursorSpriteCache::default(),
                 });
             }
             if let Some(surface) = cached.as_mut() {
@@ -1171,7 +1266,7 @@ mod win_capture {
         if !bgra_len(width, height).is_some_and(|len| frame_bgra.len() >= len) {
             return;
         }
-        with_cursor_surface(&cursor, |surface| {
+        with_cursor_surface(cursor.width, cursor.height, |surface| {
             let Some(has_xor) = surface.capture_sprite(&cursor) else {
                 return;
             };
@@ -1218,7 +1313,7 @@ mod win_capture {
         });
     }
 
-    /// 在 NV12 输出帧上叠加系统光标：按 `(out_w / src_w, out_h / src_h)` 缩放坐标，并同时处理 Alpha 与 XOR 像素。
+    /// 在 NV12 输出帧上叠加系统光标：按 `(out_w / src_w, out_h / src_h)` 同步缩放坐标与光标尺寸，并同时处理 Alpha 与 XOR 像素。
     fn overlay_windows_cursor_nv12(
         frame_nv12: &mut [u8],
         src_w: u32,
@@ -1241,8 +1336,10 @@ mod win_capture {
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let scaled_y = ((i64::from(cursor.y) * i64::from(out_h)) / i64::from(src_h))
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let (scaled_w, scaled_h) =
+            scale_cursor_dimensions(cursor.width, cursor.height, src_w, src_h, out_w, out_h);
 
-        with_cursor_surface(&cursor, |surface| {
+        with_cursor_surface(scaled_w, scaled_h, |surface| {
             let Some(has_xor) = surface.capture_sprite(&cursor) else {
                 return;
             };
@@ -1251,8 +1348,8 @@ mod win_capture {
                 out_w,
                 out_h,
                 &surface.sprite,
-                cursor.width,
-                cursor.height,
+                scaled_w,
+                scaled_h,
                 scaled_x,
                 scaled_y,
             );
@@ -1263,8 +1360,8 @@ mod win_capture {
                     out_h,
                     &surface.black,
                     surface.dib.pixels(),
-                    cursor.width,
-                    cursor.height,
+                    scaled_w,
+                    scaled_h,
                     scaled_x,
                     scaled_y,
                 );
@@ -2611,6 +2708,61 @@ mod tests {
         // Apply again -> recovers white (proves round-trip invert without double-flip inside one call)
         apply_cursor_xor_nv12(&mut frame, 2, 2, &black, &white, 2, 2, 0, 0);
         assert_eq!(&frame[..4], &[235, 235, 235, 235]);
+    }
+
+    #[test]
+    fn scale_cursor_dimensions_matches_nv12_downscale_ratio() {
+        // 1:1 保持原生尺寸
+        assert_eq!(scale_cursor_dimensions(48, 48, 2560, 1440, 2560, 1440), (48, 48));
+        // 2.5K 150% DPI 光标降采样到 720p -> 等比缩小 2 倍
+        assert_eq!(scale_cursor_dimensions(48, 48, 2560, 1440, 1280, 720), (24, 24));
+        // 4K 200% DPI 光标降采样到 720p -> 等比缩小 3 倍
+        assert_eq!(scale_cursor_dimensions(64, 64, 3840, 2160, 1280, 720), (21, 21));
+        // 极端缩小时仍保证至少 1x1 且不超出输出画幅
+        assert_eq!(scale_cursor_dimensions(32, 32, 3840, 2160, 16, 16), (1, 1));
+    }
+
+    #[test]
+    fn cursor_sprite_cache_key_invalidates_on_handle_or_size_change() {
+        let mut cache = CursorSpriteCache::default();
+        let arrow_32 = CursorSpriteCacheKey {
+            icon_handle: 0x1001,
+            width: 32,
+            height: 32,
+        };
+        assert_eq!(cache.get(arrow_32), None);
+
+        cache.store(arrow_32, false);
+        assert_eq!(cache.get(arrow_32), Some(false));
+
+        // 句柄变化触发失效（例如箭头切到文本 I-Beam XOR 光标）
+        let ibeam_32 = CursorSpriteCacheKey {
+            icon_handle: 0x2002,
+            width: 32,
+            height: 32,
+        };
+        assert_eq!(cache.get(ibeam_32), None);
+        cache.store(ibeam_32, true);
+        assert_eq!(cache.get(ibeam_32), Some(true));
+        assert_eq!(cache.get(arrow_32), None);
+
+        // 宽度或高度变化触发失效（例如缩屏目标分辨率切换）
+        let ibeam_24w = CursorSpriteCacheKey {
+            icon_handle: 0x2002,
+            width: 24,
+            height: 32,
+        };
+        let ibeam_24h = CursorSpriteCacheKey {
+            icon_handle: 0x2002,
+            width: 32,
+            height: 24,
+        };
+        assert_eq!(cache.get(ibeam_24w), None);
+        assert_eq!(cache.get(ibeam_24h), None);
+
+        // 主动失效（模拟 DIB 重建或绘制中途失败）清空缓存
+        cache.invalidate();
+        assert_eq!(cache.get(ibeam_32), None);
     }
 
     #[test]

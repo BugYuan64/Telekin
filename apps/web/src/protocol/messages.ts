@@ -6,6 +6,7 @@
  * - 提供登录会话令牌、连接参数、ICE 配置与 Windows 本机被控偏好的安全持久化读写。
  */
 
+import qualityPresetsJson from '../../../../crates/telekin-protocol/quality-presets.json';
 import { DEFAULT_LOCAL_SHORTCUTS, sanitizeLocalShortcuts } from '../components/remote/RemoteShortcuts';
 import { COPY } from '../copy/zhCN';
 import { getNativeAndroidDeviceName, type HostEncoderPreference } from '../desktop/tauriBridge';
@@ -61,7 +62,7 @@ export interface TouchPoint {
   radius_y?: number;
 }
 
-export type TouchMode = 'immersive' | 'trackpad' | 'direct' | 'tablet_touch';
+export type TouchMode = 'immersive' | 'trackpad';
 
 export interface UserProfile {
   user_id: string;
@@ -521,8 +522,120 @@ export interface FeatureActionResult {
   message: string;
 }
 
+export type QualityTier = 'smooth' | 'hd' | 'qhd' | 'native';
+
+export interface QualityTierSpec {
+  id: QualityTier;
+  label: string;
+  maxWidth: number;
+  baseBitrateKbps: number;
+  description: string;
+}
+
+export const STREAM_CONFIG_SCHEMA_VERSION = qualityPresetsJson.schema_version;
+export const QUALITY_FPS_SPEC = { ...qualityPresetsJson.fps } as const;
+export const QUALITY_BITRATE_SPEC = { ...qualityPresetsJson.bitrate } as const;
+export const QUALITY_TIER_SPECS: readonly QualityTierSpec[] = qualityPresetsJson.tiers.map((tier) => ({
+  id: tier.id as QualityTier,
+  label: tier.label,
+  maxWidth: tier.max_width,
+  baseBitrateKbps: tier.base_bitrate_kbps,
+  description: tier.description,
+}));
+
+/** 解析画质档位枚举，兼容旧别名 `fhd -> qhd`。 */
+export function parseQualityTier(raw: unknown): QualityTier | null {
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'smooth' || normalized === 'hd' || normalized === 'qhd' || normalized === 'native') {
+    return normalized;
+  }
+  if (normalized === 'fhd') return 'qhd';
+  return null;
+}
+
+/** 按档位 ID 返回唯一数据源定义的档位规格。 */
+export function getQualityTierSpec(tier: QualityTier): QualityTierSpec {
+  return QUALITY_TIER_SPECS.find((item) => item.id === tier) ?? QUALITY_TIER_SPECS[1];
+}
+
+/** 按最大宽度推导最接近的画质档位（0 表示原画）。 */
+export function inferQualityTierFromMaxWidth(maxWidth: number): QualityTier {
+  if (!Number.isFinite(maxWidth) || maxWidth <= 0 || maxWidth >= 3200) return 'native';
+  if (maxWidth < 1600) return 'smooth';
+  if (maxWidth < 2240) return 'hd';
+  return 'qhd';
+}
+
+/** 根据目标帧率计算相对于 30fps 基准码率的缩放系数（[0.6, 2.0]）。 */
+export function qualityFpsFactor(fps: number): number {
+  const safeFps = Number.isFinite(fps) ? fps : QUALITY_BITRATE_SPEC.reference_fps;
+  const clampedFps = Math.min(QUALITY_FPS_SPEC.protocol_max, Math.max(QUALITY_FPS_SPEC.protocol_min, safeFps));
+  const rawFactor = Math.pow(clampedFps / QUALITY_BITRATE_SPEC.reference_fps, QUALITY_BITRATE_SPEC.fps_exponent);
+  return Math.min(QUALITY_BITRATE_SPEC.max_factor, Math.max(QUALITY_BITRATE_SPEC.min_factor, rawFactor));
+}
+
+/** 计算给定档位与帧率下的有效码率（kbps）；若指定手动覆盖码率则直接裁剪返回。 */
+export function effectiveBitrateFor(
+  tier: QualityTier,
+  fps: number,
+  customBitrateKbps?: number | null,
+): number {
+  const { min_kbps: minKbps, max_kbps: maxKbps, round_step_kbps: roundStep } = QUALITY_BITRATE_SPEC;
+  if (customBitrateKbps != null && Number.isFinite(customBitrateKbps)) {
+    return Math.min(maxKbps, Math.max(minKbps, Math.round(customBitrateKbps)));
+  }
+  const spec = getQualityTierSpec(tier);
+  const rounded = Math.round((spec.baseBitrateKbps * qualityFpsFactor(fps)) / roundStep) * roundStep;
+  return Math.min(maxKbps, Math.max(minKbps, rounded));
+}
+
+export type MobileNetworkKind = 'wifi' | 'cellular' | 'unknown';
+
+export interface NetworkInformationLike {
+  type?: string | null;
+  effectiveType?: string | null;
+}
+
+/** 识别移动端当前网络类型；不可用或未知一律返回 `unknown`（按 30fps 保守默认处理）。 */
+export function detectMobileNetworkKind(conn?: NetworkInformationLike | null): MobileNetworkKind {
+  const connection =
+    conn !== undefined
+      ? conn
+      : typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: NetworkInformationLike }).connection
+        : undefined;
+  const rawType = typeof connection?.type === 'string' ? connection.type.trim().toLowerCase() : '';
+  if (rawType === 'wifi' || rawType === 'ethernet') return 'wifi';
+  if (rawType === 'cellular') return 'cellular';
+  return 'unknown';
+}
+
+export interface LegacyPresetMigration {
+  tier: QualityTier;
+  fps: number;
+  allowHighFps?: boolean;
+}
+
+/** 将 v1 旧画质预设 ID 映射为解耦后的档位与帧率组合。 */
+export function migrateLegacyPresetId(presetId: string): LegacyPresetMigration | null {
+  switch (presetId) {
+    case 'smooth':
+      return { tier: 'smooth', fps: 30 };
+    case 'balanced':
+      return { tier: 'hd', fps: 60 };
+    case 'ultra':
+      return { tier: 'qhd', fps: 60 };
+    case 'nativeHighFps':
+      return { tier: 'native', fps: 120, allowHighFps: true };
+    default:
+      return null;
+  }
+}
+
 export interface StreamConfig {
   embed_cursor?: boolean;
+  quality_tier?: QualityTier;
   fps: number;
   bitrate_kbps: number;
   monitor_index?: number;
@@ -651,9 +764,15 @@ export type ControlMessage =
 export interface ClientSettings {
   signalingUrl: string;
   clientName: string;
+  streamConfigVersion: number;
+  streamConfigCustomized: boolean;
+  defaultQualityTier: QualityTier;
   defaultFps: number;
   defaultBitrateKbps: number;
   defaultMaxWidth: number;
+  customBitrateKbps: number | null;
+  allowHighFps: boolean;
+  streamConfigMigrationNotice?: string | null;
   customIceServers: IceServerConfig[];
 }
 
@@ -761,14 +880,132 @@ export function getDefaultSignalingWsUrl(): string {
   return isValidSignalingWsUrl(envUrl) ? envUrl : DEFAULT_SIGNALING_WS_URL;
 }
 
+export type DefaultStreamConfigEntry = Readonly<
+  Required<Pick<StreamConfig, 'quality_tier' | 'fps' | 'bitrate_kbps' | 'max_width'>>
+>;
+
+function buildDefaultStreamConfigEntry(entry: { tier: string; fps: number }): DefaultStreamConfigEntry {
+  const tier = parseQualityTier(entry.tier) ?? 'hd';
+  const spec = getQualityTierSpec(tier);
+  return {
+    quality_tier: tier,
+    fps: entry.fps,
+    bitrate_kbps: effectiveBitrateFor(tier, entry.fps),
+    max_width: spec.maxWidth,
+  };
+}
+
+export const DESKTOP_DEFAULT_STREAM_CONFIG: DefaultStreamConfigEntry = buildDefaultStreamConfigEntry(
+  qualityPresetsJson.defaults.desktop,
+);
+
+export const MOBILE_WIFI_DEFAULT_STREAM_CONFIG: DefaultStreamConfigEntry = buildDefaultStreamConfigEntry(
+  qualityPresetsJson.defaults.mobile_wifi,
+);
+
+export const MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG: DefaultStreamConfigEntry = buildDefaultStreamConfigEntry(
+  qualityPresetsJson.defaults.mobile_cellular,
+);
+
+export const MOBILE_UNKNOWN_DEFAULT_STREAM_CONFIG: DefaultStreamConfigEntry = buildDefaultStreamConfigEntry(
+  qualityPresetsJson.defaults.mobile_unknown,
+);
+
+export const MOBILE_DEFAULT_STREAM_CONFIG: DefaultStreamConfigEntry = MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG;
+
+export const LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG = {
+  fps: 30,
+  bitrate_kbps: 4000,
+  max_width: 1920,
+} as const;
+
+export const LEGACY_V1_MOBILE_DEFAULT_STREAM_CONFIG = {
+  fps: 60,
+  bitrate_kbps: 3000,
+  max_width: 1280,
+} as const;
+
+/** 按端类型与移动端网络类型返回未自定义时的默认推流参数。 */
+export function getDefaultStreamConfigForContext(
+  isMobileClient: boolean,
+  mobileNetworkKind?: MobileNetworkKind,
+): Required<Pick<StreamConfig, 'quality_tier' | 'fps' | 'bitrate_kbps' | 'max_width'>> {
+  if (!isMobileClient) {
+    return { ...DESKTOP_DEFAULT_STREAM_CONFIG };
+  }
+  const network = mobileNetworkKind ?? detectMobileNetworkKind();
+  if (network === 'wifi') return { ...MOBILE_WIFI_DEFAULT_STREAM_CONFIG };
+  if (network === 'cellular') return { ...MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG };
+  return { ...MOBILE_UNKNOWN_DEFAULT_STREAM_CONFIG };
+}
+
+/** 解析默认推流参数：未自定义时桌面 1080p60、移动 Wi‑Fi 1080p60、移动蜂窝/未知网络 1080p30；已自定义则保持用户值。 */
+export function resolveDefaultStreamConfig(
+  settings: Partial<
+    Pick<
+      ClientSettings,
+      | 'streamConfigCustomized'
+      | 'defaultQualityTier'
+      | 'defaultFps'
+      | 'defaultBitrateKbps'
+      | 'defaultMaxWidth'
+      | 'customBitrateKbps'
+    >
+  > &
+    Pick<ClientSettings, 'defaultFps' | 'defaultBitrateKbps' | 'defaultMaxWidth'>,
+  isMobileClient: boolean,
+  mobileNetworkKind?: MobileNetworkKind,
+): Required<Pick<StreamConfig, 'quality_tier' | 'fps' | 'bitrate_kbps' | 'max_width'>> {
+  const hasCustomBitrate = settings.customBitrateKbps != null && Number.isFinite(settings.customBitrateKbps);
+  const matchesKnownDefaultTriple =
+    (settings.defaultFps === DESKTOP_DEFAULT_STREAM_CONFIG.fps &&
+      settings.defaultBitrateKbps === DESKTOP_DEFAULT_STREAM_CONFIG.bitrate_kbps &&
+      settings.defaultMaxWidth === DESKTOP_DEFAULT_STREAM_CONFIG.max_width) ||
+    (settings.defaultFps === MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG.fps &&
+      settings.defaultBitrateKbps === MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG.bitrate_kbps &&
+      settings.defaultMaxWidth === MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG.max_width);
+  const matchesDefaultTier =
+    settings.defaultQualityTier == null || settings.defaultQualityTier === DESKTOP_DEFAULT_STREAM_CONFIG.quality_tier;
+
+  if (settings.streamConfigCustomized !== true && !hasCustomBitrate && matchesDefaultTier && matchesKnownDefaultTriple) {
+    return getDefaultStreamConfigForContext(isMobileClient, mobileNetworkKind);
+  }
+
+  const tier = parseQualityTier(settings.defaultQualityTier) ?? inferQualityTierFromMaxWidth(settings.defaultMaxWidth);
+  const fps = Math.min(
+    QUALITY_FPS_SPEC.protocol_max,
+    Math.max(QUALITY_FPS_SPEC.protocol_min, Math.round(settings.defaultFps)),
+  );
+  const maxWidth = Math.max(0, Math.round(settings.defaultMaxWidth));
+  const bitrateKbps = hasCustomBitrate
+    ? effectiveBitrateFor(tier, fps, settings.customBitrateKbps)
+    : Math.min(
+        QUALITY_BITRATE_SPEC.max_kbps,
+        Math.max(QUALITY_BITRATE_SPEC.min_kbps, Math.round(settings.defaultBitrateKbps)),
+      );
+
+  return {
+    quality_tier: tier,
+    fps,
+    bitrate_kbps: bitrateKbps,
+    max_width: maxWidth,
+  };
+}
+
 /** 返回默认网页客户端连接与画质配置。 */
 export function createDefaultClientSettings(): ClientSettings {
   return {
     signalingUrl: '',
     clientName: detectDefaultClientName(),
-    defaultFps: 30,
-    defaultBitrateKbps: 4000,
-    defaultMaxWidth: 1920,
+    streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+    streamConfigCustomized: false,
+    defaultQualityTier: DESKTOP_DEFAULT_STREAM_CONFIG.quality_tier,
+    defaultFps: DESKTOP_DEFAULT_STREAM_CONFIG.fps,
+    defaultBitrateKbps: DESKTOP_DEFAULT_STREAM_CONFIG.bitrate_kbps,
+    defaultMaxWidth: DESKTOP_DEFAULT_STREAM_CONFIG.max_width,
+    customBitrateKbps: null,
+    allowHighFps: false,
+    streamConfigMigrationNotice: null,
     customIceServers: [],
   };
 }
@@ -1008,47 +1245,240 @@ export function saveAuthSession(session: AuthSession | null): void {
   }
 }
 
-/** 安全加载本地持久化的连接与 ICE 配置。 */
-export function loadClientSettings(): ClientSettings {
+export interface ClientSettingsMigrationOptions {
+  isMobileClient?: boolean;
+  mobileNetworkKind?: MobileNetworkKind;
+}
+
+type RawClientSettingsRecord = Partial<ClientSettings> & {
+  defaultPresetId?: string;
+  presetId?: string;
+};
+
+function detectRuntimeIsMobileClient(): boolean {
+  if (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) {
+    return true;
+  }
+  if (typeof window !== 'undefined') {
+    return window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  }
+  return false;
+}
+
+function sanitizeCustomIceServers(raw: unknown): IceServerConfig[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (s): s is IceServerConfig =>
+      Boolean(s) && Array.isArray(s.urls) && s.urls.length > 0 && typeof s.urls[0] === 'string',
+  );
+}
+
+/**
+ * 将 v1 客户端设置迁移为 v2 解耦画质配置：
+ * - 未自定义且命中旧桌面 (30/4000/1920) 或旧移动 (60/3000/1280) 默认三元组时，升级到 v2 对应端默认值并生成一次性提示；
+ * - 未自定义且显式携带旧预设 ID 时按预设映射迁移；
+ * - 已自定义配置严格保留用户数值（fps 裁剪至 15–120，保留自定义码率标记），绝不覆盖用户偏好。
+ */
+export function migrateClientSettingsV1ToV2(
+  parsed: RawClientSettingsRecord,
+  options?: ClientSettingsMigrationOptions,
+): ClientSettings {
+  const defaults = createDefaultClientSettings();
+  const isMobile = options?.isMobileClient ?? detectRuntimeIsMobileClient();
+  const networkKind = options?.mobileNetworkKind ?? (isMobile ? detectMobileNetworkKind() : undefined);
+  const contextDefault = getDefaultStreamConfigForContext(isMobile, networkKind);
+
+  const base = {
+    signalingUrl: typeof parsed.signalingUrl === 'string' ? parsed.signalingUrl : defaults.signalingUrl,
+    clientName:
+      typeof parsed.clientName === 'string' && parsed.clientName.trim()
+        ? parsed.clientName.trim().slice(0, 64)
+        : defaults.clientName,
+    customIceServers: sanitizeCustomIceServers(parsed.customIceServers),
+  };
+
+  if (typeof parsed.streamConfigVersion === 'number' && parsed.streamConfigVersion >= STREAM_CONFIG_SCHEMA_VERSION) {
+    const defaultMaxWidth =
+      typeof parsed.defaultMaxWidth === 'number' && Number.isFinite(parsed.defaultMaxWidth)
+        ? Math.max(0, Math.round(parsed.defaultMaxWidth))
+        : contextDefault.max_width;
+    const defaultFps =
+      typeof parsed.defaultFps === 'number' && Number.isFinite(parsed.defaultFps)
+        ? Math.min(QUALITY_FPS_SPEC.protocol_max, Math.max(QUALITY_FPS_SPEC.protocol_min, Math.round(parsed.defaultFps)))
+        : contextDefault.fps;
+    const defaultQualityTier =
+      parseQualityTier(parsed.defaultQualityTier) ?? inferQualityTierFromMaxWidth(defaultMaxWidth);
+    const customBitrateKbps =
+      typeof parsed.customBitrateKbps === 'number' && Number.isFinite(parsed.customBitrateKbps)
+        ? Math.min(
+            QUALITY_BITRATE_SPEC.max_kbps,
+            Math.max(QUALITY_BITRATE_SPEC.min_kbps, Math.round(parsed.customBitrateKbps)),
+          )
+        : null;
+    const defaultBitrateKbps =
+      customBitrateKbps != null
+        ? customBitrateKbps
+        : typeof parsed.defaultBitrateKbps === 'number' && Number.isFinite(parsed.defaultBitrateKbps)
+          ? Math.min(
+              QUALITY_BITRATE_SPEC.max_kbps,
+              Math.max(QUALITY_BITRATE_SPEC.min_kbps, Math.round(parsed.defaultBitrateKbps)),
+            )
+          : effectiveBitrateFor(defaultQualityTier, defaultFps);
+    const allowHighFps =
+      typeof parsed.allowHighFps === 'boolean'
+        ? parsed.allowHighFps || defaultFps > QUALITY_FPS_SPEC.max
+        : defaultFps > QUALITY_FPS_SPEC.max;
+    const streamConfigMigrationNotice =
+      typeof parsed.streamConfigMigrationNotice === 'string' && parsed.streamConfigMigrationNotice.trim()
+        ? parsed.streamConfigMigrationNotice
+        : null;
+
+    return {
+      ...base,
+      streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+      streamConfigCustomized: typeof parsed.streamConfigCustomized === 'boolean' ? parsed.streamConfigCustomized : false,
+      defaultQualityTier,
+      defaultFps,
+      defaultBitrateKbps,
+      defaultMaxWidth,
+      customBitrateKbps,
+      allowHighFps,
+      streamConfigMigrationNotice,
+    };
+  }
+
+  // v1 或缺失版本号记录
+  const legacyPresetKey = typeof parsed.defaultPresetId === 'string'
+    ? parsed.defaultPresetId
+    : typeof parsed.presetId === 'string'
+      ? parsed.presetId
+      : undefined;
+  const legacyPreset = parsed.streamConfigCustomized !== true && legacyPresetKey
+    ? migrateLegacyPresetId(legacyPresetKey)
+    : null;
+  if (legacyPreset) {
+    const spec = getQualityTierSpec(legacyPreset.tier);
+    const migratedBitrate = effectiveBitrateFor(legacyPreset.tier, legacyPreset.fps);
+    return {
+      ...base,
+      streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+      streamConfigCustomized: false,
+      defaultQualityTier: legacyPreset.tier,
+      defaultFps: legacyPreset.fps,
+      defaultBitrateKbps: migratedBitrate,
+      defaultMaxWidth: spec.maxWidth,
+      customBitrateKbps: null,
+      allowHighFps: Boolean(legacyPreset.allowHighFps || legacyPreset.fps > QUALITY_FPS_SPEC.max),
+      streamConfigMigrationNotice:
+        legacyPreset.fps >= 60 ? COPY.remote.streamConfigUpgradeNotice60 : COPY.remote.streamConfigUpgradeNotice30,
+    };
+  }
+
+  const hasRawFps = typeof parsed.defaultFps === 'number' && Number.isFinite(parsed.defaultFps);
+  const hasRawBitrate = typeof parsed.defaultBitrateKbps === 'number' && Number.isFinite(parsed.defaultBitrateKbps);
+  const hasRawWidth = typeof parsed.defaultMaxWidth === 'number' && Number.isFinite(parsed.defaultMaxWidth);
+  const rawFps = hasRawFps ? Math.round(parsed.defaultFps!) : LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG.fps;
+  const rawBitrate = hasRawBitrate
+    ? Math.round(parsed.defaultBitrateKbps!)
+    : LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG.bitrate_kbps;
+  const rawMaxWidth = hasRawWidth
+    ? Math.round(parsed.defaultMaxWidth!)
+    : LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG.max_width;
+
+  const matchesOldDesktop =
+    rawFps === LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG.fps &&
+    rawBitrate === LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG.bitrate_kbps &&
+    rawMaxWidth === LEGACY_V1_DESKTOP_DEFAULT_STREAM_CONFIG.max_width;
+  const matchesOldMobile =
+    rawFps === LEGACY_V1_MOBILE_DEFAULT_STREAM_CONFIG.fps &&
+    rawBitrate === LEGACY_V1_MOBILE_DEFAULT_STREAM_CONFIG.bitrate_kbps &&
+    rawMaxWidth === LEGACY_V1_MOBILE_DEFAULT_STREAM_CONFIG.max_width;
+
+  if (parsed.streamConfigCustomized !== true && (matchesOldDesktop || matchesOldMobile)) {
+    return {
+      ...base,
+      streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+      streamConfigCustomized: false,
+      defaultQualityTier: contextDefault.quality_tier,
+      defaultFps: contextDefault.fps,
+      defaultBitrateKbps: contextDefault.bitrate_kbps,
+      defaultMaxWidth: contextDefault.max_width,
+      customBitrateKbps: null,
+      allowHighFps: false,
+      streamConfigMigrationNotice:
+        contextDefault.fps >= 60 ? COPY.remote.streamConfigUpgradeNotice60 : COPY.remote.streamConfigUpgradeNotice30,
+    };
+  }
+
+  // 用户自定义配置：不改数值，仅按 max_width 归档并升级 schemaVersion = 2
+  const preservedFps = Math.min(
+    QUALITY_FPS_SPEC.high_fps_max,
+    Math.max(QUALITY_FPS_SPEC.min, rawFps),
+  );
+  const preservedBitrate = Math.min(
+    QUALITY_BITRATE_SPEC.max_kbps,
+    Math.max(QUALITY_BITRATE_SPEC.min_kbps, rawBitrate),
+  );
+  const preservedMaxWidth = Math.max(0, rawMaxWidth);
+  const inferredTier =
+    parseQualityTier(parsed.defaultQualityTier) ?? inferQualityTierFromMaxWidth(preservedMaxWidth);
+  const autoBitrate = effectiveBitrateFor(inferredTier, preservedFps);
+  const customBitrateKbps = preservedBitrate !== autoBitrate ? preservedBitrate : null;
+
+  return {
+    ...base,
+    streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+    streamConfigCustomized: true,
+    defaultQualityTier: inferredTier,
+    defaultFps: preservedFps,
+    defaultBitrateKbps: preservedBitrate,
+    defaultMaxWidth: preservedMaxWidth,
+    customBitrateKbps,
+    allowHighFps:
+      typeof parsed.allowHighFps === 'boolean'
+        ? parsed.allowHighFps || preservedFps > QUALITY_FPS_SPEC.max
+        : preservedFps > QUALITY_FPS_SPEC.max,
+    streamConfigMigrationNotice: null,
+  };
+}
+
+/** 安全加载本地持久化的连接与 ICE 配置，并在首次加载 v1 配置时自动执行迁移。 */
+export function loadClientSettings(
+  storage?: Pick<Storage, 'getItem'> & Partial<Pick<Storage, 'setItem'>>,
+  options?: ClientSettingsMigrationOptions,
+): ClientSettings {
   const defaults = createDefaultClientSettings();
   try {
-    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    const raw = store?.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<ClientSettings>;
-    return {
-      signalingUrl: typeof parsed.signalingUrl === 'string' ? parsed.signalingUrl : defaults.signalingUrl,
-      clientName:
-        typeof parsed.clientName === 'string' && parsed.clientName.trim()
-          ? parsed.clientName.trim().slice(0, 64)
-          : defaults.clientName,
-      defaultFps:
-        typeof parsed.defaultFps === 'number' && Number.isFinite(parsed.defaultFps)
-          ? Math.min(120, Math.max(5, Math.round(parsed.defaultFps)))
-          : defaults.defaultFps,
-      defaultBitrateKbps:
-        typeof parsed.defaultBitrateKbps === 'number' && Number.isFinite(parsed.defaultBitrateKbps)
-          ? Math.min(50000, Math.max(300, Math.round(parsed.defaultBitrateKbps)))
-          : defaults.defaultBitrateKbps,
-      defaultMaxWidth:
-        typeof parsed.defaultMaxWidth === 'number' && Number.isFinite(parsed.defaultMaxWidth)
-          ? Math.max(0, Math.round(parsed.defaultMaxWidth))
-          : defaults.defaultMaxWidth,
-      customIceServers: Array.isArray(parsed.customIceServers)
-        ? parsed.customIceServers.filter(
-            (s): s is IceServerConfig =>
-              Boolean(s) && Array.isArray(s.urls) && s.urls.length > 0 && typeof s.urls[0] === 'string',
-          )
-        : [],
-    };
+    const parsed = JSON.parse(raw) as RawClientSettingsRecord | null;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    const needsMigration =
+      typeof parsed.streamConfigVersion !== 'number' ||
+      parsed.streamConfigVersion < STREAM_CONFIG_SCHEMA_VERSION;
+    const migrated = migrateClientSettingsV1ToV2(parsed, options);
+    if (needsMigration) {
+      try {
+        store?.setItem?.(SETTINGS_STORAGE_KEY, JSON.stringify(migrated));
+      } catch {
+        // 忽略受限环境写入失败
+      }
+    }
+    return migrated;
   } catch {
     return defaults;
   }
 }
 
 /** 持久化客户端连接与 ICE 配置。 */
-export function saveClientSettings(settings: ClientSettings): void {
+export function saveClientSettings(
+  settings: ClientSettings,
+  storage?: Pick<Storage, 'setItem'>,
+): void {
   try {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
+    store?.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {
     // 忽略受限环境存储失败
   }
@@ -1323,9 +1753,9 @@ export function createDefaultMobileControlPrefs(): MobileControlPrefs {
   };
 }
 
-const VALID_TOUCH_MODES = new Set<TouchMode>(['immersive', 'trackpad', 'direct', 'tablet_touch']);
+const VALID_TOUCH_MODES = new Set<TouchMode>(['immersive', 'trackpad']);
 
-/** 安全加载本地持久化的移动端触控与键位映射偏好，自动校正冲突组合。 */
+/** 安全加载本地持久化的移动端触控与键位映射偏好，旧版已移除模式自动回退至相对触控。 */
 export function loadMobileControlPrefs(storage?: Pick<Storage, 'getItem'>): MobileControlPrefs {
   const defaults = createDefaultMobileControlPrefs();
   try {
@@ -1339,11 +1769,9 @@ export function loadMobileControlPrefs(storage?: Pick<Storage, 'getItem'>): Mobi
       typeof parsed.touchMode === 'string' && VALID_TOUCH_MODES.has(parsed.touchMode as TouchMode)
         ? (parsed.touchMode as TouchMode)
         : defaults.touchMode;
-    // 防御持久化损坏：平板多点触控与按键映射互斥，加载时自动保证不会同时开启。
-    const rawKeyMappingEnabled = typeof parsed.keyMappingEnabled === 'boolean'
+    const keyMappingEnabled = typeof parsed.keyMappingEnabled === 'boolean'
       ? parsed.keyMappingEnabled
       : defaults.keyMappingEnabled;
-    const keyMappingEnabled = touchMode === 'tablet_touch' ? false : rawKeyMappingEnabled;
 
     return {
       touchMode,
@@ -1384,7 +1812,7 @@ export function saveMobileControlPrefs(
       adaptivePointerCurve: Boolean(prefs.adaptivePointerCurve),
       inertialScroll: Boolean(prefs.inertialScroll),
       hapticFeedback: Boolean(prefs.hapticFeedback),
-      keyMappingEnabled: touchMode === 'tablet_touch' ? false : Boolean(prefs.keyMappingEnabled),
+      keyMappingEnabled: Boolean(prefs.keyMappingEnabled),
       activeKeyMappingProfileId:
         typeof prefs.activeKeyMappingProfileId === 'string' && prefs.activeKeyMappingProfileId.trim()
           ? prefs.activeKeyMappingProfileId.trim()

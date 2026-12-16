@@ -1,7 +1,6 @@
 //! 探测 FFmpeg 编码器清单，并经 `media_raw` 发送协议定义的二进制帧分片。
 
 use std::collections::HashSet;
-use std::process::Command;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -12,7 +11,7 @@ use telekin_protocol::{
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
-use crate::config::resolve_ffmpeg_binary;
+use crate::config::{new_hidden_command, resolve_ffmpeg_binary};
 use crate::gpu_policy::EvaluatedCodecPolicy;
 
 pub const MEDIA_DC_MAX_BUFFERED_BYTES: usize = 64 * 1024;
@@ -49,7 +48,7 @@ impl Default for HostCodecCapabilities {
 
 /// 读取一次编码器清单。命令无法执行或退出失败时保留基础 H.264 能力。
 pub fn probe_codec_capabilities(ffmpeg_path: &str) -> HostCodecCapabilities {
-    match Command::new(resolve_ffmpeg_binary(ffmpeg_path))
+    match new_hidden_command(resolve_ffmpeg_binary(ffmpeg_path))
         .args(["-hide_banner", "-encoders"])
         .output()
     {
@@ -65,7 +64,7 @@ pub fn probe_codec_capabilities_with_policy(
     ffmpeg_path: &str,
     policy: &EvaluatedCodecPolicy,
 ) -> HostCodecCapabilities {
-    match Command::new(resolve_ffmpeg_binary(ffmpeg_path))
+    match new_hidden_command(resolve_ffmpeg_binary(ffmpeg_path))
         .args(["-hide_banner", "-encoders"])
         .output()
     {

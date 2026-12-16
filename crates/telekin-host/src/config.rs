@@ -570,11 +570,59 @@ pub fn clear_cached_session(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// Windows 进程创建标志 `CREATE_NO_WINDOW`，防止 GUI 桌面端拉起 `ffmpeg` 等控制台子进程时弹出终端黑窗口。
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 构造静默子进程命令：Windows 下自动附加 `CREATE_NO_WINDOW`，避免桌面端弹出终端黑窗口。
+pub fn new_hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use super::{HostCli, HostCommand, ServiceAction, resolve_ffmpeg_binary};
+    use super::{HostCli, HostCommand, ServiceAction, new_hidden_command, resolve_ffmpeg_binary};
+
+    #[test]
+    fn hidden_command_sets_program_without_failing_construction() {
+        let cmd = new_hidden_command("ffmpeg");
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("ffmpeg"));
+        #[cfg(windows)]
+        {
+            assert_eq!(super::CREATE_NO_WINDOW, 0x0800_0000);
+            let output = new_hidden_command("cmd")
+                .args(["/C", "echo", "telekin_ok"])
+                .output()
+                .expect("new_hidden_command should execute cmd echo on Windows");
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("telekin_ok"),
+                "expected hidden command output to contain telekin_ok, got: {stdout:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let output = new_hidden_command("sh")
+                .args(["-c", "echo telekin_ok"])
+                .output()
+                .expect("new_hidden_command should execute sh echo on Unix");
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("telekin_ok"),
+                "expected hidden command output to contain telekin_ok, got: {stdout:?}"
+            );
+        }
+    }
 
     #[test]
     fn parses_foreground_cli_and_service_commands() {

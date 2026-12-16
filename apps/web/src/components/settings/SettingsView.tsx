@@ -14,10 +14,17 @@ import { Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { COPY } from '../../copy/zhCN';
 import {
   DEFAULT_SIGNALING_WS_URL,
+  QUALITY_BITRATE_SPEC,
+  QUALITY_FPS_SPEC,
+  STREAM_CONFIG_SCHEMA_VERSION,
+  effectiveBitrateFor,
+  getQualityTierSpec,
   isValidSignalingWsUrl,
   type ClientSettings,
   type IceServerConfig,
+  type QualityTier,
 } from '../../protocol/messages';
+import { QUALITY_TIERS, formatBitrateMbps } from '../remote/RemoteInputMath';
 import {
   THEME_TOKEN_KEYS,
   type PersistedThemeState,
@@ -113,11 +120,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return;
     }
     setConnectionError(null);
-    const next = { ...draft, signalingUrl: trimmedUrl };
+    const next: ClientSettings = {
+      ...draft,
+      signalingUrl: trimmedUrl,
+      streamConfigVersion: STREAM_CONFIG_SCHEMA_VERSION,
+      streamConfigMigrationNotice: null,
+    };
     setDraft(next);
     onSaveSettings(next);
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const handleDismissMigrationNotice = () => {
+    const next: ClientSettings = { ...draft, streamConfigMigrationNotice: null };
+    setDraft(next);
+    onSaveSettings(next);
+  };
+
+  const handleSelectDefaultTier = (tier: QualityTier) => {
+    const spec = getQualityTierSpec(tier);
+    const nextBitrate = effectiveBitrateFor(tier, draft.defaultFps, draft.customBitrateKbps);
+    setDraft({
+      ...draft,
+      streamConfigCustomized: true,
+      defaultQualityTier: tier,
+      defaultMaxWidth: spec.maxWidth,
+      defaultBitrateKbps: nextBitrate,
+    });
+  };
+
+  const handleChangeDefaultFps = (nextFpsRaw: number) => {
+    const maxFps = draft.allowHighFps ? QUALITY_FPS_SPEC.high_fps_max : QUALITY_FPS_SPEC.max;
+    const nextFps = Math.min(maxFps, Math.max(QUALITY_FPS_SPEC.min, Math.round(nextFpsRaw)));
+    const nextBitrate = effectiveBitrateFor(draft.defaultQualityTier, nextFps, draft.customBitrateKbps);
+    setDraft({
+      ...draft,
+      streamConfigCustomized: true,
+      defaultFps: nextFps,
+      defaultBitrateKbps: nextBitrate,
+    });
+  };
+
+  const handleToggleAllowHighFps = (enabled: boolean) => {
+    const nextFps = !enabled && draft.defaultFps > QUALITY_FPS_SPEC.max ? QUALITY_FPS_SPEC.max : draft.defaultFps;
+    const nextBitrate = effectiveBitrateFor(draft.defaultQualityTier, nextFps, draft.customBitrateKbps);
+    setDraft({
+      ...draft,
+      streamConfigCustomized: true,
+      allowHighFps: enabled,
+      defaultFps: nextFps,
+      defaultBitrateKbps: nextBitrate,
+    });
+  };
+
+  const handleToggleManualBitrate = (enabled: boolean) => {
+    const nextCustom = enabled
+      ? effectiveBitrateFor(draft.defaultQualityTier, draft.defaultFps, draft.defaultBitrateKbps)
+      : null;
+    const nextBitrate = effectiveBitrateFor(draft.defaultQualityTier, draft.defaultFps, nextCustom);
+    setDraft({
+      ...draft,
+      streamConfigCustomized: true,
+      customBitrateKbps: nextCustom,
+      defaultBitrateKbps: nextBitrate,
+    });
   };
 
   /** 忽略空地址，保存新增 ICE 节点并清空新增表单。 */
@@ -159,6 +226,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const editingTokens = themeState.themes[editingMode];
   const isEditingInactive = editingMode !== themeState.mode;
+  const settingsFpsMax = draft.allowHighFps ? QUALITY_FPS_SPEC.high_fps_max : QUALITY_FPS_SPEC.max;
+  const settingsManualBitrate = draft.customBitrateKbps != null;
+  const settingsEffectiveBitrate = effectiveBitrateFor(
+    draft.defaultQualityTier,
+    draft.defaultFps,
+    draft.customBitrateKbps,
+  );
+  const settingsEffectiveMbps = formatBitrateMbps(settingsEffectiveBitrate);
+  const activeTierSpec = getQualityTierSpec(draft.defaultQualityTier);
 
   return (
     <div className="settings-grid view-enter">
@@ -174,6 +250,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div>
           <h2 className="card-title">{COPY.settings.connectionSection}</h2>
         </div>
+
+        {draft.streamConfigMigrationNotice && (
+          <div className="alert-banner" data-tone="accent" role="status" data-testid="settings-migration-notice">
+            <span>{draft.streamConfigMigrationNotice}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="settings-dismiss-migration-btn"
+              onClick={handleDismissMigrationNotice}
+            >
+              {COPY.remote.dismissNotice}
+            </button>
+          </div>
+        )}
 
         <div className="form-grid-2">
           <div>
@@ -211,52 +301,147 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <div>
-            <label className="field-label" htmlFor="set-fps">
-              {COPY.settings.defaultFpsLabel}
-            </label>
+            <span className="field-label">{COPY.settings.defaultQualityTierLabel}</span>
+            <div
+              className="segmented quality-tier-chips"
+              role="group"
+              aria-label={COPY.settings.defaultQualityTierLabel}
+            >
+              {QUALITY_TIERS.map((tier) => (
+                <button
+                  key={tier.id}
+                  type="button"
+                  className="segmented-btn"
+                  data-selected={draft.defaultQualityTier === tier.id}
+                  aria-pressed={draft.defaultQualityTier === tier.id}
+                  data-testid={`settings-tier-${tier.id}`}
+                  onClick={() => handleSelectDefaultTier(tier.id)}
+                >
+                  {tier.label}
+                </button>
+              ))}
+            </div>
+            <div className="field-hint">{activeTierSpec.description}</div>
+          </div>
+
+          <div>
+            <div className="quality-slider-header">
+              <label className="field-label" htmlFor="set-fps" style={{ marginBottom: 0 }}>
+                {COPY.settings.defaultFpsLabel}: <span className="mono">{draft.defaultFps} fps</span>
+              </label>
+              <span className="field-hint mono" style={{ marginTop: 0 }}>
+                {COPY.remote.fpsRangeHint(QUALITY_FPS_SPEC.min, settingsFpsMax)}
+              </span>
+            </div>
             <input
               id="set-fps"
-              type="number"
-              min={5}
-              max={120}
-              className="input mono"
-              value={draft.defaultFps}
-              onChange={(e) => setDraft({ ...draft, defaultFps: Number(e.target.value) })}
+              type="range"
+              min={QUALITY_FPS_SPEC.min}
+              max={settingsFpsMax}
+              step={QUALITY_FPS_SPEC.step}
+              value={Math.min(settingsFpsMax, Math.max(QUALITY_FPS_SPEC.min, draft.defaultFps))}
+              data-testid="settings-fps-slider"
+              onChange={(e) => handleChangeDefaultFps(Number(e.target.value))}
+              style={{ width: '100%' }}
             />
-          </div>
-
-          <div>
-            <label className="field-label" htmlFor="set-bitrate">
-              {COPY.settings.defaultBitrateLabel}
-            </label>
-            <input
-              id="set-bitrate"
-              type="number"
-              min={300}
-              max={50000}
-              step={100}
-              className="input mono"
-              value={draft.defaultBitrateKbps}
-              onChange={(e) => setDraft({ ...draft, defaultBitrateKbps: Number(e.target.value) })}
-            />
-          </div>
-
-          <div>
-            <label className="field-label" htmlFor="set-max-width">
-              {COPY.settings.defaultMaxWidthLabel}
-            </label>
-            <input
-              id="set-max-width"
-              type="number"
-              min={0}
-              max={3840}
-              step={160}
-              className="input mono"
-              value={draft.defaultMaxWidth}
-              onChange={(e) => setDraft({ ...draft, defaultMaxWidth: Number(e.target.value) })}
-            />
+            <div className="quality-bitrate-summary" style={{ marginTop: 6 }} data-testid="settings-effective-bitrate">
+              <span className="field-hint mono" style={{ marginTop: 0 }}>
+                {settingsManualBitrate
+                  ? COPY.remote.effectiveBitrateManual(settingsEffectiveMbps)
+                  : COPY.settings.defaultAutoBitrateHint(settingsEffectiveMbps)}
+              </span>
+              {settingsManualBitrate && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  data-testid="settings-restore-auto-bitrate-btn"
+                  onClick={() => handleToggleManualBitrate(false)}
+                >
+                  {COPY.remote.restoreAutoBitrate}
+                </button>
+              )}
+            </div>
           </div>
         </div>
+
+        <details className="quality-disclosure" data-testid="settings-advanced-disclosure">
+          <summary className="quality-disclosure-summary">{COPY.remote.advancedQualitySummary}</summary>
+          <div className="quality-disclosure-body">
+            <label className="input-prefs-toggle">
+              <input
+                type="checkbox"
+                checked={draft.allowHighFps}
+                data-testid="settings-allow-high-fps"
+                onChange={(e) => handleToggleAllowHighFps(e.currentTarget.checked)}
+              />
+              <span className="input-prefs-toggle-body">
+                <span>{COPY.settings.defaultAllowHighFpsLabel}</span>
+                <span className="input-prefs-desc">{COPY.remote.unlockHighFpsDesc}</span>
+              </span>
+            </label>
+
+            <label className="input-prefs-toggle">
+              <input
+                type="checkbox"
+                checked={settingsManualBitrate}
+                data-testid="settings-manual-bitrate-toggle"
+                onChange={(e) => handleToggleManualBitrate(e.currentTarget.checked)}
+              />
+              <span className="input-prefs-toggle-body">
+                <span>{COPY.settings.defaultManualBitrateLabel}</span>
+                <span className="input-prefs-desc">{COPY.remote.manualBitrateDesc}</span>
+              </span>
+            </label>
+
+            <div className="form-grid-2">
+              <div>
+                <label className="field-label" htmlFor="set-bitrate">
+                  {COPY.settings.defaultBitrateLabel}
+                </label>
+                <input
+                  id="set-bitrate"
+                  type="number"
+                  min={QUALITY_BITRATE_SPEC.min_kbps}
+                  max={QUALITY_BITRATE_SPEC.max_kbps}
+                  step={QUALITY_BITRATE_SPEC.round_step_kbps}
+                  disabled={!settingsManualBitrate}
+                  className="input mono"
+                  value={settingsEffectiveBitrate}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    if (!Number.isFinite(next)) return;
+                    setDraft({
+                      ...draft,
+                      streamConfigCustomized: true,
+                      customBitrateKbps: next,
+                      defaultBitrateKbps: next,
+                    });
+                  }}
+                />
+              </div>
+
+              <div>
+                <label className="field-label" htmlFor="set-max-width">
+                  {COPY.settings.defaultMaxWidthLabel}
+                </label>
+                <input
+                  id="set-max-width"
+                  type="number"
+                  min={0}
+                  max={3840}
+                  step={160}
+                  className="input mono"
+                  value={draft.defaultMaxWidth}
+                  onChange={(e) => setDraft({
+                    ...draft,
+                    streamConfigCustomized: true,
+                    defaultMaxWidth: Number(e.target.value),
+                  })}
+                />
+              </div>
+            </div>
+          </div>
+        </details>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           <button type="submit" className="btn btn-primary">

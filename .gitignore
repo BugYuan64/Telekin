@@ -5,6 +5,14 @@ Cargo.lock
 
 # Tauri generated mobile projects (built cleanly in CI or via tauri android init)
 apps/web/src-tauri/gen/
+# Native Android (Plan B) build artifacts & machine-local SDK config
+apps/android/.gradle/
+apps/android/.kotlin/
+.kotlin/
+apps/android/local.properties
+apps/android/build/
+apps/android/app/build/
+apps/android/app/src/main/jniLibs/
 *.keystore
 *.jks
 *.p12

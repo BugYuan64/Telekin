@@ -31,8 +31,10 @@ Telekin 是一个面向多端远程桌面控制的工程项目，核心采用 **
   - 系统音频播放、双向剪贴板面板、实时 RTT/FPS/分辨率/码率/ICE 路径 HUD、自定义 STUN/TURN、固定图标列可折叠/隐藏侧栏及亮暗双主题语义令牌编辑器。
 - **Tauri v2 跨端原生客户端 (`apps/web/src-tauri`)**：
   - **Windows 控/被控一体桌面端**：进程内直接嵌入 `telekin-host`，登录后在「我的设备」顶部一键开启/停止本机被控服务（复用当前登录令牌，无需重复输入密码），支持系统托盘常驻、关闭主窗口最小化到托盘保持在线、硬件编码/显示器环境检测及防本机自连保护；
-  - **Android 手机控制端**：基于同一套 React 前端打包零 Windows 依赖的轻量原生壳，支持 ARM64 + ARMv7 通用签名 APK、WebRTC 音频与局域网/公网信令连接；
-  - **GitHub Actions 双端自动发布 (`.github/workflows/release.yml`)**：推送 `v*` 标签自动并行构建 Windows NSIS/MSI 与 Android 已签名 APK 并发布带独立下载链接的 GitHub Release。
+- **Android 原生控制端 (`apps/android` + `crates/telekin-core` + `crates/telekin-ffi`)**：
+  - 基于 Jetpack Compose + Rust 跨平台控制端内核（UniFFI 绑定）+ `MediaCodec` 硬件视频解码 + 48kHz Opus 低延迟音频（`minSdk 29` / Android 10+，ARM64 + ARMv7 通用 APK）；
+  - 完整对齐网页端高阶远控能力：沉浸鼠标 / 相对触控双模式、虚拟 8 向摇杆与径向技能轮盘及多套键位方案编辑器、可编辑命名快捷键与可中断多步宏引擎、H.264 / HEVC (H.265) / AV1 / 4:4:4 / HDR10 画质与设备能力协商、Android Keystore 加密会话存储（禁止明文回退与明文 `ws://` 传输）及 Android 15 前台服务配额安全退出；
+  - **GitHub Actions 双端自动发布 (`.github/workflows/release.yml`)**：推送 `v*` 标签自动并行构建 Windows NSIS/MSI 与 Android 已签名 APK（强制校验 UniFFI 绑定一致性与发布签名 Secrets，拒绝临时自签）并发布带独立下载链接的 GitHub Release。
 - **阶段三解耦高阶能力（Windows Service + 虚拟屏/隐私黑屏 + 4:4:4 / HDR10 / H.265 / AV1 媒体管线）**：
   - **Windows Service 与安全桌面接管 (`telekin-host/src/service.rs`)**：提供 `telekin-host service install|uninstall|status|run` 子命令、SCM 生命周期管理、`OpenInputDesktop`/`SetThreadDesktop` 安全桌面切换与动态加载 `sas.dll` 的真实 `SendSAS`（`Ctrl+Alt+Del`），并在 Tauri 桌面端提供权限与服务管理 IPC；
   - **虚拟显示器与零驱动隐私黑屏 (`telekin-host/src/display.rs` + `drivers/telekin-vdd/`)**：探测已安装的 IddCx 虚拟显示器驱动并支持动态分辨率/刷新率切换与断连自动恢复；在 Windows 10 2004+ / Windows 11 上基于 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 实现对物理屏全黑、远端 DXGI 正常采集的隐私黑屏与 `Drop` 自动撤幕；另提供独立解耦的 `drivers/telekin-vdd/` UMDF 2 / IddCx 1.4 C++ 驱动参考源码与 WDK 编译签名指南；
@@ -71,6 +73,13 @@ Telekin/
 │   ├── telekin-protocol/
 │   │   ├── Cargo.toml
 │   │   └── src/ (lib.rs, agent.rs, auth.rs, control.rs, ice.rs, ipc.rs, media_frame.rs, signaling.rs)
+│   ├── telekin-core/
+│   │   ├── Cargo.toml
+│   │   ├── src/ (lib.rs, auth_http.rs, error.rs, input.rs, session.rs, signaling_ws.rs, types.rs, controller/, media/)
+│   │   └── tests/host_loopback.rs
+│   ├── telekin-ffi/
+│   │   ├── Cargo.toml
+│   │   └── src/ (lib.rs, bin/uniffi-bindgen.rs)
 │   ├── telekin-signaling/
 │   │   ├── Cargo.toml
 │   │   ├── src/ (lib.rs, main.rs, accounts.rs, config.rs, http.rs, registry.rs, ws.rs)
@@ -85,6 +94,9 @@ Telekin/
 │   └── telekin-vdd/
 │       └── (README.md, TelekinVdd.inf, Driver.h, Driver.cpp)
 └── apps/
+    ├── android/
+    │   ├── build.gradle.kts, settings.gradle.kts, gradlew, gradlew.bat
+    │   └── app/ (build.gradle.kts, proguard-rules.pro, src/main/java/, src/main/jniLibs/, src/test/)
     └── web/
         ├── .env.example
         ├── index.html
@@ -119,8 +131,9 @@ Telekin/
 - **Rust 工具链**：`rustc` / `cargo`（Windows 支持 `x86_64-pc-windows-gnu` + MinGW GCC 或 `x86_64-pc-windows-msvc`）
 - **Node.js**：Node.js 20+ 与 `npm`
 - **FFmpeg**：用于被控端自动探测显卡硬件编码及系统音频 Opus 编码
+- **Android 原生构建（可选，构建 `apps/android` 时需要）**：JDK 17（Gradle 8.9 要求 JDK 17/21）、Android SDK 36、NDK 27.2、`cargo-ndk` 及 Rust Android target（`aarch64-linux-android`、`armv7-linux-androideabi`）
 
-> **Windows GNU 工具链路径提示**：若项目目录含中文等非 ASCII 字符，构建前请设置纯 ASCII 构建目录：
+> **Windows GNU 工具链非 ASCII 路径提示**：若仓库所在路径包含中文等非 ASCII 字符，运行任何 `cargo test` / `cargo build` / `cargo ndk` 命令前，请务必将 `CARGO_TARGET_DIR` 指向纯 ASCII 路径（避免 GNU 链接器/输出路径非 UTF-8 报错）：
 > ```powershell
 > $env:CARGO_TARGET_DIR = "$env:TEMP\telekin-target"
 > ```
@@ -146,6 +159,24 @@ $env:CARGO_TARGET_DIR = "$env:TEMP\telekin-target"
 cargo test --workspace
 cargo build --workspace
 ```
+
+### 1.5 构建与测试 Android 原生控制端 (`apps/android`)
+
+```powershell
+# 1. 交叉编译 Rust 控制端核心库（API 29+ / arm64-v8a + armeabi-v7a）
+$env:ANDROID_NDK_HOME = "<ANDROID_SDK_DIR>\ndk\27.2.12479018"
+$env:CARGO_TARGET_DIR = "$env:TEMP\telekin-target-ndk"
+cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 `
+  -o apps/android/app/src/main/jniLibs `
+  build --release -p telekin-ffi
+
+# 2. 重新生成或校验 UniFFI Kotlin 绑定，并执行 Debug/Release 单测与打包（需 JDK 17）
+$env:JAVA_HOME = "<JDK_17_HOME>"
+Set-Location apps/android
+.\gradlew.bat :app:verifyUniffiBindings :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleRelease --no-daemon
+```
+
+> **发布签名说明**：本地或 CI 打签名 Release 包时，需配置 `TELEKIN_KEYSTORE_PATH` / `TELEKIN_KEYSTORE_PASSWORD` / `TELEKIN_KEY_ALIAS` / `TELEKIN_KEY_PASSWORD`（GitHub Actions 中为 `ANDROID_KEYSTORE_BASE64` 等 Secrets）。CI 缺失签名 Secrets 时会直接失败退出，严禁回退生成临时自签证书。
 
 ### 2. 启动信令服务（同时托管网页前端）
 

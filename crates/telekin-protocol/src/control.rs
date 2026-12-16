@@ -10,6 +10,7 @@ use crate::agent::{
     AgentActionOutcome, AgentActionRequest, AgentReportSnapshot, AgentTaskReport,
     BuiltinAgentTaskRequest, ControlOwnershipState,
 };
+use crate::quality::QualityTier;
 
 /// 指针 DataChannel 名称（配置为无序、零重传，优先保证最新光标位置）。
 pub const POINTER_CHANNEL_LABEL: &str = "pointer";
@@ -298,6 +299,9 @@ pub struct StreamConfig {
     pub fps: u32,
     /// 目标视频码率（kbps，被控端裁剪到 `300..=50000` 区间）。
     pub bitrate_kbps: u32,
+    /// 画质档位（可选，省略时兼容旧客户端并按默认编码速度优先处理）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_tier: Option<QualityTier>,
     /// 切换目标显示器索引（省略则保持当前显示器）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_index: Option<u32>,
@@ -1074,6 +1078,7 @@ mod tests {
         let stream_cfg = StreamConfig {
             fps: 60,
             bitrate_kbps: 8000,
+            quality_tier: Some(QualityTier::Hd),
             monitor_index: Some(1),
             audio_enabled: Some(true),
             max_width: Some(1920),

@@ -66,8 +66,9 @@ struct CompletedRequestKey {
 /// 与传输无关的桌面控制权威入口。共享实例由调用方串行访问。
 pub struct DesktopController {
     input: InputInjector,
-    clipboard: ClipboardBridge,
+    clipboard: Arc<ClipboardBridge>,
     ownership: ControlOwnershipState,
+    human_owned: Arc<AtomicBool>,
     active_lease: Option<ActiveControlLease>,
     takeover_signal: HumanTakeoverSignal,
     ui_tree: Arc<dyn UiTreeProvider>,
@@ -131,10 +132,15 @@ impl DesktopController {
 
     fn from_input(input: InputInjector, clipboard_enabled: bool, test_pattern: bool) -> Self {
         let disable_input = input.is_disabled();
+        let ownership = ControlOwnershipState::default();
+        let human_owned = Arc::new(AtomicBool::new(
+            ownership.mode == ControlOwnershipMode::Human,
+        ));
         Self {
             input,
-            clipboard: ClipboardBridge::new(clipboard_enabled && !disable_input),
-            ownership: ControlOwnershipState::default(),
+            clipboard: Arc::new(ClipboardBridge::new(clipboard_enabled && !disable_input)),
+            ownership,
+            human_owned,
             active_lease: None,
             takeover_signal: HumanTakeoverSignal::default(),
             ui_tree: default_ui_tree_provider(test_pattern),
@@ -183,6 +189,22 @@ impl DesktopController {
     /// 获取可在等待控制器时请求中断的句柄。
     pub fn human_takeover_signal(&self) -> HumanTakeoverSignal {
         self.takeover_signal.clone()
+    }
+
+    /// 返回线程安全的剪贴板桥接器句柄，供异步路径脱离键鼠互斥锁执行剪贴板读写。
+    pub fn clipboard_bridge(&self) -> Arc<ClipboardBridge> {
+        Arc::clone(&self.clipboard)
+    }
+
+    /// 返回反映当前是否由人类持有控制权的无锁原子标志。
+    pub fn human_owned_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.human_owned)
+    }
+
+    fn set_ownership_mode(&mut self, mode: ControlOwnershipMode) {
+        self.ownership.mode = mode;
+        self.human_owned
+            .store(mode == ControlOwnershipMode::Human, Ordering::Release);
     }
 
     /// 为内置或外部 Agent 分配独占控制租约。
@@ -238,7 +260,7 @@ impl DesktopController {
             .ok_or_else(|| (AgentErrorCode::OwnershipChanged, INVALID_LEASE.into()))?;
         self.input.release_all();
         self.ownership.epoch = self.ownership.epoch.saturating_add(1);
-        self.ownership.mode = ControlOwnershipMode::Human;
+        self.set_ownership_mode(ControlOwnershipMode::Human);
         self.ownership.active_actor = None;
         self.ownership.active_task_id = None;
         self.audit_for_actor(
@@ -272,7 +294,7 @@ impl DesktopController {
     /// 立即撤销 Agent 控制权并释放仍按下的键鼠，再发布新的纪元。
     pub fn request_human_takeover(&mut self, actor: Option<String>) -> ControlOwnershipState {
         self.ownership.epoch = self.ownership.epoch.saturating_add(1);
-        self.ownership.mode = ControlOwnershipMode::Human;
+        self.set_ownership_mode(ControlOwnershipMode::Human);
         self.ownership.agent_paused = true;
         self.ownership.external_agent_allowed = false;
         self.ownership.active_actor = actor;
@@ -296,7 +318,7 @@ impl DesktopController {
                 self.active_lease = None;
                 self.input.release_all();
                 self.ownership.epoch = self.ownership.epoch.saturating_add(1);
-                self.ownership.mode = ControlOwnershipMode::Human;
+                self.set_ownership_mode(ControlOwnershipMode::Human);
                 self.ownership.agent_paused = true;
                 self.ownership.active_actor = None;
                 self.ownership.active_task_id = None;
@@ -328,7 +350,7 @@ impl DesktopController {
         self.takeover_signal.0.store(false, Ordering::Release);
         let lease_token = uuid::Uuid::new_v4().to_string();
         self.ownership.epoch = self.ownership.epoch.saturating_add(1);
-        self.ownership.mode = mode;
+        self.set_ownership_mode(mode);
         self.ownership.agent_paused = false;
         self.ownership.active_actor = Some(actor.clone());
         self.ownership.active_task_id = task_id.clone();
@@ -604,7 +626,7 @@ impl DesktopController {
     }
 
     /// 轮询可同步给人类控制端的富剪贴板变化（文本 + HTML + PNG 图片）。
-    pub(crate) fn poll_human_clipboard_payload(&self) -> Option<(u64, ClipboardPayload)> {
+    pub fn poll_human_clipboard_payload(&self) -> Option<(u64, ClipboardPayload)> {
         if self.ownership.mode == ControlOwnershipMode::Human {
             return self.clipboard.poll_local_payload_change();
         }

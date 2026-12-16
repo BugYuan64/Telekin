@@ -4,10 +4,15 @@ import { createElement, useState, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import qualityPresetsContract from '../../../../crates/telekin-protocol/quality-presets.json';
 import {
   ADAPTIVE_QUALITY_COOLDOWN_MS,
   ADAPTIVE_QUALITY_MAX_DOWNSHIFTS,
   QUALITY_PRESETS,
+  QUALITY_TIERS,
+  applyFpsSelection,
+  applyManualBitrateOverride,
+  applyQualityTierSelection,
   clampPanOffset,
   computeAdaptiveTarget,
   computeMatchedDisplayMode,
@@ -18,10 +23,16 @@ import {
   cursorShapeToCss,
   evaluateAdaptiveQuality,
   normalizeWheelDelta,
+  resolveClampedStreamDisplay,
 } from '../components/remote/RemoteInputMath';
 import * as agentComponents from '../components/remote/RemoteAgentDrawer';
 import { RemoteAgentDrawer, RemoteAgentTakeoverBanner } from '../components/remote/RemoteAgentDrawer';
-import { RemoteViewport, computeContainedVideoRect } from '../components/remote/RemoteViewport';
+import {
+  RemoteViewport,
+  computeContainedVideoRect,
+  computeCursorTransformStyle,
+  computeMobileVirtualCursorMetrics,
+} from '../components/remote/RemoteViewport';
 import { COPY } from '../copy/zhCN';
 import {
   getWebCodecsCodecString,
@@ -63,25 +74,43 @@ import { SettingsView } from '../components/settings/SettingsView';
 import {
   CONTROL_CHANNEL_LABEL,
   DEFAULT_SIGNALING_WS_URL,
+  DESKTOP_DEFAULT_STREAM_CONFIG,
   ERROR_CODES,
   FILE_CHANNEL_LABEL,
+  MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG,
+  MOBILE_DEFAULT_STREAM_CONFIG,
+  MOBILE_UNKNOWN_DEFAULT_STREAM_CONFIG,
+  MOBILE_WIFI_DEFAULT_STREAM_CONFIG,
+  QUALITY_BITRATE_SPEC,
+  QUALITY_FPS_SPEC,
+  QUALITY_TIER_SPECS,
+  STREAM_CONFIG_SCHEMA_VERSION,
   clampNormalized,
   createDefaultClientSettings,
   createDefaultHostSecurityPrefs,
   createDefaultLocalHostSettings,
   createDefaultRemoteControlPrefs,
   createDefaultRemoteInputPreferences,
+  detectMobileNetworkKind,
+  effectiveBitrateFor,
   getOrCreateClientDeviceInfo,
   isAgentOwnershipMode,
+  loadClientSettings,
   loadFavoriteHostIds,
   loadHostSecurityPrefs,
   loadLocalHostSettings,
   loadRecentHostIds,
   loadRemoteControlPrefs,
   loadRemoteInputPreferences,
+  migrateClientSettingsV1ToV2,
+  migrateLegacyPresetId,
+  parseQualityTier,
+  qualityFpsFactor,
   recordRecentHostId,
   resolveApiBaseUrl,
+  resolveDefaultStreamConfig,
   resolveSignalingWsUrl,
+  saveClientSettings,
   saveFavoriteHostIds,
   saveHostSecurityPrefs,
   saveLocalHostSettings,
@@ -98,6 +127,7 @@ import {
   type HostFeatureState,
   type HostSecurityPrefs,
   type HostSummary,
+  type QualityTier,
   type RemoteControlPrefs,
   type RemoteInputPreferences,
   type SessionConsentState,
@@ -654,8 +684,10 @@ describe('remote input math', () => {
     expect(normalizeWheelDelta(2.5, -5, NaN)).toEqual({ deltaX: 3, deltaY: -6 });
   });
 
-  it('lists quality presets in increasing quality order within protocol limits', () => {
-    expect(QUALITY_PRESETS.map(({ id }) => id)).toEqual(['smooth', 'balanced', 'ultra', 'nativeHighFps']);
+  it('lists quality tiers in increasing quality order within protocol limits (without nativeHighFps)', () => {
+    expect(QUALITY_TIERS.map(({ id }) => id)).toEqual(['smooth', 'hd', 'qhd', 'native']);
+    expect(QUALITY_PRESETS.map(({ id }) => id)).toEqual(['smooth', 'hd', 'qhd', 'native']);
+    expect(QUALITY_PRESETS.some(({ id }) => (id as string) === 'nativeHighFps')).toBe(false);
     for (const { fps, bitrateKbps } of QUALITY_PRESETS) {
       expect(Number.isInteger(fps)).toBe(true);
       expect(fps).toBeGreaterThanOrEqual(5);
@@ -1092,8 +1124,11 @@ function withRemoteSession(
     const channel = {
       options,
       readyState: 'open' as RTCDataChannelState,
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
       onopen: null as (() => void) | null,
       onmessage: null as ((event: Pick<MessageEvent<string | ArrayBuffer>, 'data'>) => void) | null,
+      onbufferedamountlow: null as (() => void) | null,
       send: vi.fn<(data: string) => void>(),
       close: vi.fn(() => { channel.readyState = 'closed'; }),
     };
@@ -1159,6 +1194,173 @@ describe('low-latency WebRTC input and media channels', () => {
         { type: 'mouse_button', seq: 3, button: 'left', pressed: true },
       ]);
     });
+  });
+
+  it('preserves latest mouse_move and accumulates mouse_move_relative under backpressure and flushes on drain', () => {
+    vi.useFakeTimers();
+    try {
+      withRemoteSession((controller, channels) => {
+        const pointer = channels.get('pointer')!;
+        expect(pointer.bufferedAmountLowThreshold).toBe(4096);
+
+        // Trigger backpressure (> 8192): intermediate moves are coalesced and latest coordinate is retained.
+        pointer.bufferedAmount = 16_384;
+        controller.sendMouseMove(0.1, 0.2);
+        controller.sendMouseMove(0.85, 0.75);
+        expect(pointer.send).not.toHaveBeenCalled();
+
+        // Drain via onbufferedamountlow immediately flushes the latest move.
+        pointer.bufferedAmount = 1024;
+        pointer.onbufferedamountlow?.();
+        expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+          { type: 'mouse_move', seq: 2, x: 0.85, y: 0.75 },
+        ]);
+
+        // Under backpressure, relative moves accumulate dx/dy and flush on 16ms fallback timer once drained.
+        pointer.send.mockClear();
+        pointer.bufferedAmount = 12_000;
+        controller.sendMouseMoveRelative(5, -3);
+        controller.sendMouseMoveRelative(7, 8);
+        expect(pointer.send).not.toHaveBeenCalled();
+
+        pointer.bufferedAmount = 0;
+        vi.advanceTimersByTime(16);
+        expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+          { type: 'mouse_move_relative', seq: 4, dx: 12, dy: 5 },
+        ]);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves mouse_move + mouse_move_relative, wheel, touch_move, and gamepad_state across typed backpressure slots', () => {
+    vi.useFakeTimers();
+    try {
+      withRemoteSession((controller, channels) => {
+        const pointer = channels.get('pointer')!;
+        const control = channels.get('control')!;
+
+        // 1. mouse_move followed by mouse_move_relative under backpressure preserves BOTH and flushes abs first then accumulated rel.
+        pointer.bufferedAmount = 16_384;
+        controller.sendMouseMove(0.25, 0.5);
+        controller.sendMouseMoveRelative(4, -2);
+        controller.sendMouseMoveRelative(6, 5);
+        // Wheel accumulates, touch_move retains latest frame, gamepad_state retains latest per slot.
+        controller.sendMouseWheel(10, -20);
+        controller.sendMouseWheel(-3, 50);
+        controller.sendTouchMove([{ id: 1, x: 0.1, y: 0.2 }]);
+        controller.sendTouchMove([{ id: 1, x: 0.4, y: 0.6 }, { id: 2, x: 0.8, y: 0.9 }]);
+        controller.sendGamepadState({
+          slot: 0, buttons: 0x0001, left_trigger: 0, right_trigger: 0, thumb_lx: 0.1, thumb_ly: 0, thumb_rx: 0, thumb_ry: 0,
+        });
+        controller.sendGamepadState({
+          slot: 0, buttons: 0x0003, left_trigger: 0.5, right_trigger: 0, thumb_lx: 0.9, thumb_ly: 0, thumb_rx: 0, thumb_ry: 0,
+        });
+        controller.sendGamepadState({
+          slot: 1, buttons: 0x0010, left_trigger: 0, right_trigger: 1, thumb_lx: 0, thumb_ly: -0.5, thumb_rx: 0, thumb_ry: 0,
+        });
+        expect(pointer.send).not.toHaveBeenCalled();
+
+        // Drain flushes in strict order: abs -> rel -> wheel -> touch_move -> gamepads.
+        pointer.bufferedAmount = 0;
+        pointer.onbufferedamountlow?.();
+        expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+          { type: 'mouse_move', seq: 1, x: 0.25, y: 0.5 },
+          { type: 'mouse_move_relative', seq: 3, dx: 10, dy: 3 },
+          { type: 'mouse_wheel', delta_x: 7, delta_y: 30 },
+          { type: 'touch_move', seq: 5, points: [{ id: 1, x: 0.4, y: 0.6 }, { id: 2, x: 0.8, y: 0.9 }] },
+          {
+            type: 'gamepad_state',
+            slot: 0,
+            buttons: 0x0003,
+            left_trigger: 0.5,
+            right_trigger: 0,
+            thumb_lx: 0.9,
+            thumb_ly: 0,
+            thumb_rx: 0,
+            thumb_ry: 0,
+            seq: 7,
+          },
+          {
+            type: 'gamepad_state',
+            slot: 1,
+            buttons: 0x0010,
+            left_trigger: 0,
+            right_trigger: 1,
+            thumb_lx: 0,
+            thumb_ly: -0.5,
+            thumb_rx: 0,
+            thumb_ry: 0,
+            seq: 8,
+          },
+        ]);
+
+        // 2. mouse_move after mouse_move_relative under backpressure supersedes the stale relative delta.
+        pointer.send.mockClear();
+        pointer.bufferedAmount = 16_384;
+        controller.sendMouseMoveRelative(12, -8);
+        controller.sendMouseMove(0.75, 0.25);
+        pointer.bufferedAmount = 0;
+        pointer.onbufferedamountlow?.();
+        expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+          { type: 'mouse_move', seq: 10, x: 0.75, y: 0.25 },
+        ]);
+
+        // 3. Mid-flush high-water stops cleanly, keeps remaining slots, and finishes on next drain.
+        pointer.send.mockClear();
+        pointer.bufferedAmount = 16_384;
+        controller.sendMouseMove(0.3, 0.3);
+        controller.sendMouseWheel(0, 120);
+        pointer.bufferedAmount = 0;
+        pointer.send.mockImplementationOnce(() => {
+          pointer.bufferedAmount = 16_384;
+        });
+        pointer.onbufferedamountlow?.();
+        expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+          { type: 'mouse_move', seq: 11, x: 0.3, y: 0.3 },
+        ]);
+        pointer.bufferedAmount = 0;
+        vi.advanceTimersByTime(16);
+        expect(pointer.send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+          { type: 'mouse_move', seq: 11, x: 0.3, y: 0.3 },
+          { type: 'mouse_wheel', delta_x: 0, delta_y: 120 },
+        ]);
+
+        // 4. Control clicks, keys, and non-move touch events flush pending pointer moves first when headroom returns.
+        pointer.send.mockClear();
+        control.send.mockClear();
+        pointer.bufferedAmount = 16_384;
+        controller.sendMouseMove(0.6, 0.7);
+        pointer.bufferedAmount = 0;
+        controller.sendMouseButton('left', true, 0.6, 0.7);
+        expect(pointer.send).toHaveBeenCalledTimes(1);
+        expect(control.send).toHaveBeenCalledTimes(1);
+        expect(pointer.send.mock.invocationCallOrder[0]).toBeLessThan(control.send.mock.invocationCallOrder[0]);
+
+        pointer.send.mockClear();
+        control.send.mockClear();
+        pointer.bufferedAmount = 16_384;
+        controller.sendMouseMoveRelative(3, 4);
+        pointer.bufferedAmount = 0;
+        controller.sendKeyEvent('KeyA', true);
+        expect(pointer.send).toHaveBeenCalledTimes(1);
+        expect(control.send).toHaveBeenCalledTimes(1);
+        expect(pointer.send.mock.invocationCallOrder[0]).toBeLessThan(control.send.mock.invocationCallOrder[0]);
+
+        pointer.send.mockClear();
+        control.send.mockClear();
+        pointer.bufferedAmount = 16_384;
+        controller.sendTouchMove([{ id: 3, x: 0.5, y: 0.5 }]);
+        pointer.bufferedAmount = 0;
+        controller.sendTouchEvent('up', [{ id: 3, x: 0.5, y: 0.5 }]);
+        expect(pointer.send).toHaveBeenCalledTimes(1);
+        expect(control.send).toHaveBeenCalledTimes(1);
+        expect(pointer.send.mock.invocationCallOrder[0]).toBeLessThan(control.send.mock.invocationCallOrder[0]);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('forwards pointer cursor_state to both position and shape listeners', () => {
@@ -1694,15 +1896,101 @@ describe('mobile landscape remote layout & 1:1 relative cursor', () => {
     expect(mobileHtml).toContain('data-testid="mobile-scroll-track"');
     const cursorTag = mobileHtml.match(/<[^>]*data-testid="mobile-virtual-cursor"[^>]*>/)?.[0];
     expect(cursorTag).toContain('data-cursor-shape="default"');
+    expect(cursorTag).toContain('width:12px');
+    expect(cursorTag).toContain('height:14px');
     expect(mobileHtml).not.toContain('data-testid="right-click-mode-btn"');
+
+    expect(computeMobileVirtualCursorMetrics(360)).toEqual({ width: 11, height: 13 });
+    expect(computeMobileVirtualCursorMetrics(412)).toEqual({ width: 13, height: 15 });
+    expect(computeMobileVirtualCursorMetrics(768)).toEqual({ width: 15, height: 18 });
+    expect(computeMobileVirtualCursorMetrics(0)).toEqual({ width: 12, height: 14 });
+
+    // GPU-composited cursor transform keeps hotspot aligned across shapes, zoom, and pan.
+    const stage = { width: 800, height: 400 };
+    const box = { left: 44, top: 0, width: 712, height: 400 };
+    expect(
+      computeCursorTransformStyle({ x: 0.5, y: 0.5 }, stage, box, { x: 0, y: 0 }, 1, 'default', true),
+    ).toBe('translate3d(400px, 200px, 0) translate(-11.4%, -9.6%)');
+    expect(
+      computeCursorTransformStyle({ x: 0.5, y: 0.5 }, stage, box, { x: 0, y: 0 }, 1, 'pointer', true),
+    ).toBe('translate3d(400px, 200px, 0) translate(-31.8%, -9.6%)');
+    expect(
+      computeCursorTransformStyle({ x: 0.5, y: 0.5 }, stage, box, { x: 0, y: 0 }, 1, 'text', true),
+    ).toBe('translate3d(400px, 200px, 0) translate(-50%, -50%)');
+    expect(
+      computeCursorTransformStyle({ x: 0.25, y: 0.75 }, stage, box, { x: 20, y: -10 }, 2, 'default', false),
+    ).toBe('translate3d(64px, 390px, 0) translate(-50%, -50%)');
 
     const desktopHtml = renderToStaticMarkup(
       createElement(RemoteViewport, { ...baseProps, autoLandscape: false, mobileController: false }),
     );
     expect(desktopHtml).toContain('data-testid="preset-smooth"');
     expect(desktopHtml).toContain('data-testid="right-click-mode-btn"');
+    expect(desktopHtml).toContain(COPY.remote.mobileDock.touchModeImmersive);
+    expect(desktopHtml).toContain(COPY.remote.touchModeTrackpad);
+    expect(desktopHtml).not.toContain('直触模式');
     expect(desktopHtml).not.toContain('data-testid="mobile-right-dock"');
     expect(desktopHtml).not.toContain('data-testid="mobile-mouse-overlay"');
+    expect(desktopHtml).not.toContain('virtual-cursor');
+  });
+
+  it('does not render virtual-cursor on desktop RemoteViewport by default while rendering mobile-virtual-cursor on mobile', () => {
+    const sampleHost: HostSummary = {
+      host_id: 'desktop-host',
+      display_name: 'Desktop Host',
+      online: true,
+      monitors: [{ index: 0, name: 'Primary', width: 1920, height: 1080, left: 0, top: 0, primary: true }],
+      capabilities: { video_codecs: ['H264'], audio: true, clipboard: true, max_fps: 60 },
+      bound_at_ms: 1,
+      last_seen_ms: 2,
+      active_session: true,
+    };
+    const commonProps: ComponentProps<typeof RemoteViewport> = {
+      host: sampleHost,
+      sessionState: 'connected',
+      sessionController: null,
+      mediaStream: null,
+      stats: null,
+      remoteClipboardText: '',
+      remoteClipboardNotice: null,
+      defaultStreamConfig: { fps: 60, bitrate_kbps: 6000, max_width: 1920 },
+      errorMessage: null,
+      onGoDevices: () => {},
+      onDisconnect: () => {},
+    };
+
+    const desktopHtml = renderToStaticMarkup(
+      createElement(RemoteViewport, { ...commonProps, mobileController: false }),
+    );
+    expect(desktopHtml).not.toContain('virtual-cursor');
+
+    const mobileHtml = renderToStaticMarkup(
+      createElement(RemoteViewport, { ...commonProps, mobileController: true }),
+    );
+    expect(mobileHtml).toContain('mobile-virtual-cursor');
+  });
+
+  it('resolves desktop and mobile network-aware default stream configs while respecting user customizations', () => {
+    expect(DESKTOP_DEFAULT_STREAM_CONFIG).toEqual({ quality_tier: 'hd', fps: 60, bitrate_kbps: 7300, max_width: 1920 });
+    expect(MOBILE_WIFI_DEFAULT_STREAM_CONFIG).toEqual({ quality_tier: 'hd', fps: 60, bitrate_kbps: 7300, max_width: 1920 });
+    expect(MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG).toEqual({ quality_tier: 'hd', fps: 30, bitrate_kbps: 4500, max_width: 1920 });
+    expect(MOBILE_UNKNOWN_DEFAULT_STREAM_CONFIG).toEqual({ quality_tier: 'hd', fps: 30, bitrate_kbps: 4500, max_width: 1920 });
+    expect(MOBILE_DEFAULT_STREAM_CONFIG).toEqual(MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG);
+
+    const defaults = createDefaultClientSettings();
+    expect(resolveDefaultStreamConfig(defaults, false)).toEqual(DESKTOP_DEFAULT_STREAM_CONFIG);
+    expect(resolveDefaultStreamConfig(defaults, true, 'wifi')).toEqual(MOBILE_WIFI_DEFAULT_STREAM_CONFIG);
+    expect(resolveDefaultStreamConfig(defaults, true, 'cellular')).toEqual(MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG);
+    expect(resolveDefaultStreamConfig(defaults, true, 'unknown')).toEqual(MOBILE_DEFAULT_STREAM_CONFIG);
+
+    // Explicit user override (e.g. bitrate or resolution) is preserved on mobile too.
+    const customized = { ...defaults, streamConfigCustomized: true, defaultBitrateKbps: 6000, customBitrateKbps: 6000 };
+    expect(resolveDefaultStreamConfig(customized, true, 'wifi')).toEqual({
+      quality_tier: defaults.defaultQualityTier,
+      fps: defaults.defaultFps,
+      bitrate_kbps: 6000,
+      max_width: defaults.defaultMaxWidth,
+    });
   });
 });
 
@@ -2181,7 +2469,7 @@ describe('v0.7.0 UI acceptance criteria rendering', () => {
     expect(collapsed).toContain('data-testid="hud-collapsed-capsule"');
     expect(collapsed).toContain('18ms · 60 FPS');
     expect(collapsed).toContain('data-testid="fullscreen-edge-reveal"');
-    expect(collapsed).not.toContain('data-testid="preset-balanced"');
+    expect(collapsed).not.toContain('data-testid="preset-hd"');
   });
 
   it('renders StatePanel for pending_consent with host name, connection steps, and cancel button (AC #6)', () => {
@@ -2560,5 +2848,544 @@ describe('v0.7.0 preferences, favorites & recent hosts persistence', () => {
     expect(afterRevisit[1]).toBe('host-12');
     expect(loadRecentHostIds(storage)).toEqual(afterRevisit);
     expect(loadRecentHostIds({ getItem: () => '{broken' })).toEqual([]);
+  });
+});
+
+describe('Quality Tier & FPS Decoupling (single-source contract, bitrate matrix, migration, clamp echo, UI)', () => {
+  it('matches crates/telekin-protocol/quality-presets.json single-source contract exactly', () => {
+    expect(STREAM_CONFIG_SCHEMA_VERSION).toBe(qualityPresetsContract.schema_version);
+    expect(QUALITY_FPS_SPEC).toEqual(qualityPresetsContract.fps);
+    expect(QUALITY_BITRATE_SPEC).toEqual(qualityPresetsContract.bitrate);
+    expect(QUALITY_TIER_SPECS).toEqual(
+      qualityPresetsContract.tiers.map((tier) => ({
+        id: tier.id,
+        label: tier.label,
+        maxWidth: tier.max_width,
+        baseBitrateKbps: tier.base_bitrate_kbps,
+        description: tier.description,
+      })),
+    );
+    expect(QUALITY_TIERS).toEqual(QUALITY_TIER_SPECS);
+
+    expect(DESKTOP_DEFAULT_STREAM_CONFIG.quality_tier).toBe(qualityPresetsContract.defaults.desktop.tier);
+    expect(DESKTOP_DEFAULT_STREAM_CONFIG.fps).toBe(qualityPresetsContract.defaults.desktop.fps);
+    expect(MOBILE_WIFI_DEFAULT_STREAM_CONFIG.quality_tier).toBe(qualityPresetsContract.defaults.mobile_wifi.tier);
+    expect(MOBILE_WIFI_DEFAULT_STREAM_CONFIG.fps).toBe(qualityPresetsContract.defaults.mobile_wifi.fps);
+    expect(MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG.quality_tier).toBe(qualityPresetsContract.defaults.mobile_cellular.tier);
+    expect(MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG.fps).toBe(qualityPresetsContract.defaults.mobile_cellular.fps);
+    expect(MOBILE_UNKNOWN_DEFAULT_STREAM_CONFIG.quality_tier).toBe(qualityPresetsContract.defaults.mobile_unknown.tier);
+    expect(MOBILE_UNKNOWN_DEFAULT_STREAM_CONFIG.fps).toBe(qualityPresetsContract.defaults.mobile_unknown.fps);
+
+    // Canonical tier parsing + legacy fhd -> qhd alias
+    expect(parseQualityTier('smooth')).toBe('smooth');
+    expect(parseQualityTier('hd')).toBe('hd');
+    expect(parseQualityTier('qhd')).toBe('qhd');
+    expect(parseQualityTier('fhd')).toBe('qhd');
+    expect(parseQualityTier('FHD')).toBe('qhd');
+    expect(parseQualityTier('native')).toBe('native');
+    expect(parseQualityTier('ultra')).toBeNull();
+    expect(parseQualityTier(null)).toBeNull();
+  });
+
+  it('computes the exact 4 tiers × {15, 24, 30, 45, 60, 120} effective bitrate matrix and override bounds', () => {
+    const matrix: Record<QualityTier, Record<number, number>> = {
+      smooth: { 15: 1200, 24: 1700, 30: 2000, 45: 2700, 60: 3200, 120: 4000 },
+      hd: { 15: 2800, 24: 3800, 30: 4500, 45: 6000, 60: 7300, 120: 9000 },
+      qhd: { 15: 5500, 24: 7700, 30: 9000, 45: 12000, 60: 14600, 120: 18000 },
+      native: { 15: 9800, 24: 13700, 30: 16000, 45: 21300, 60: 26000, 120: 32000 },
+    };
+
+    for (const tier of Object.keys(matrix) as QualityTier[]) {
+      for (const [fpsStr, expectedKbps] of Object.entries(matrix[tier])) {
+        const fps = Number(fpsStr);
+        expect(effectiveBitrateFor(tier, fps), `${tier}@${fps}`).toBe(expectedKbps);
+      }
+    }
+
+    // Factor clamps at [0.6, 2.0] and protocol fps clamps at [5, 120]
+    expect(qualityFpsFactor(5)).toBeCloseTo(0.6, 6);
+    expect(qualityFpsFactor(120)).toBeCloseTo(2.0, 6);
+    expect(qualityFpsFactor(240)).toBeCloseTo(2.0, 6);
+
+    // Manual override bounds [300, 50000]
+    expect(effectiveBitrateFor('hd', 60, 100)).toBe(300);
+    expect(effectiveBitrateFor('hd', 60, 99999)).toBe(50000);
+    expect(effectiveBitrateFor('hd', 60, 12345.4)).toBe(12345);
+    expect(effectiveBitrateFor('hd', 60, Number.NaN)).toBe(7300);
+    expect(effectiveBitrateFor('hd', 60, null)).toBe(7300);
+  });
+
+  it('detects mobile network kind conservatively (wifi/ethernet -> wifi, cellular -> cellular, other/missing -> unknown)', () => {
+    expect(detectMobileNetworkKind({ type: 'wifi' })).toBe('wifi');
+    expect(detectMobileNetworkKind({ type: 'ethernet' })).toBe('wifi');
+    expect(detectMobileNetworkKind({ type: 'cellular' })).toBe('cellular');
+    expect(detectMobileNetworkKind({ type: 'unknown' })).toBe('unknown');
+    expect(detectMobileNetworkKind({ effectiveType: '4g' })).toBe('unknown');
+    expect(detectMobileNetworkKind(null)).toBe('unknown');
+  });
+
+  it('migrates all v1 -> v2 rows accurately and preserves customized user settings without altering values', () => {
+    // Legacy preset ID mapping
+    expect(migrateLegacyPresetId('smooth')).toEqual({ tier: 'smooth', fps: 30 });
+    expect(migrateLegacyPresetId('balanced')).toEqual({ tier: 'hd', fps: 60 });
+    expect(migrateLegacyPresetId('ultra')).toEqual({ tier: 'qhd', fps: 60 });
+    expect(migrateLegacyPresetId('nativeHighFps')).toEqual({ tier: 'native', fps: 120, allowHighFps: true });
+    expect(migrateLegacyPresetId('nonexistent')).toBeNull();
+
+    // 1. Uncustomized v1 desktop default (30/4000/1920) -> hd + 60fps + 7300kbps + notice
+    const migratedDesktop = migrateClientSettingsV1ToV2(
+      { defaultFps: 30, defaultBitrateKbps: 4000, defaultMaxWidth: 1920 },
+      { isMobileClient: false },
+    );
+    expect(migratedDesktop).toMatchObject({
+      streamConfigVersion: 2,
+      streamConfigCustomized: false,
+      defaultQualityTier: 'hd',
+      defaultFps: 60,
+      defaultBitrateKbps: 7300,
+      defaultMaxWidth: 1920,
+      customBitrateKbps: null,
+      allowHighFps: false,
+    });
+    expect(migratedDesktop.streamConfigMigrationNotice).toMatch(/1080p 高清 \+ 60fps/);
+
+    // 2. Uncustomized v1 mobile default (60/3000/1280) on Wi-Fi -> hd + 60fps + 7300kbps
+    const migratedMobileWifi = migrateClientSettingsV1ToV2(
+      { defaultFps: 60, defaultBitrateKbps: 3000, defaultMaxWidth: 1280 },
+      { isMobileClient: true, mobileNetworkKind: 'wifi' },
+    );
+    expect(migratedMobileWifi).toMatchObject({
+      streamConfigVersion: 2,
+      streamConfigCustomized: false,
+      defaultQualityTier: 'hd',
+      defaultFps: 60,
+      defaultBitrateKbps: 7300,
+      defaultMaxWidth: 1920,
+      customBitrateKbps: null,
+      allowHighFps: false,
+    });
+    expect(migratedMobileWifi.streamConfigMigrationNotice).toBeTruthy();
+
+    // 3. Uncustomized v1 mobile default (60/3000/1280) on cellular/unknown -> hd + 30fps + 4500kbps
+    const migratedMobileCell = migrateClientSettingsV1ToV2(
+      { defaultFps: 60, defaultBitrateKbps: 3000, defaultMaxWidth: 1280 },
+      { isMobileClient: true, mobileNetworkKind: 'cellular' },
+    );
+    expect(migratedMobileCell).toMatchObject({
+      streamConfigVersion: 2,
+      streamConfigCustomized: false,
+      defaultQualityTier: 'hd',
+      defaultFps: 30,
+      defaultBitrateKbps: 4500,
+      defaultMaxWidth: 1920,
+      customBitrateKbps: null,
+    });
+    expect(migratedMobileCell.streamConfigMigrationNotice).toMatch(/30fps/);
+
+    const migratedMobileUnknown = migrateClientSettingsV1ToV2(
+      { defaultFps: 60, defaultBitrateKbps: 3000, defaultMaxWidth: 1280 },
+      { isMobileClient: true, mobileNetworkKind: 'unknown' },
+    );
+    expect(migratedMobileUnknown.defaultFps).toBe(30);
+    expect(migratedMobileUnknown.defaultBitrateKbps).toBe(4500);
+
+    // 4. Legacy preset records (smooth / balanced / ultra / nativeHighFps)
+    expect(migrateClientSettingsV1ToV2({ defaultPresetId: 'smooth' }, { isMobileClient: false })).toMatchObject({
+      defaultQualityTier: 'smooth', defaultFps: 30, defaultMaxWidth: 1280, defaultBitrateKbps: 2000, allowHighFps: false,
+    });
+    expect(migrateClientSettingsV1ToV2({ defaultPresetId: 'balanced' }, { isMobileClient: false })).toMatchObject({
+      defaultQualityTier: 'hd', defaultFps: 60, defaultMaxWidth: 1920, defaultBitrateKbps: 7300, allowHighFps: false,
+    });
+    expect(migrateClientSettingsV1ToV2({ defaultPresetId: 'ultra' }, { isMobileClient: false })).toMatchObject({
+      defaultQualityTier: 'qhd', defaultFps: 60, defaultMaxWidth: 2560, defaultBitrateKbps: 14600, allowHighFps: false,
+    });
+    expect(migrateClientSettingsV1ToV2({ defaultPresetId: 'nativeHighFps' }, { isMobileClient: false })).toMatchObject({
+      defaultQualityTier: 'native', defaultFps: 120, defaultMaxWidth: 0, defaultBitrateKbps: 32000, allowHighFps: true,
+    });
+
+    // 5. Customized v1 settings (non-default numbers) -> preserve exact numbers, clamp fps 15..120, infer tier, keep custom bitrate
+    const migratedCustomHighFps = migrateClientSettingsV1ToV2(
+      { defaultFps: 90, defaultBitrateKbps: 17500, defaultMaxWidth: 2560 },
+      { isMobileClient: false },
+    );
+    expect(migratedCustomHighFps).toMatchObject({
+      streamConfigVersion: 2,
+      streamConfigCustomized: true,
+      defaultQualityTier: 'qhd',
+      defaultFps: 90,
+      defaultBitrateKbps: 17500,
+      defaultMaxWidth: 2560,
+      customBitrateKbps: 17500,
+      allowHighFps: true,
+      streamConfigMigrationNotice: null,
+    });
+
+    // 6. Explicitly customized even when triple matches old desktop default -> must NOT overwrite!
+    const explicitlyCustomized = migrateClientSettingsV1ToV2(
+      { defaultFps: 30, defaultBitrateKbps: 4000, defaultMaxWidth: 1920, streamConfigCustomized: true },
+      { isMobileClient: false },
+    );
+    expect(explicitlyCustomized).toMatchObject({
+      streamConfigVersion: 2,
+      streamConfigCustomized: true,
+      defaultQualityTier: 'hd',
+      defaultFps: 30,
+      defaultBitrateKbps: 4000,
+      defaultMaxWidth: 1920,
+      customBitrateKbps: 4000,
+      streamConfigMigrationNotice: null,
+    });
+
+    // 7. loadClientSettings runs v1 -> v2 migration and persists v2 back to storage
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+    };
+    storage.setItem(
+      'telekin.settings.v1',
+      JSON.stringify({ signalingUrl: '', clientName: 'Desktop', defaultFps: 30, defaultBitrateKbps: 4000, defaultMaxWidth: 1920, customIceServers: [] }),
+    );
+    const loaded = loadClientSettings(storage, { isMobileClient: false });
+    expect(loaded.streamConfigVersion).toBe(2);
+    expect(loaded.defaultQualityTier).toBe('hd');
+    expect(loaded.defaultFps).toBe(60);
+    expect(loaded.defaultBitrateKbps).toBe(7300);
+    expect(JSON.parse(values.get('telekin.settings.v1')!).streamConfigVersion).toBe(2);
+
+    // Dismissing notice and re-saving keeps v2 without re-triggering notice
+    saveClientSettings({ ...loaded, streamConfigMigrationNotice: null }, storage);
+    const reloaded = loadClientSettings(storage, { isMobileClient: false });
+    expect(reloaded.streamConfigMigrationNotice).toBeNull();
+    expect(reloaded.defaultFps).toBe(60);
+  });
+
+  it('decouples tier & fps transitions, respects manual bitrate override, restores auto, and echoes 4K30 clamp', () => {
+    const start = {
+      qualityTier: 'hd' as QualityTier,
+      fps: 60,
+      maxWidth: 1920,
+      bitrateKbps: 7300,
+      customBitrateKbps: null as number | null,
+      allowHighFps: false,
+    };
+
+    // Switching tier NEVER changes fps, updates maxWidth + auto bitrate
+    const toQhd = applyQualityTierSelection(start, 'qhd');
+    expect(toQhd.qualityTier).toBe('qhd');
+    expect(toQhd.maxWidth).toBe(2560);
+    expect(toQhd.fps).toBe(60);
+    expect(toQhd.bitrateKbps).toBe(14600);
+
+    // Changing fps NEVER changes tier or maxWidth, updates auto bitrate
+    const to30 = applyFpsSelection(toQhd, 30);
+    expect(to30.qualityTier).toBe('qhd');
+    expect(to30.maxWidth).toBe(2560);
+    expect(to30.fps).toBe(30);
+    expect(to30.bitrateKbps).toBe(9000);
+
+    // Manual bitrate override locks bitrate across tier and fps switches
+    const withManual = applyManualBitrateOverride(to30, 10000);
+    expect(withManual.customBitrateKbps).toBe(10000);
+    expect(withManual.bitrateKbps).toBe(10000);
+
+    const manualTierSwitch = applyQualityTierSelection(withManual, 'native');
+    expect(manualTierSwitch.qualityTier).toBe('native');
+    expect(manualTierSwitch.maxWidth).toBe(0);
+    expect(manualTierSwitch.fps).toBe(30);
+    expect(manualTierSwitch.bitrateKbps).toBe(10000);
+
+    const manualFpsSwitch = applyFpsSelection(manualTierSwitch, 60);
+    expect(manualFpsSwitch.qualityTier).toBe('native');
+    expect(manualFpsSwitch.fps).toBe(60);
+    expect(manualFpsSwitch.bitrateKbps).toBe(10000);
+
+    // Restoring auto resumes fps-scaled formula immediately
+    const restoredAuto = applyManualBitrateOverride(manualFpsSwitch, null);
+    expect(restoredAuto.customBitrateKbps).toBeNull();
+    expect(restoredAuto.bitrateKbps).toBe(26000); // native @ 60fps
+
+    // 4K30 device clamp echo: native + 60fps -> effectiveFps = 30 + non-silent clamp notice
+    const clamp4k30 = resolveClampedStreamDisplay(
+      { qualityTier: 'native', fps: 60, maxWidth: 0 },
+      {
+        deviceMaxWidth: 3840,
+        perWidthMaxFps: [
+          { maxWidth: 1920, maxFps: 60 },
+          { maxWidth: 2560, maxFps: 60 },
+          { maxWidth: 3840, maxFps: 30 },
+        ],
+      },
+    );
+    expect(clamp4k30).toEqual({
+      effectiveFps: 30,
+      effectiveMaxWidth: 0,
+      fpsClamped: true,
+      widthClamped: false,
+      clampNotice: '本机 4K 仅支持 30fps，已限制',
+    });
+
+    // Same 4K30 device on 1080p60 is NOT clamped
+    const noClamp1080 = resolveClampedStreamDisplay(
+      { qualityTier: 'hd', fps: 60, maxWidth: 1920 },
+      {
+        deviceMaxWidth: 3840,
+        perWidthMaxFps: [
+          { maxWidth: 1920, maxFps: 60 },
+          { maxWidth: 3840, maxFps: 30 },
+        ],
+      },
+    );
+    expect(noClamp1080).toEqual({
+      effectiveFps: 60,
+      effectiveMaxWidth: 1920,
+      fpsClamped: false,
+      widthClamped: false,
+      clampNotice: null,
+    });
+  });
+
+  it('serializes quality_tier in stream_config and renders decoupled QualityDrawer, HUD, and SettingsView', () => {
+    // 1. Protocol serialization includes quality_tier
+    withRemoteSession((controller, channels) => {
+      const control = channels.get(CONTROL_CHANNEL_LABEL)!;
+      control.readyState = 'open';
+      expect(
+        controller.updateStreamConfig({
+          quality_tier: 'qhd',
+          fps: 60,
+          bitrate_kbps: 14600,
+          max_width: 2560,
+        }),
+      ).toBe(true);
+      const sent = JSON.parse(control.send.mock.calls.at(-1)![0]);
+      expect(sent).toMatchObject({
+        type: 'stream_config',
+        quality_tier: 'qhd',
+        fps: 60,
+        bitrate_kbps: 14600,
+        max_width: 2560,
+      });
+    });
+
+    // 2. QualityDrawer: 4 tier chips, 15..60 slider, auto bitrate, collapsed advanced & experimental codecs gated by probe, clamp notice, migration notice
+    const sampleHost: HostSummary = {
+      host_id: 'pc-1',
+      display_name: 'Studio',
+      online: true,
+      monitors: [{ index: 0, name: 'DISPLAY1', width: 3840, height: 2160, left: 0, top: 0, primary: true }],
+      capabilities: { video_codecs: ['H264'], audio: true, clipboard: true, max_fps: 60 },
+      bound_at_ms: 1,
+      last_seen_ms: 2,
+      active_session: true,
+    };
+    const h264OnlyCaps: ClientMediaCapabilities = {
+      webCodecsAvailable: true,
+      h264_420: true,
+      h264_444: false,
+      h265_8bit: false,
+      h265_hdr10: false,
+      av1_8bit: false,
+      av1_10bit: false,
+      displayHdr: false,
+      displayP3: false,
+    };
+    const baseDrawer = {
+      clipboard: {
+        remoteClipboardNotice: null,
+        clipboardStatus: null,
+        clipboardDraft: '',
+        setClipboardDraft: vi.fn(),
+        handlePushClipboard: vi.fn(),
+        handleCopyLocal: vi.fn(),
+        handleReadLocalAndPush: vi.fn(),
+      },
+      shortcuts: {
+        sendShortcut: vi.fn(),
+        releaseInputs: vi.fn(),
+        handleSyncLockKeys: vi.fn(),
+        handleResetInput: vi.fn(),
+        handleSendSas: vi.fn(),
+        privacyActive: false,
+        togglePrivacy: vi.fn(),
+        featureNotice: null,
+        mobileTextDraft: '',
+        setMobileTextDraft: vi.fn(),
+        handleDirectText: vi.fn(),
+        handleMobilePasteText: vi.fn(),
+      },
+      files: {
+        connected: true,
+        items: [],
+        conflictPolicy: 'rename' as const,
+        onConflictPolicyChange: vi.fn(),
+        onSendFiles: vi.fn(),
+        onCancelTransfer: vi.fn(),
+        onClearFinished: vi.fn(),
+      },
+      agent: agentDrawerProps,
+    };
+    const drawerHtml = renderToStaticMarkup(createElement(RemoteDrawers, {
+      activeDrawer: 'quality',
+      ...baseDrawer,
+      quality: {
+        host: sampleHost,
+        qualityTier: 'native',
+        fps: 60,
+        setFps: vi.fn(),
+        bitrateKbps: 26000,
+        setBitrateKbps: vi.fn(),
+        manualBitrateEnabled: false,
+        allowHighFps: false,
+        clampDisplay: {
+          effectiveFps: 30,
+          effectiveMaxWidth: 0,
+          fpsClamped: true,
+          widthClamped: false,
+          clampNotice: '本机 4K 仅支持 30fps，已限制',
+        },
+        migrationNotice: COPY.remote.streamConfigUpgradeNotice60,
+        onDismissMigrationNotice: vi.fn(),
+        maxWidth: 0,
+        setMaxWidth: vi.fn(),
+        monitorIndex: 0,
+        setMonitorDraft: vi.fn(),
+        audioVolume: 0.85,
+        setAudioVolume: vi.fn(),
+        useWebCodecsCanvas: false,
+        codec: 'h264',
+        setCodec: vi.fn(),
+        chroma: 'yuv420',
+        setChroma: vi.fn(),
+        colorDepth: 'bit8',
+        setColorDepth: vi.fn(),
+        clientMediaCaps: h264OnlyCaps,
+        displayMode: '1920x1080@60',
+        setDisplayMode: vi.fn(),
+        sendDisplayCommand: vi.fn(),
+        onMatchClientResolution: vi.fn(),
+        inputPrefs: createDefaultRemoteInputPreferences(),
+        onInputPrefChange: vi.fn(),
+        handleApplyQuality: vi.fn(),
+      },
+    }));
+    expect(drawerHtml).toContain('data-testid="preset-smooth"');
+    expect(drawerHtml).toContain('data-testid="preset-hd"');
+    expect(drawerHtml).toContain('data-testid="preset-qhd"');
+    expect(drawerHtml).toContain('data-testid="preset-native"');
+    expect(drawerHtml).not.toContain('data-testid="preset-nativeHighFps"');
+    expect(openingTag(drawerHtml, 'quality-fps-slider')).toContain('min="15"');
+    expect(openingTag(drawerHtml, 'quality-fps-slider')).toContain('max="60"');
+    expect(openingTag(drawerHtml, 'quality-fps-slider')).toContain('step="15"');
+    expect(drawerHtml).toContain('自动 · 26.0 Mbps（随帧率缩放）');
+    expect(drawerHtml).toContain('data-testid="quality-clamp-notice"');
+    expect(drawerHtml).toContain('本机 4K 仅支持 30fps，已限制');
+    expect(drawerHtml).toContain('data-testid="stream-config-migration-notice"');
+    expect(drawerHtml).toContain('data-testid="dismiss-migration-notice-btn"');
+    // Both <details> are collapsed by default (no open attribute)
+    expect(openingTag(drawerHtml, 'quality-advanced-disclosure')).not.toContain(' open');
+    expect(openingTag(drawerHtml, 'quality-experimental-codec-disclosure')).not.toContain(' open');
+    // Experimental options hidden when probe is negative and H.264 default is active
+    expect(drawerHtml).toContain('data-testid="experimental-codec-unavailable-hint"');
+    expect(drawerHtml).not.toContain('value="h265"');
+    expect(drawerHtml).not.toContain('value="av1"');
+    expect(drawerHtml).not.toContain('value="yuv444"');
+    expect(drawerHtml).not.toContain('value="bit10_hdr10"');
+
+    // Manual bitrate mode shows 固定码率 + 恢复自动 button, and allowHighFps expands slider to 120
+    const manualDrawerHtml = renderToStaticMarkup(createElement(RemoteDrawers, {
+      activeDrawer: 'quality',
+      ...baseDrawer,
+      quality: {
+        host: sampleHost,
+        qualityTier: 'hd',
+        fps: 120,
+        setFps: vi.fn(),
+        bitrateKbps: 10000,
+        setBitrateKbps: vi.fn(),
+        manualBitrateEnabled: true,
+        allowHighFps: true,
+        maxWidth: 1920,
+        setMaxWidth: vi.fn(),
+        monitorIndex: 0,
+        setMonitorDraft: vi.fn(),
+        audioVolume: 0.85,
+        setAudioVolume: vi.fn(),
+        useWebCodecsCanvas: false,
+        codec: 'h264',
+        setCodec: vi.fn(),
+        chroma: 'yuv420',
+        setChroma: vi.fn(),
+        colorDepth: 'bit8',
+        setColorDepth: vi.fn(),
+        clientMediaCaps: { ...h264OnlyCaps, h265_8bit: true, av1_8bit: true },
+        displayMode: '1920x1080@60',
+        setDisplayMode: vi.fn(),
+        sendDisplayCommand: vi.fn(),
+        onMatchClientResolution: vi.fn(),
+        inputPrefs: createDefaultRemoteInputPreferences(),
+        onInputPrefChange: vi.fn(),
+        handleApplyQuality: vi.fn(),
+      },
+    }));
+    expect(openingTag(manualDrawerHtml, 'quality-fps-slider')).toContain('max="120"');
+    expect(manualDrawerHtml).toContain('固定码率 · 10.0 Mbps');
+    expect(manualDrawerHtml).toContain('data-testid="restore-auto-bitrate-btn"');
+    expect(manualDrawerHtml).toContain('value="h265"');
+    expect(manualDrawerHtml).toContain('value="av1"');
+
+    // 3. RemoteFloatingHud shows concise 档位 · fps · 码率 summary and 4 tier chips
+    const hudHtml = renderToStaticMarkup(createElement(RemoteFloatingHud, {
+      host: sampleHost,
+      sessionState: 'connected',
+      stats: null,
+      monitorIndex: 0,
+      activePreset: 'qhd',
+      activeTier: 'qhd',
+      targetFps: 60,
+      targetBitrateKbps: 14600,
+      clampNotice: '本机 4K 仅支持 30fps，已限制',
+      viewScaleMode: 'fit',
+      zoom: 1,
+      isFullscreen: false,
+      collapsed: false,
+      isPointerLocked: false,
+      audioMuted: false,
+      drawerTab: 'none',
+      onMonitorSelect: vi.fn(),
+      onPresetSelect: vi.fn(),
+      onScaleModeChange: vi.fn(),
+      onZoomChange: vi.fn(),
+      onAudioToggle: vi.fn(),
+      onDrawerToggle: vi.fn(),
+      onRequestKeyframe: vi.fn(),
+      onFullscreenToggle: vi.fn(),
+      onDisconnect: vi.fn(),
+    }));
+    expect(hudHtml).toContain('data-testid="hud-quality-summary"');
+    expect(hudHtml).toContain('超清 · 60fps · 14.6 Mbps');
+    expect(hudHtml).toContain('data-testid="hud-clamp-pill"');
+    expect(hudHtml).toContain('data-testid="preset-qhd"');
+    expect(hudHtml).toContain('data-testid="preset-native"');
+
+    // 4. SettingsView renders decoupled default controls and dismissible migration notice
+    const settingsHtml = renderToStaticMarkup(createElement(SettingsView, {
+      settings: {
+        ...createDefaultClientSettings(),
+        streamConfigMigrationNotice: COPY.remote.streamConfigUpgradeNotice60,
+      },
+      onSaveSettings: vi.fn(),
+      themeState: { mode: 'dark', themes: DEFAULT_THEMES },
+      onSwitchActiveTheme: vi.fn(),
+      onUpdateThemeToken: vi.fn(),
+      onResetTheme: vi.fn(),
+    }));
+    expect(settingsHtml).toContain('data-testid="settings-tier-smooth"');
+    expect(settingsHtml).toContain('data-testid="settings-tier-hd"');
+    expect(settingsHtml).toContain('data-testid="settings-tier-qhd"');
+    expect(settingsHtml).toContain('data-testid="settings-tier-native"');
+    expect(settingsHtml).toContain('data-testid="settings-fps-slider"');
+    expect(settingsHtml).toContain('自动 · 7.3 Mbps（随帧率缩放）');
+    expect(settingsHtml).toContain('data-testid="settings-migration-notice"');
   });
 });

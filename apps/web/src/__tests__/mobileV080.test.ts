@@ -39,9 +39,6 @@ import {
   shouldStartTapDrag,
   stepInertialScroll,
   updateScrollVelocity,
-  validateKeyMappingToggle,
-  validateMobileModeCombination,
-  validateTouchModeSwitch,
 } from '../components/remote/MobileTouchGestures';
 import { RemoteDrawers, type RemoteDrawersProps } from '../components/remote/RemoteDrawers';
 import { RemoteViewport } from '../components/remote/RemoteViewport';
@@ -55,12 +52,19 @@ import {
 import {
   CONTROL_CHANNEL_LABEL,
   MAX_TOUCH_POINTS,
+  MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG,
+  MOBILE_WIFI_DEFAULT_STREAM_CONFIG,
   POINTER_CHANNEL_LABEL,
+  createDefaultClientSettings,
   createDefaultMobileControlPrefs,
   createDefaultRemoteInputPreferences,
+  detectMobileNetworkKind,
   loadMobileControlPrefs,
+  migrateClientSettingsV1ToV2,
+  resolveDefaultStreamConfig,
   saveMobileControlPrefs,
 } from '../protocol/messages';
+import { resolveClampedStreamDisplay } from '../components/remote/RemoteInputMath';
 import { RemoteSessionController } from '../rtc/remoteSession';
 
 function createMemoryStorage() {
@@ -84,13 +88,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('v0.8.0 MobileControlPrefs persistence & conflict sanitization', () => {
-  it('loads defaults and auto-corrects persisted tablet_touch + keyMappingEnabled conflict', () => {
+describe('v0.8.0 MobileControlPrefs persistence & legacy touchMode migration', () => {
+  it('loads defaults and migrates legacy tablet_touch and direct touchMode cleanly to trackpad', () => {
     const storage = createMemoryStorage();
     const defaults = loadMobileControlPrefs(storage);
     expect(defaults).toEqual(createDefaultMobileControlPrefs());
 
-    // Simulate corrupt persisted state where both tablet_touch and keyMappingEnabled are active.
+    // Legacy tablet_touch persists from older versions -> safely migrates to trackpad while keeping keyMappingEnabled.
     storage.setItem(
       'telekin.mobileControl.v1',
       JSON.stringify({
@@ -103,11 +107,21 @@ describe('v0.8.0 MobileControlPrefs persistence & conflict sanitization', () => 
     );
 
     const loaded = loadMobileControlPrefs(storage);
-    expect(loaded.touchMode).toBe('tablet_touch');
-    expect(loaded.keyMappingEnabled).toBe(false);
+    expect(loaded.touchMode).toBe('trackpad');
+    expect(loaded.keyMappingEnabled).toBe(true);
     expect(loaded.keyMappingOpacity).toBe(0.95);
     expect(loaded.adaptivePointerCurve).toBe(false);
     expect(loaded.inertialScroll).toBe(false);
+
+    // Legacy direct touchMode also migrates cleanly to trackpad.
+    storage.setItem(
+      'telekin.mobileControl.v1',
+      JSON.stringify({
+        touchMode: 'direct',
+        keyMappingEnabled: false,
+      }),
+    );
+    expect(loadMobileControlPrefs(storage).touchMode).toBe('trackpad');
 
     saveMobileControlPrefs({ ...loaded, touchMode: 'immersive', keyMappingEnabled: true }, storage);
     const reloaded = loadMobileControlPrefs(storage);
@@ -116,7 +130,7 @@ describe('v0.8.0 MobileControlPrefs persistence & conflict sanitization', () => 
   });
 });
 
-describe('v0.8.0 MobileTouchGestures (adaptive curve, inertial scroll, tap-drag, multi-touch, mode conflicts)', () => {
+describe('v0.8.0 MobileTouchGestures (adaptive curve, inertial scroll, tap-drag, multi-touch normalization)', () => {
   it('applies precision damping on slow movement, linear 1:1 on normal, and acceleration on fast flicks', () => {
     const slow = computeAdaptivePointerDelta(1, 0, 20, true); // 0.05 px/ms
     expect(slow.gain).toBeGreaterThanOrEqual(0.62);
@@ -204,22 +218,35 @@ describe('v0.8.0 MobileTouchGestures (adaptive curve, inertial scroll, tap-drag,
     expect(new Set(points.map((p) => p.id)).size).toBe(MAX_TOUCH_POINTS);
   });
 
-  it('enforces explicit mutual exclusion between tablet_touch and key mapping overlay', () => {
-    expect(validateMobileModeCombination('immersive', true).allowed).toBe(true);
-    expect(validateMobileModeCombination('tablet_touch', false).allowed).toBe(true);
+  it('filters invalid touch samples, clamps out-of-range coordinates/radii, and guards stale or disabled inertial release', () => {
+    const normalized = buildNormalizedTouchPoints(
+      [
+        { identifier: Number.NaN, clientX: 10, clientY: 10 },
+        { identifier: 2.9, clientX: -50, clientY: 250, force: 0, radiusX: -4, radiusY: 999 },
+        { identifier: 3, clientX: Number.POSITIVE_INFINITY, clientY: 20 },
+      ],
+      (cx, cy) => ({ x: cx / 100, y: cy / 100 }),
+    );
+    expect(normalized).toEqual([{ id: 2, x: 0, y: 1, radius_x: 0, radius_y: 200 }]);
 
-    const comboConflict = validateMobileModeCombination('tablet_touch', true);
-    expect(comboConflict.allowed).toBe(false);
-    expect(comboConflict.conflict).toBe('tablet_touch_vs_key_mapping');
-    expect(comboConflict.message).toBe(COPY.remote.mobileDock.modeConflictTabletVsKeyMap);
+    // Reject negative elapsed timestamps and non-finite coordinates for tap-drag.
+    const memory = { lastTapAtMs: 1000, lastTapPoint: { x: 100, y: 100 } };
+    expect(shouldStartTapDrag(memory, { x: 100, y: 100 }, 999)).toBe(false);
+    expect(shouldStartTapDrag(memory, { x: Number.NaN, y: 100 }, 1100)).toBe(false);
+    expect(shouldStartTapDrag(memory, { x: 128, y: 100 }, 1280)).toBe(true);
 
-    const switchConflict = validateTouchModeSwitch('tablet_touch', true);
-    expect(switchConflict.allowed).toBe(false);
-    expect(switchConflict.resolutionLabel).toBe(COPY.remote.mobileDock.modeConflictDisableKeyMap);
+    // InertialScrollController stays inactive when disabled or when velocity is below threshold after stale feed reset.
+    const onWheel = vi.fn();
+    const controller = new InertialScrollController(onWheel);
+    controller.feed(0, 40, 100);
+    controller.release(false);
+    expect(controller.isActive()).toBe(false);
 
-    const toggleConflict = validateKeyMappingToggle(true, 'tablet_touch');
-    expect(toggleConflict.allowed).toBe(false);
-    expect(toggleConflict.resolutionLabel).toBe(COPY.remote.mobileDock.modeConflictSwitchToImmersive);
+    controller.feed(0, 40, 100);
+    controller.feed(0, 0.1, 400); // > 120ms stale gap resets previous velocity
+    controller.release(true);
+    expect(controller.isActive()).toBe(false);
+    expect(onWheel).not.toHaveBeenCalled();
   });
 });
 
@@ -494,7 +521,7 @@ describe('v0.8.0 Android bridge haptics & device tier helpers', () => {
   });
 });
 
-describe('v0.8.0 UI component rendering (mobile telemetry, 4 touch modes, conflict banner, keymapping, PC keyboard)', () => {
+describe('v0.8.0 UI component rendering (mobile telemetry, 2 touch modes, conflict banner, keymapping, PC keyboard)', () => {
   const sampleHost = {
     host_id: 'win-box',
     display_name: 'Workstation',
@@ -553,7 +580,7 @@ describe('v0.8.0 UI component rendering (mobile telemetry, 4 touch modes, confli
     expect(pillHtml).toContain(COPY.remote.mobileDock.touchModeImmersive);
   });
 
-  it('renders MobileRemotePanels 4 touch modes, multi-touch status, conflict banner, key mapping card, and named shortcuts', () => {
+  it('renders MobileRemotePanels with only immersive & trackpad modes, conflict banner, key mapping card, and named shortcuts', () => {
     const opsHtml = renderToStaticMarkup(
       createElement(MobileRemotePanels, {
         activePanel: 'ops',
@@ -563,7 +590,7 @@ describe('v0.8.0 UI component rendering (mobile telemetry, 4 touch modes, confli
         stats: null,
         monitorIndex: 0,
         activePreset: 'balanced',
-        touchMode: 'tablet_touch',
+        touchMode: 'trackpad',
         onTouchModeChange: () => {},
         showFloatingMouse: true,
         onToggleFloatingMouse: () => {},
@@ -575,11 +602,9 @@ describe('v0.8.0 UI component rendering (mobile telemetry, 4 touch modes, confli
         onToggleInertialScroll: () => {},
         hapticFeedback: true,
         onToggleHapticFeedback: () => {},
-        hostSupportsMultiTouch: true,
-        hostMaxTouchPoints: 10,
         modeConflictNotice: {
-          message: COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
-          resolutionLabel: COPY.remote.mobileDock.modeConflictSwitchToImmersive,
+          message: COPY.remote.secondScreenModeConflictKeyMap,
+          resolutionLabel: COPY.remote.secondScreenExitAndEnableKeyMap,
           onResolve: () => {},
         },
         keyMappingEnabled: false,
@@ -614,9 +639,9 @@ describe('v0.8.0 UI component rendering (mobile telemetry, 4 touch modes, confli
     );
     expect(opsHtml).toContain('data-testid="mobile-touch-mode-immersive"');
     expect(opsHtml).toContain('data-testid="mobile-touch-mode-trackpad"');
-    expect(opsHtml).toContain('data-testid="mobile-touch-mode-direct"');
-    expect(opsHtml).toContain('data-testid="mobile-touch-mode-tablet_touch"');
-    expect(opsHtml).toContain('data-testid="mobile-multitouch-status"');
+    expect(opsHtml).not.toContain('data-testid="mobile-touch-mode-direct"');
+    expect(opsHtml).not.toContain('data-testid="mobile-touch-mode-tablet_touch"');
+    expect(opsHtml).not.toContain('data-testid="mobile-multitouch-status"');
     expect(opsHtml).toContain('data-testid="mobile-mode-conflict-banner"');
     expect(opsHtml).toContain('data-testid="mobile-mode-conflict-resolve"');
     expect(opsHtml).toContain('data-testid="mobile-keymapping-card"');
@@ -828,5 +853,101 @@ describe('v0.8.0 UI component rendering (mobile telemetry, 4 touch modes, confli
       createElement(RemoteDrawers, { ...baseDrawerProps, activeDrawer: 'shortcuts' }),
     );
     expect(shortcutsHtml).toContain('data-testid="named-shortcuts-section"');
+  });
+
+  it('resolves mobile Wi-Fi/cellular/unknown defaults and renders decoupled mobile quality controls & 4K30 clamp echo', () => {
+    const defaults = createDefaultClientSettings();
+    expect(detectMobileNetworkKind({ type: 'wifi' })).toBe('wifi');
+    expect(detectMobileNetworkKind({ type: 'cellular' })).toBe('cellular');
+    expect(detectMobileNetworkKind(undefined)).toBe('unknown');
+
+    expect(resolveDefaultStreamConfig(defaults, true, 'wifi')).toEqual(MOBILE_WIFI_DEFAULT_STREAM_CONFIG);
+    expect(resolveDefaultStreamConfig(defaults, true, 'cellular')).toEqual(MOBILE_CELLULAR_DEFAULT_STREAM_CONFIG);
+    expect(resolveDefaultStreamConfig(defaults, true, 'unknown')).toEqual({
+      quality_tier: 'hd',
+      fps: 30,
+      bitrate_kbps: 4500,
+      max_width: 1920,
+    });
+
+    // Mobile v1 default (60/3000/1280) migrates cleanly by network kind
+    const migratedWifi = migrateClientSettingsV1ToV2(
+      { defaultFps: 60, defaultBitrateKbps: 3000, defaultMaxWidth: 1280 },
+      { isMobileClient: true, mobileNetworkKind: 'wifi' },
+    );
+    expect(migratedWifi).toMatchObject({
+      streamConfigVersion: 2,
+      streamConfigCustomized: false,
+      defaultQualityTier: 'hd',
+      defaultFps: 60,
+      defaultBitrateKbps: 7300,
+      defaultMaxWidth: 1920,
+    });
+
+    const clamp4k30 = resolveClampedStreamDisplay(
+      { qualityTier: 'native', fps: 60, maxWidth: 0 },
+      { deviceMaxWidth: 3840, deviceMaxFps: 30 },
+    );
+    expect(clamp4k30.effectiveFps).toBe(30);
+    expect(clamp4k30.fpsClamped).toBe(true);
+    expect(clamp4k30.clampNotice).toBe('本机 4K 仅支持 30fps，已限制');
+
+    const opsHtml = renderToStaticMarkup(
+      createElement(MobileRemotePanels, {
+        activePanel: 'ops',
+        onClose: () => {},
+        host: sampleHost,
+        sessionState: 'connected',
+        stats: null,
+        monitorIndex: 0,
+        activePreset: 'native',
+        activeTier: 'native',
+        fps: 60,
+        bitrateKbps: 26000,
+        manualBitrateEnabled: false,
+        allowHighFps: false,
+        clampNotice: clamp4k30.clampNotice,
+        migrationNotice: COPY.remote.streamConfigUpgradeNotice30,
+        onDismissMigrationNotice: () => {},
+        touchMode: 'trackpad',
+        onTouchModeChange: () => {},
+        showFloatingMouse: true,
+        onToggleFloatingMouse: () => {},
+        audioMuted: false,
+        onAudioToggle: () => {},
+        privacyActive: false,
+        inputPrefs: createDefaultRemoteInputPreferences(),
+        onInputPrefChange: () => {},
+        onMonitorSelect: () => {},
+        onTierSelect: () => {},
+        onFpsChange: () => {},
+        onPresetSelect: () => {},
+        onRequestKeyframe: () => {},
+        onOpenDrawer: () => {},
+        onGoDevices: () => {},
+        onDisconnect: () => {},
+        stickyModifiers: new Set<string>(),
+        onToggleStickyModifier: () => {},
+        onSendShortcut: () => {},
+        onSendSas: () => {},
+        onReleaseInputs: () => {},
+        mobileTextDraft: '',
+        onMobileTextDraftChange: () => {},
+        onDirectTextSubmit: () => {},
+        onMobilePasteText: () => {},
+      }),
+    );
+
+    expect(opsHtml).toContain('data-testid="mobile-quality-summary"');
+    expect(opsHtml).toContain('原画 · 60fps · 26.0 Mbps');
+    expect(opsHtml).toContain('data-testid="preset-smooth"');
+    expect(opsHtml).toContain('data-testid="preset-hd"');
+    expect(opsHtml).toContain('data-testid="preset-qhd"');
+    expect(opsHtml).toContain('data-testid="preset-native"');
+    expect(opsHtml).toContain('data-testid="mobile-fps-slider"');
+    expect(opsHtml).toContain('自动 · 26.0 Mbps（随帧率缩放）');
+    expect(opsHtml).toContain('data-testid="mobile-clamp-notice"');
+    expect(opsHtml).toContain('本机 4K 仅支持 30fps，已限制');
+    expect(opsHtml).toContain('data-testid="mobile-migration-notice"');
   });
 });

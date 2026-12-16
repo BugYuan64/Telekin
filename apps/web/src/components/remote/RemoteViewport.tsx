@@ -17,13 +17,18 @@ import { WebCodecsRenderer } from '../../media/WebCodecsRenderer';
 import {
   MAX_CLIPBOARD_IMAGE_BASE64_BYTES,
   MAX_VIRTUAL_MONITORS,
+  QUALITY_FPS_SPEC,
+  effectiveBitrateFor,
+  getQualityTierSpec,
   getRememberedMonitorIndex,
+  inferQualityTierFromMaxWidth,
   isAgentOwnershipMode,
   loadAudioClientPrefs,
   loadGamepadPrefs,
   loadMobileControlPrefs,
   loadRemoteControlPrefs,
   loadRemoteInputPreferences,
+  parseQualityTier,
   saveAudioClientPrefs,
   saveGamepadPrefs,
   saveMobileControlPrefs,
@@ -48,6 +53,7 @@ import {
   type MouseButtonKind,
   type MouseMode,
   type PrivacyScreenMode,
+  type QualityTier,
   type RemoteControlPrefs,
   type RemoteInputPreferences,
   type SecondScreenOrientation,
@@ -89,11 +95,8 @@ import {
 } from './MobileRemoteControls';
 import {
   InertialScrollController,
-  buildNormalizedTouchPoints,
   computeAdaptivePointerDelta,
   shouldStartTapDrag,
-  validateKeyMappingToggle,
-  validateTouchModeSwitch,
   type TapDragMemory,
 } from './MobileTouchGestures';
 import { RemoteAgentTakeoverBanner } from './RemoteAgentDrawer';
@@ -103,6 +106,9 @@ import { RemoteFloatingHud } from './RemoteFloatingHud';
 import { DEFAULT_LOCAL_SHORTCUTS, matchLocalShortcut } from './RemoteShortcuts';
 import { RemoteTouchBar, type TouchMode } from './RemoteTouchBar';
 import {
+  applyFpsSelection,
+  applyManualBitrateOverride,
+  applyQualityTierSelection,
   clampPanOffset,
   computeMatchedDisplayMode,
   computeScaledVideoRect,
@@ -112,8 +118,8 @@ import {
   cursorShapeToCss,
   evaluateAdaptiveQuality,
   normalizeWheelDelta,
+  resolveClampedStreamDisplay,
   type AdaptiveQualityTarget,
-  QUALITY_PRESETS,
   type QualityPreset,
   type VideoBox,
   type ViewScaleMode,
@@ -179,7 +185,59 @@ function measureStage(stage: HTMLDivElement): VideoBox {
   };
 }
 
-/** The 22 x 26 viewport matches the CSS hotspot offsets in device-independent pixels. */
+/** 按当前视频画面高度计算移动端虚拟光标的等比像素尺寸，避免在 360–412px 矮横屏手机上显得过于巨大。 */
+export function computeMobileVirtualCursorMetrics(videoBoxHeight: number): { width: number; height: number } {
+  const height = videoBoxHeight > 0 && Number.isFinite(videoBoxHeight)
+    ? Math.max(12, Math.min(18, Math.round(videoBoxHeight * 0.036)))
+    : 14;
+  const width = Math.max(10, Math.round((height * 22) / 26));
+  return { width, height };
+}
+
+/** 计算纯 GPU 合成的虚拟光标 transform（含形态锚点偏移），避免高频修改 left/top 触发布局回流。 */
+export function computeCursorTransformStyle(
+  cursor: Point,
+  stage: { width: number; height: number },
+  videoBox: VideoBox,
+  pan: Point,
+  zoom: number,
+  shape: CursorShapeKind,
+  isMobile: boolean,
+): string {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const safePanX = Number.isFinite(pan.x) ? pan.x : 0;
+  const safePanY = Number.isFinite(pan.y) ? pan.y : 0;
+  const px = stage.width / 2 + safePanX + (videoBox.left + cursor.x * videoBox.width - stage.width / 2) * safeZoom;
+  const py = stage.height / 2 + safePanY + (videoBox.top + cursor.y * videoBox.height - stage.height / 2) * safeZoom;
+  const rx = Math.round((Number.isFinite(px) ? px : 0) * 100) / 100;
+  const ry = Math.round((Number.isFinite(py) ? py : 0) * 100) / 100;
+
+  let hotX = '-50%';
+  let hotY = '-50%';
+  if (isMobile) {
+    if (shape === 'pointer') {
+      hotX = '-31.8%';
+      hotY = '-9.6%';
+    } else if (
+      shape === 'text' ||
+      shape === 'crosshair' ||
+      shape === 'move' ||
+      shape === 'ew_resize' ||
+      shape === 'ns_resize' ||
+      shape === 'nwse_resize' ||
+      shape === 'nesw_resize'
+    ) {
+      hotX = '-50%';
+      hotY = '-50%';
+    } else {
+      hotX = '-11.4%';
+      hotY = '-9.6%';
+    }
+  }
+  return `translate3d(${rx}px, ${ry}px, 0) translate(${hotX}, ${hotY})`;
+}
+
+/** SVG viewBox 22 x 26 scales cleanly inside the computed mobile virtual cursor box. */
 function MobileVirtualCursorSvg({ shape }: { shape: CursorShapeKind }) {
   let glyph: React.ReactNode;
   switch (shape) {
@@ -207,7 +265,7 @@ function MobileVirtualCursorSvg({ shape }: { shape: CursorShapeKind }) {
       glyph = <path d="M2.5 2.5L2.5 22.8L7.6 17.8L11.2 25.2L14.4 23.6L10.8 16.3L17.9 16.3L2.5 2.5Z" />;
   }
   return (
-    <svg viewBox="0 0 22 26" width="22" height="26" fill="#d8ff2e" stroke="#111827" strokeWidth="1.8" strokeLinejoin="round">
+    <svg viewBox="0 0 22 26" width="100%" height="100%" fill="#d8ff2e" stroke="#111827" strokeWidth="1.4" strokeLinejoin="round">
       {glyph}
     </svg>
   );
@@ -223,6 +281,18 @@ interface RemoteViewportProps {
   remoteClipboardPayload?: ClipboardSyncPayload | null;
   remoteClipboardNotice: string | null;
   defaultStreamConfig: StreamConfig;
+  allowHighFps?: boolean;
+  customBitrateKbps?: number | null;
+  migrationNotice?: string | null;
+  onDismissMigrationNotice?: () => void;
+  onPersistStreamConfig?: (patch: {
+    qualityTier: QualityTier;
+    fps: number;
+    maxWidth: number;
+    bitrateKbps: number;
+    customBitrateKbps: number | null;
+    allowHighFps: boolean;
+  }) => void;
   errorMessage: string | null;
   consentState?: SessionConsentState | null;
   autoLandscape?: boolean;
@@ -325,6 +395,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   remoteClipboardPayload = null,
   remoteClipboardNotice,
   defaultStreamConfig,
+  allowHighFps,
+  customBitrateKbps = null,
+  migrationNotice = null,
+  onDismissMigrationNotice,
+  onPersistStreamConfig,
   errorMessage,
   consentState = null,
   autoLandscape,
@@ -338,6 +413,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const isMobileRemote = mobileController ?? Boolean(autoLandscape);
   const workspaceRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const cursorElRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const landscapeActiveRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -350,7 +426,16 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const touchTrackRef = useRef<TouchTrack | null>(null);
   const transformRef = useRef(INITIAL_TRANSFORM);
   const virtualCursorRef = useRef<Point>({ x: 0.5, y: 0.5 });
-  const lastDirectPointRef = useRef<Point>({ x: 0.5, y: 0.5 });
+  const stageSizeRef = useRef({ width: 0, height: 0 });
+  const videoBoxRef = useRef<VideoBox>({ left: 0, top: 0, width: 1, height: 1 });
+  const videoDimsRef = useRef<{ videoWidth: number; videoHeight: number; viewScaleMode: ViewScaleMode }>({
+    videoWidth: 1920,
+    videoHeight: 1080,
+    viewScaleMode: 'fit',
+  });
+  const remoteCursorShapeRef = useRef<CursorShapeKind>('default');
+  const pendingMoveRef = useRef<Point | null>(null);
+  const moveRafRef = useRef<number | null>(null);
   const suppressedKeysRef = useRef(new Set<string>());
   const pressedKeysRef = useRef(new Set<string>());
   const pressedMouseButtonsRef = useRef(new Set<MouseButtonKind>());
@@ -411,15 +496,18 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const macroAbortRef = useRef<AbortController | null>(null);
   const tapDragMemoryRef = useRef<TapDragMemory | null>(null);
   const tapDragActiveRef = useRef(false);
-  const multiTouchActiveRef = useRef(false);
   const wheelDispatchRef = useRef<(dx: number, dy: number) => void>(() => undefined);
   const inertialScrollRef = useRef<InertialScrollController | null>(null);
   const touchModeUserSetRef = useRef(false);
-  const [touchMode, setTouchModeState] = useState<TouchMode>(isMobileRemote ? mobilePrefs.touchMode : 'direct');
+  const [desktopVirtualCursorEnabled, setDesktopVirtualCursorEnabled] = useState(false);
+  const [touchMode, setTouchModeState] = useState<TouchMode>(isMobileRemote ? mobilePrefs.touchMode : 'trackpad');
   const setTouchMode = useCallback((next: TouchMode | ((current: TouchMode) => TouchMode)) => {
     touchModeUserSetRef.current = true;
+    if (!isMobileRemote) {
+      setDesktopVirtualCursorEnabled(true);
+    }
     setTouchModeState(next);
-  }, []);
+  }, [isMobileRemote]);
   const [rightClickMode, setRightClickMode] = useState(false);
   const [dragLocked, setDragLocked] = useState(false);
   const [stickyModifiers, setStickyModifiers] = useState<ReadonlySet<string>>(stickyModifiersRef.current);
@@ -465,9 +553,19 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const secondScreenAwaitingVirtualRef = useRef(false);
   const gamepadPollerRef = useRef<WebGamepadPoller | null>(null);
 
+  const initialTier: QualityTier =
+    parseQualityTier(defaultStreamConfig.quality_tier) ??
+    inferQualityTierFromMaxWidth(defaultStreamConfig.max_width ?? 1920);
+  const [qualityTier, setQualityTier] = useState<QualityTier>(initialTier);
   const [fps, setFps] = useState(defaultStreamConfig.fps);
   const [bitrateKbps, setBitrateKbps] = useState(defaultStreamConfig.bitrate_kbps);
-  const [maxWidth, setMaxWidth] = useState(defaultStreamConfig.max_width ?? 1920);
+  const [maxWidth, setMaxWidth] = useState(
+    defaultStreamConfig.max_width ?? getQualityTierSpec(initialTier).maxWidth,
+  );
+  const [manualBitrateEnabled, setManualBitrateEnabled] = useState(customBitrateKbps != null);
+  const [allowHighFpsState, setAllowHighFpsState] = useState(
+    Boolean(allowHighFps || defaultStreamConfig.fps > QUALITY_FPS_SPEC.max),
+  );
   const [monitorDraft, setMonitorDraft] = useState<number>();
   const [codec, setCodec] = useState<VideoCodec>(defaultStreamConfig.codec ?? WEBRTC_PROFILE.codec);
   const [chroma, setChroma] = useState<ChromaSubsampling>(defaultStreamConfig.chroma ?? WEBRTC_PROFILE.chroma);
@@ -478,10 +576,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const isGameMouse = isPointerLocked || controlPrefs.mouseMode === 'game';
   const hideLocalCursor = isGameMouse || controlPrefs.mouseMode === 'emulated' || inputPrefs.hideLocalCursor;
   const desiredEmbedCursor = isMobileRemote
-    ? (touchMode === 'direct' || touchMode === 'tablet_touch' || controlPrefs.mouseMode === 'emulated')
+    ? controlPrefs.mouseMode === 'emulated'
     : hideLocalCursor;
   const streamConfigRef = useRef<StreamConfig>({
-    fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, embed_cursor: desiredEmbedCursor,
+    quality_tier: qualityTier, fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, embed_cursor: desiredEmbedCursor,
   });
 
   const fallbackConfigRef = useRef<StreamConfig>(streamConfigRef.current);
@@ -523,7 +621,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   // 移动端相对触控 / 沉浸鼠标连接就绪时，主动将远端鼠标对齐到当前常驻虚拟光标位置。
   useEffect(() => {
-    if (!isMobileRemote || (touchMode !== 'trackpad' && touchMode !== 'immersive') || sessionState !== 'connected' || !sessionController) return;
+    if (!isMobileRemote || sessionState !== 'connected' || !sessionController) return;
     const pos = virtualCursorRef.current;
     sessionController.sendMouseMove(pos.x, pos.y);
   }, [isMobileRemote, sessionController, sessionState, touchMode]);
@@ -659,28 +757,43 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   }, [imeActive]);
 
   useEffect(() => {
+    remoteCursorShapeRef.current = 'default';
     setRemoteCursorShape('default');
     lastSyncedLockKeysRef.current = null;
     lockKeysSyncedForFocusRef.current = false;
-    sessionController?.setCursorShapeListener(setRemoteCursorShape);
+    sessionController?.setCursorShapeListener((shape) => {
+      remoteCursorShapeRef.current = shape;
+      setRemoteCursorShape(shape);
+    });
     return () => sessionController?.setCursorShapeListener(null);
   }, [sessionController]);
 
   useEffect(() => {
     if (!sessionController) return;
-    const followAgent = isMobileRemote
-      && (touchMode === 'trackpad' || touchMode === 'immersive')
-      && isAgentOwnershipMode(ownershipState?.mode);
+    const followAgent = isMobileRemote && isAgentOwnershipMode(ownershipState?.mode);
     sessionController.setCursorStateListener((state) => {
+      remoteCursorShapeRef.current = state.shape;
       setRemoteCursorShape(state.shape);
       // A delayed host position must never override a local gesture or drag.
       if (!followAgent || touchTrackRef.current || dragLockedRef.current || pressedMouseButtonsRef.current.size) return;
       const point = { x: state.x, y: state.y };
       virtualCursorRef.current = point;
+      const stage = stageSizeRef.current;
+      if (cursorElRef.current && stage.width > 0 && stage.height > 0) {
+        cursorElRef.current.style.transform = computeCursorTransformStyle(
+          point,
+          stage,
+          videoBoxRef.current,
+          transformRef.current.pan,
+          transformRef.current.zoom,
+          state.shape,
+          isMobileRemote,
+        );
+      }
       setVirtualCursor(point);
     });
     return () => sessionController.setCursorStateListener(null);
-  }, [isMobileRemote, ownershipState?.mode, sessionController, touchMode]);
+  }, [isMobileRemote, ownershipState?.mode, sessionController]);
 
   useEffect(() => {
     if (!sessionNotice) return;
@@ -719,11 +832,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   useEffect(() => {
     fallbackConfigRef.current = {
-      fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, monitor_index: monitorIndex,
+      quality_tier: qualityTier, fps, bitrate_kbps: bitrateKbps, max_width: maxWidth, monitor_index: monitorIndex,
       audio_enabled: !audioMuted, embed_cursor: desiredEmbedCursor,
       ...WEBRTC_PROFILE,
     };
-  }, [fps, bitrateKbps, maxWidth, monitorIndex, audioMuted, desiredEmbedCursor]);
+  }, [qualityTier, fps, bitrateKbps, maxWidth, monitorIndex, audioMuted, desiredEmbedCursor]);
 
   // Bind decoding and feature listeners to the session lifetime, including negotiation.
   useEffect(() => {
@@ -822,10 +935,15 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   useEffect(() => {
     const initialMonitor = defaultStreamConfig.monitor_index
       ?? getRememberedMonitorIndex(host?.host_id, host?.monitors);
-    const config = {
+    const nextTier: QualityTier =
+      parseQualityTier(defaultStreamConfig.quality_tier) ??
+      inferQualityTierFromMaxWidth(defaultStreamConfig.max_width ?? 1920);
+    const nextMaxWidth = defaultStreamConfig.max_width ?? getQualityTierSpec(nextTier).maxWidth;
+    const config: StreamConfig = {
+      quality_tier: nextTier,
       fps: defaultStreamConfig.fps,
       bitrate_kbps: defaultStreamConfig.bitrate_kbps,
-      max_width: defaultStreamConfig.max_width ?? 1920,
+      max_width: nextMaxWidth,
       monitor_index: initialMonitor,
       codec: defaultStreamConfig.codec,
       chroma: defaultStreamConfig.chroma,
@@ -833,29 +951,36 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       transport_mode: defaultStreamConfig.transport_mode,
     };
     streamConfigRef.current = config;
-    userTargetRef.current = { fps: config.fps, bitrateKbps: config.bitrate_kbps, maxWidth: config.max_width };
+    userTargetRef.current = { fps: config.fps, bitrateKbps: config.bitrate_kbps, maxWidth: nextMaxWidth };
     adaptiveSampleRef.current = null;
     resetAdaptiveQuality();
     setDegradationDismissed(false);
     setHighRttDismissed(false);
     setSessionNotice(null);
+    setQualityTier(nextTier);
     setFps(config.fps);
     setBitrateKbps(config.bitrate_kbps);
-    setMaxWidth(config.max_width);
+    setMaxWidth(nextMaxWidth);
+    setManualBitrateEnabled(customBitrateKbps != null);
+    setAllowHighFpsState(Boolean(allowHighFps || config.fps > QUALITY_FPS_SPEC.max));
     setMonitorDraft(config.monitor_index);
     setCodec(config.codec ?? WEBRTC_PROFILE.codec);
     setChroma(config.chroma ?? WEBRTC_PROFILE.chroma);
     setColorDepth(config.color_depth ?? WEBRTC_PROFILE.color_depth);
-  }, [sessionController, sessionEnded, host?.host_id, host?.monitors, defaultStreamConfig.fps,
-    defaultStreamConfig.bitrate_kbps, defaultStreamConfig.max_width, defaultStreamConfig.monitor_index,
-    defaultStreamConfig.codec, defaultStreamConfig.chroma, defaultStreamConfig.color_depth,
-    defaultStreamConfig.transport_mode, resetAdaptiveQuality]);
+  }, [sessionController, sessionEnded, host?.host_id, host?.monitors, defaultStreamConfig.quality_tier,
+    defaultStreamConfig.fps, defaultStreamConfig.bitrate_kbps, defaultStreamConfig.max_width,
+    defaultStreamConfig.monitor_index, defaultStreamConfig.codec, defaultStreamConfig.chroma,
+    defaultStreamConfig.color_depth, defaultStreamConfig.transport_mode, allowHighFps,
+    customBitrateKbps, resetAdaptiveQuality]);
   const surfaceSize = useWebCodecsCanvas ? videoSize : rtcVideoSize;
   const videoWidth = surfaceSize.width || stats?.videoWidth || 1920;
   const videoHeight = surfaceSize.height || stats?.videoHeight || 1080;
-  const activePreset = QUALITY_PRESETS.find((preset) => (
-    preset.fps === fps && preset.bitrateKbps === bitrateKbps && preset.maxWidth === maxWidth
-  ))?.id;
+  const videoBox = computeScaledVideoRect(stageSize.width, stageSize.height, videoWidth, videoHeight, viewScaleMode);
+  stageSizeRef.current = stageSize;
+  videoBoxRef.current = videoBox;
+  videoDimsRef.current = { videoWidth, videoHeight, viewScaleMode };
+  remoteCursorShapeRef.current = remoteCursorShape;
+  const activePreset = qualityTier;
 
   useEffect(() => {
     if (remoteClipboardPayload) {
@@ -917,7 +1042,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     const stage = stageRef.current;
     if (!stage) return;
     const scale = Math.max(1, Math.min(4, nextZoom));
-    const clamped = clampPanOffset(nextPan.x, nextPan.y, stage.clientWidth, stage.clientHeight, scale);
+    const width = stageSizeRef.current.width || stage.clientWidth;
+    const height = stageSizeRef.current.height || stage.clientHeight;
+    const clamped = clampPanOffset(nextPan.x, nextPan.y, width, height, scale);
     transformRef.current = { zoom: scale, pan: clamped };
     setTransform(transformRef.current);
   }, []);
@@ -929,7 +1056,17 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     const stage = stageRef.current;
     if (!stage) return;
     const syncStageSize = () => {
-      setStageSize({ width: stage.clientWidth, height: stage.clientHeight });
+      const nextStage = { width: stage.clientWidth, height: stage.clientHeight };
+      stageSizeRef.current = nextStage;
+      const dims = videoDimsRef.current;
+      videoBoxRef.current = computeScaledVideoRect(
+        nextStage.width,
+        nextStage.height,
+        dims.videoWidth,
+        dims.videoHeight,
+        dims.viewScaleMode,
+      );
+      setStageSize(nextStage);
       const current = transformRef.current;
       updateTransform(current.zoom, current.pan);
     };
@@ -942,6 +1079,51 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       window.removeEventListener('orientationchange', syncStageSize);
     };
   }, [hasStage, isMobileRemote, updateTransform]);
+
+  /** 取消尚未发送的 rAF 合并光标帧。 */
+  const cancelPendingPointerMove = useCallback(() => {
+    if (moveRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(moveRafRef.current);
+    }
+    moveRafRef.current = null;
+    pendingMoveRef.current = null;
+  }, []);
+
+  /** 在按键、点击或抬手前立即冲刷最新光标坐标，保证点击精准落在最新位置。 */
+  const flushPendingPointerMove = useCallback(() => {
+    if (moveRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    const pending = pendingMoveRef.current;
+    if (!pending) return;
+    pendingMoveRef.current = null;
+    sessionController?.sendMouseMove(pending.x, pending.y);
+  }, [sessionController]);
+
+  /** 按屏幕刷新率合并高频 touchmove 光标移动帧，减少无谓的网络发包。 */
+  const schedulePointerMove = useCallback((point: Point) => {
+    pendingMoveRef.current = point;
+    if (typeof requestAnimationFrame !== 'function') {
+      flushPendingPointerMove();
+      return;
+    }
+    if (moveRafRef.current !== null) return;
+    moveRafRef.current = requestAnimationFrame(() => {
+      moveRafRef.current = null;
+      const latest = pendingMoveRef.current;
+      if (!latest) return;
+      pendingMoveRef.current = null;
+      sessionController?.sendMouseMove(latest.x, latest.y);
+    });
+  }, [flushPendingPointerMove, sessionController]);
+
+  useEffect(() => {
+    if (sessionEnded || !sessionController) {
+      cancelPendingPointerMove();
+    }
+    return cancelPendingPointerMove;
+  }, [cancelPendingPointerMove, sessionController, sessionEnded]);
 
   /** Releases physical keys when focus leaves the stage while preserving intentional sticky holds. */
   const releasePhysicalKeys = () => {
@@ -970,16 +1152,13 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   /** Clears local sticky/drag state and releases all remotely held inputs. */
   const releaseInputs = useCallback(() => {
+    cancelPendingPointerMove();
     inertialScrollRef.current?.cancel();
     stopRunningMacro();
     if (tapDragActiveRef.current) {
       tapDragActiveRef.current = false;
       const pos = virtualCursorRef.current;
       sessionController?.sendMouseButton('left', false, pos.x, pos.y);
-    }
-    if (multiTouchActiveRef.current) {
-      multiTouchActiveRef.current = false;
-      sessionController?.sendTouchEvent('cancel', []);
     }
     if (dragLockedRef.current && !pressedMouseButtonsRef.current.has('left')) {
       sessionController?.sendMouseButton('left', false);
@@ -996,7 +1175,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     touchTrackRef.current = null;
     tapDragMemoryRef.current = null;
     lockKeysSyncedForFocusRef.current = false;
-  }, [releaseMouseButtons, sessionController, stopRunningMacro]);
+  }, [cancelPendingPointerMove, releaseMouseButtons, sessionController, stopRunningMacro]);
 
   /** Exits pointer lock only when the current workspace owns it. */
   const exitPointerLock = useCallback(() => {
@@ -1084,6 +1263,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       }
       setCssImmersive(false);
       setImeActive(false);
+      setDesktopVirtualCursorEnabled(false);
       setKeyMappingEditMode(false);
       setFloatingPcKeyboardOpen(false);
       setModeConflictNotice(null);
@@ -1173,11 +1353,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
     exitPointerLock();
     setIsPointerLocked(false);
+    if (!isMobileRemote) {
+      setDesktopVirtualCursorEnabled(false);
+    }
     setControlPrefs((current) => ({ ...current, mouseMode: nextMode }));
     if (nextMode === 'smart') {
       setInputPrefs((current) => (current.hideLocalCursor ? { ...current, hideLocalCursor: false } : current));
     }
-  }, [exitPointerLock, focusRemoteInput]);
+  }, [exitPointerLock, focusRemoteInput, isMobileRemote]);
 
   /** Requests relative mouse input and surfaces browser rejection. */
   const togglePointerLock = async () => {
@@ -1243,7 +1426,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     if (now - lastMoveSentAtRef.current < 1000 / 120) return;
     lastMoveSentAtRef.current = now;
     const point = computeCoords(e.clientX, e.clientY);
-    lastDirectPointRef.current = point;
     sessionController.sendMouseMove(point.x, point.y);
   };
 
@@ -1258,12 +1440,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     } else if (!pressedMouseButtonsRef.current.delete(button)) {
       return;
     }
+    flushPendingPointerMove();
     if (isPointerLocked) {
       sessionController.sendMouseButton(button, pressed);
       return;
     }
     const point = computeCoords(e.clientX, e.clientY);
-    lastDirectPointRef.current = point;
     sessionController.sendMouseButton(button, pressed, point.x, point.y);
   };
 
@@ -1283,6 +1465,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const handleResetInput = () => {
     releaseInputs();
     setRightClickMode(false);
+    setDesktopVirtualCursorEnabled(false);
     exitPointerLock();
     setIsPointerLocked(false);
     setControlPrefs((current) => (current.mouseMode === 'game' ? { ...current, mouseMode: 'smart' } : current));
@@ -1429,40 +1612,19 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   /** Emits a paired button press and release at a normalized touch or cursor position. */
   const sendClick = (button: MouseButtonKind, point: Point) => {
+    flushPendingPointerMove();
     sessionController?.sendMouseButton(button, true, point.x, point.y);
     sessionController?.sendMouseButton(button, false, point.x, point.y);
   };
 
-  /** 判断当前是否启用 Windows 原生多点触控直通（若主机显式不支持则安全回退为直触模式）。 */
-  const useNativeMultiTouch = touchMode === 'tablet_touch' && hostFeatureState?.supports_multi_touch !== false;
-
-  /** 执行移动端触控模式切换并校验与按键映射浮层的显式互斥规则。 */
+  /** 切换移动端触控模式（沉浸鼠标 / 相对触控）。 */
   const handleMobileTouchModeChange = useCallback((nextMode: TouchMode) => {
-    const validation = validateTouchModeSwitch(nextMode, mobilePrefs.keyMappingEnabled);
-    if (!validation.allowed) {
-      triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
-      setModeConflictNotice({
-        message: validation.message ?? COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
-        resolutionLabel: validation.resolutionLabel,
-        onResolve: () => {
-          setModeConflictNotice(null);
-          setKeyMappingEditMode(false);
-          setMobilePrefs((current) => ({ ...current, keyMappingEnabled: false, touchMode: nextMode }));
-          setTouchMode(nextMode);
-        },
-      });
-      return;
-    }
     setModeConflictNotice(null);
-    if (touchMode === 'tablet_touch' && nextMode !== 'tablet_touch' && multiTouchActiveRef.current) {
-      multiTouchActiveRef.current = false;
-      sessionController?.sendTouchEvent('cancel', []);
-    }
     setTouchMode(nextMode);
     setMobilePrefs((current) => ({ ...current, touchMode: nextMode }));
-  }, [mobilePrefs.hapticFeedback, mobilePrefs.keyMappingEnabled, sessionController, setTouchMode, touchMode]);
+  }, [setTouchMode]);
 
-  /** 切换按键映射浮层开关，并在处于平板多点触控或无线副屏模式时弹出显式互斥提示与一键切换方案。 */
+  /** 切换按键映射浮层开关，并在处于无线副屏模式时弹出显式互斥提示与一键切换方案。 */
   const handleToggleKeyMapping = useCallback((nextEnabled: boolean) => {
     if (nextEnabled && secondScreenActive) {
       triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
@@ -1484,33 +1646,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       });
       return;
     }
-    const validation = validateKeyMappingToggle(nextEnabled, touchMode);
-    if (!validation.allowed) {
-      triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
-      setModeConflictNotice({
-        message: validation.message ?? COPY.remote.mobileDock.modeConflictTabletVsKeyMap,
-        resolutionLabel: validation.resolutionLabel,
-        onResolve: () => {
-          setModeConflictNotice(null);
-          if (multiTouchActiveRef.current) {
-            multiTouchActiveRef.current = false;
-            sessionController?.sendTouchEvent('cancel', []);
-          }
-          setTouchMode('immersive');
-          setMobilePrefs((current) => ({ ...current, touchMode: 'immersive', keyMappingEnabled: true }));
-        },
-      });
-      return;
-    }
     setModeConflictNotice(null);
     if (!nextEnabled) setKeyMappingEditMode(false);
     setMobilePrefs((current) => ({ ...current, keyMappingEnabled: nextEnabled }));
-  }, [isMobileRemote, mobilePrefs.hapticFeedback, secondScreenActive, sessionController, setTouchMode, touchMode]);
+  }, [isMobileRemote, mobilePrefs.hapticFeedback, secondScreenActive, sessionController]);
 
-  /** 打开按键映射可视化拖拽编辑器（同样受平板多点触控互斥保护）。 */
+  /** 打开按键映射可视化拖拽编辑器。 */
   const handleOpenKeyMappingEditor = useCallback(() => {
-    const validation = validateKeyMappingToggle(true, touchMode);
-    if (!validation.allowed) {
+    if (secondScreenActive) {
       handleToggleKeyMapping(true);
       return;
     }
@@ -1518,7 +1661,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     setFloatingPcKeyboardOpen(false);
     setMobilePrefs((current) => ({ ...current, keyMappingEnabled: true }));
     setKeyMappingEditMode(true);
-  }, [handleToggleKeyMapping, touchMode]);
+  }, [handleToggleKeyMapping, secondScreenActive]);
 
   /** 触发命名快捷键或可中断多步宏（移动端与桌面端共用）。 */
   const handleTriggerNamedShortcut = useCallback((item: NamedRemoteShortcut) => {
@@ -1580,15 +1723,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     if (!sessionController || touches.length === 0) return;
     inertialScrollRef.current?.cancel();
 
-    if (useNativeMultiTouch) {
-      const points = buildNormalizedTouchPoints(touches, computeCoords);
-      if (points.length > 0) {
-        multiTouchActiveRef.current = true;
-        sessionController.sendTouchEvent('down', points);
-      }
-      return;
-    }
-
     const now = performance.now();
     const previous = touchTrackRef.current;
     window.clearTimeout(previous?.longPressTimer);
@@ -1604,12 +1738,12 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     };
     touchTrackRef.current = track;
 
-    const isRelativeTouchMode = touchMode === 'trackpad' || touchMode === 'immersive';
-    if (isRelativeTouchMode && track.fingerCount === 1) {
+    if (track.fingerCount === 1) {
       if (!dragLockedRef.current && shouldStartTapDrag(tapDragMemoryRef.current, point, now)) {
         tapDragMemoryRef.current = null;
         tapDragActiveRef.current = true;
         track.moved = true;
+        flushPendingPointerMove();
         const pos = virtualCursorRef.current;
         sessionController.sendMouseButton('left', true, pos.x, pos.y);
         triggerMobileHaptic('tick', mobilePrefs.hapticFeedback);
@@ -1624,21 +1758,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
           track.moved = true;
         }, longPressDelay);
       }
-      return;
-    }
-
-    if (touchMode !== 'direct' && touchMode !== 'tablet_touch') return;
-    if (track.fingerCount !== 1) return;
-    const pos = computeCoords(point.x, point.y);
-    lastDirectPointRef.current = pos;
-    sessionController.sendMouseMove(pos.x, pos.y);
-    if (!dragLockedRef.current) {
-      track.longPressTimer = window.setTimeout(() => {
-        if (touchTrackRef.current !== track || track.moved || dragLockedRef.current) return;
-        sendClick('right', pos);
-        triggerMobileHaptic('heavy', mobilePrefs.hapticFeedback);
-        track.moved = true;
-      }, 450);
     }
   };
 
@@ -1682,20 +1801,10 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     pinch.distance = distance;
   };
 
-  /** Forwards one-finger motion (with optional adaptive precision curve) or native multi-touch frames. */
+  /** Forwards one-finger motion (with optional adaptive precision curve) without React re-renders or layout reflow. */
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    const stage = stageRef.current;
     const touches = e.targetTouches.length > 0 ? e.targetTouches : e.touches;
-    if (!sessionController || !stage || !touches.length) return;
-
-    if (useNativeMultiTouch) {
-      const points = buildNormalizedTouchPoints(touches, computeCoords);
-      if (points.length > 0) {
-        multiTouchActiveRef.current = true;
-        sessionController.sendTouchMove(points);
-      }
-      return;
-    }
+    if (!sessionController || !touches.length) return;
 
     const track = touchTrackRef.current;
     if (!track || touches.length !== track.fingerCount) return;
@@ -1705,58 +1814,50 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     if (track.pinch) {
       moveTwoFingers(track, point, distance, now);
     } else {
-      const isRelativeTouchMode = touchMode === 'trackpad' || touchMode === 'immersive';
-      const moveThreshold = isRelativeTouchMode ? 4 : 8;
-      if (Math.hypot(point.x - track.start.x, point.y - track.start.y) > moveThreshold) {
+      if (Math.hypot(point.x - track.start.x, point.y - track.start.y) > 4) {
         track.moved = true;
         window.clearTimeout(track.longPressTimer);
       }
-      if (!isRelativeTouchMode) {
-        const pos = computeCoords(point.x, point.y);
-        lastDirectPointRef.current = pos;
-        sessionController.sendMouseMove(pos.x, pos.y);
-      } else {
-        const rawDx = point.x - track.last.x;
-        const rawDy = point.y - track.last.y;
-        const adjusted = computeAdaptivePointerDelta(rawDx, rawDy, dtMs, mobilePrefs.adaptivePointerCurve);
-        const box = computeScaledVideoRect(stage.clientWidth, stage.clientHeight, videoWidth, videoHeight, viewScaleMode);
-        const next = computeTrackpadCursorStep(
-          virtualCursorRef.current,
-          adjusted.dx,
-          adjusted.dy,
-          box,
-          transformRef.current.zoom,
-          inputPrefs.pointerSensitivity,
+      const rawDx = point.x - track.last.x;
+      const rawDy = point.y - track.last.y;
+      const adjusted = computeAdaptivePointerDelta(rawDx, rawDy, dtMs, mobilePrefs.adaptivePointerCurve);
+      const currentTransform = transformRef.current;
+      const next = computeTrackpadCursorStep(
+        virtualCursorRef.current,
+        adjusted.dx,
+        adjusted.dy,
+        videoBoxRef.current,
+        currentTransform.zoom,
+        inputPrefs.pointerSensitivity,
+      );
+      virtualCursorRef.current = next;
+      const stage = stageSizeRef.current;
+      if (cursorElRef.current && stage.width > 0 && stage.height > 0) {
+        cursorElRef.current.style.transform = computeCursorTransformStyle(
+          next,
+          stage,
+          videoBoxRef.current,
+          currentTransform.pan,
+          currentTransform.zoom,
+          remoteCursorShapeRef.current,
+          isMobileRemote,
         );
-        virtualCursorRef.current = next;
-        setVirtualCursor(next);
-        sessionController.sendMouseMove(next.x, next.y);
       }
+      schedulePointerMove(next);
     }
     track.last = point;
     track.lastAtMs = now;
   };
 
-  /** Completes a tap/drag/scroll or lifts multi-touch contacts cleanly without ghost fingers. */
-  const finishTouch = (e: React.TouchEvent<HTMLDivElement>, remainingFingers: number, cancelled: boolean) => {
-    if (useNativeMultiTouch && sessionController) {
-      if (cancelled) {
-        multiTouchActiveRef.current = false;
-        sessionController.sendTouchEvent('cancel', []);
-      } else {
-        const lifted = buildNormalizedTouchPoints(e.changedTouches, computeCoords);
-        sessionController.sendTouchEvent('up', lifted);
-        multiTouchActiveRef.current = remainingFingers > 0;
-      }
-      return;
-    }
-
+  /** Completes a tap, tap-drag, or inertial scroll cleanly. */
+  const finishTouch = (remainingFingers: number, cancelled: boolean) => {
     const track = touchTrackRef.current;
     if (!track) return;
     window.clearTimeout(track.longPressTimer);
     if (remainingFingers && !cancelled) return;
     touchTrackRef.current = null;
     if (cancelled) {
+      cancelPendingPointerMove();
       inertialScrollRef.current?.cancel();
       if (tapDragActiveRef.current) {
         tapDragActiveRef.current = false;
@@ -1766,6 +1867,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       if (dragLockedRef.current) releaseInputs();
       return;
     }
+    flushPendingPointerMove();
     if (tapDragActiveRef.current) {
       tapDragActiveRef.current = false;
       const pos = virtualCursorRef.current;
@@ -1777,16 +1879,15 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       return;
     }
     if (track.moved || dragLockedRef.current) return;
-    const isRelativeTouchMode = touchMode === 'trackpad' || touchMode === 'immersive';
-    const point = isRelativeTouchMode ? virtualCursorRef.current : computeCoords(track.start.x, track.start.y);
-    if (isRelativeTouchMode && track.fingerCount >= 3) {
+    const point = virtualCursorRef.current;
+    if (track.fingerCount >= 3) {
       sendClick('middle', point);
       triggerMobileHaptic('click', mobilePrefs.hapticFeedback);
       return;
     }
     const button: MouseButtonKind = track.fingerCount >= 2 || rightClickMode ? 'right' : 'left';
     sendClick(button, point);
-    if (isRelativeTouchMode && button === 'left') {
+    if (button === 'left') {
       tapDragMemoryRef.current = { lastTapAtMs: performance.now(), lastTapPoint: track.start };
       triggerMobileHaptic('tick', mobilePrefs.hapticFeedback);
     } else if (button === 'right') {
@@ -2058,13 +2159,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   /** Keeps manual quality selections as the baseline for later adaptive changes. */
   const applyManualQuality = (target: AdaptiveQualityTarget, monitor: number, profile?:
-    Pick<StreamConfig, 'codec' | 'chroma' | 'color_depth' | 'transport_mode'>) => {
+    Pick<StreamConfig, 'quality_tier' | 'codec' | 'chroma' | 'color_depth' | 'transport_mode'>) => {
     userTargetRef.current = target;
     adaptiveSampleRef.current = stats;
     resetAdaptiveQuality();
     setSessionNotice((current) => current?.message === COPY.remote.adaptiveQualityRecovered ? null : current);
     return applyStreamConfig({
       ...streamConfigRef.current,
+      quality_tier: profile?.quality_tier ?? qualityTier,
       ...profile,
       fps: target.fps, bitrate_kbps: target.bitrateKbps, max_width: target.maxWidth, monitor_index: monitor,
     });
@@ -2076,17 +2178,26 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     saveRememberedMonitorIndex(host?.host_id, monitorIndex);
     const desiredTransport: MediaTransportMode = codec !== 'h264' || chroma === 'yuv444' || colorDepth === 'bit10_hdr10'
       ? 'webcodecs_dc' : 'webrtc_rtp';
-    const target = { fps, bitrateKbps, maxWidth };
+    const appliedBitrate = manualBitrateEnabled ? bitrateKbps : effectiveBitrateFor(qualityTier, fps);
+    const target = { fps, bitrateKbps: appliedBitrate, maxWidth };
+    onPersistStreamConfig?.({
+      qualityTier,
+      fps,
+      maxWidth,
+      bitrateKbps: appliedBitrate,
+      customBitrateKbps: manualBitrateEnabled ? appliedBitrate : null,
+      allowHighFps: allowHighFpsState,
+    });
     if (desiredTransport === 'webcodecs_dc' && clientMediaCaps
       && !isProfileSupportedByClient(clientMediaCaps, codec, chroma, colorDepth)) {
       setWebCodecsFailed(true);
       setDegradationDismissed(false);
       showWebCodecsFallback();
-      applyManualQuality(target, monitorIndex, WEBRTC_PROFILE);
+      applyManualQuality(target, monitorIndex, { quality_tier: qualityTier, ...WEBRTC_PROFILE });
       return;
     }
     if (applyManualQuality(target, monitorIndex, {
-      codec, chroma, color_depth: colorDepth, transport_mode: desiredTransport,
+      quality_tier: qualityTier, codec, chroma, color_depth: colorDepth, transport_mode: desiredTransport,
     }) && desiredTransport === 'webcodecs_dc') {
       webCodecsFailedRef.current = false;
       setWebCodecsFailed(false);
@@ -2094,14 +2205,105 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     }
   };
 
-  /** Syncs the quality fields and applies the preset immediately. */
+  /** 切换画质档位：只更新分辨率上限与自动码率，绝不改动当前帧率。 */
+  const selectQualityTier = (nextTier: QualityTier) => {
+    const next = applyQualityTierSelection(
+      {
+        qualityTier,
+        fps,
+        maxWidth,
+        bitrateKbps,
+        customBitrateKbps: manualBitrateEnabled ? bitrateKbps : null,
+        allowHighFps: allowHighFpsState,
+      },
+      nextTier,
+    );
+    setQualityTier(next.qualityTier);
+    setMaxWidth(next.maxWidth);
+    setBitrateKbps(next.bitrateKbps);
+    applyManualQuality(
+      { fps: next.fps, bitrateKbps: next.bitrateKbps, maxWidth: next.maxWidth },
+      streamConfigRef.current.monitor_index ?? reportedMonitor,
+      { quality_tier: next.qualityTier },
+    );
+    onPersistStreamConfig?.(next);
+  };
+
+  /** 拖动独立帧率滑块：只更新帧率与自动码率，绝不改动画质档位与分辨率上限。 */
+  const handleFpsChange = (nextFps: number) => {
+    const next = applyFpsSelection(
+      {
+        qualityTier,
+        fps,
+        maxWidth,
+        bitrateKbps,
+        customBitrateKbps: manualBitrateEnabled ? bitrateKbps : null,
+        allowHighFps: allowHighFpsState,
+      },
+      nextFps,
+    );
+    setFps(next.fps);
+    setBitrateKbps(next.bitrateKbps);
+    applyManualQuality(
+      { fps: next.fps, bitrateKbps: next.bitrateKbps, maxWidth: next.maxWidth },
+      streamConfigRef.current.monitor_index ?? reportedMonitor,
+      { quality_tier: next.qualityTier },
+    );
+    onPersistStreamConfig?.(next);
+  };
+
+  /** 切换手动码率覆盖；关闭时立即恢复自动公式并下发。 */
+  const handleToggleManualBitrate = (enabled: boolean) => {
+    setManualBitrateEnabled(enabled);
+    const next = applyManualBitrateOverride(
+      {
+        qualityTier,
+        fps,
+        maxWidth,
+        bitrateKbps,
+        customBitrateKbps: enabled ? bitrateKbps : null,
+        allowHighFps: allowHighFpsState,
+      },
+      enabled ? bitrateKbps : null,
+    );
+    setBitrateKbps(next.bitrateKbps);
+    applyManualQuality(
+      { fps: next.fps, bitrateKbps: next.bitrateKbps, maxWidth: next.maxWidth },
+      streamConfigRef.current.monitor_index ?? reportedMonitor,
+      { quality_tier: next.qualityTier },
+    );
+    onPersistStreamConfig?.(next);
+  };
+
+  const handleRestoreAutoBitrate = () => handleToggleManualBitrate(false);
+
+  /** 切换 120fps 解锁开关；关闭且当前帧率超过 60fps 时自动回落至 60fps。 */
+  const handleToggleAllowHighFps = (enabled: boolean) => {
+    setAllowHighFpsState(enabled);
+    const nextFps = !enabled && fps > QUALITY_FPS_SPEC.max ? QUALITY_FPS_SPEC.max : fps;
+    const nextBitrate = effectiveBitrateFor(qualityTier, nextFps, manualBitrateEnabled ? bitrateKbps : null);
+    setFps(nextFps);
+    setBitrateKbps(nextBitrate);
+    if (nextFps !== fps) {
+      applyManualQuality(
+        { fps: nextFps, bitrateKbps: nextBitrate, maxWidth },
+        streamConfigRef.current.monitor_index ?? reportedMonitor,
+        { quality_tier: qualityTier },
+      );
+    }
+    onPersistStreamConfig?.({
+      qualityTier,
+      fps: nextFps,
+      maxWidth,
+      bitrateKbps: nextBitrate,
+      customBitrateKbps: manualBitrateEnabled ? nextBitrate : null,
+      allowHighFps: enabled,
+    });
+  };
+
+  /** 兼容旧回调签名：点击档位仅切换档位而不修改帧率。 */
   const selectPreset = (preset: QualityPreset) => {
-    setFps(preset.fps);
-    setBitrateKbps(preset.bitrateKbps);
-    setMaxWidth(preset.maxWidth);
-    applyManualQuality({
-      fps: preset.fps, bitrateKbps: preset.bitrateKbps, maxWidth: preset.maxWidth,
-    }, streamConfigRef.current.monitor_index ?? reportedMonitor);
+    selectQualityTier(preset.id);
   };
 
   /** Switches the monitor without implicitly submitting unrelated quality edits. */
@@ -2236,6 +2438,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   };
 
   const activeHostMonitor = host?.monitors.find((m) => m.index === monitorIndex) ?? host?.monitors[0];
+  const clampDisplay = resolveClampedStreamDisplay(
+    { qualityTier, fps, maxWidth },
+    {
+      hostMaxFps: host?.capabilities?.max_fps,
+      deviceMaxFps: clientMediaCaps?.recommendedMaxFps,
+      sourceWidth: activeHostMonitor?.width ?? (videoSize.width > 0 ? videoSize.width : undefined),
+    },
+  );
   const virtualDisplayMismatch = evaluateVirtualDisplayMismatch({
     hostWidth: activeHostMonitor?.width ?? videoSize.width,
     hostHeight: activeHostMonitor?.height ?? videoSize.height,
@@ -2359,8 +2569,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   /** Holds the left button across touch events and releases it at the last remote position. */
   const toggleDragLock = () => {
     if (!sessionController) return;
+    flushPendingPointerMove();
     const next = !dragLockedRef.current;
-    const point = touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
+    const point = virtualCursorRef.current;
     dragLockedRef.current = next;
     setDragLocked(next);
     sessionController.sendMouseButton('left', next, point.x, point.y);
@@ -2389,14 +2600,15 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   const handleMobileMouseButtonChange = useCallback((button: MouseButtonKind, pressed: boolean) => {
     if (!sessionController) return;
-    const point = touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
+    flushPendingPointerMove();
+    const point = virtualCursorRef.current;
     if (pressed) {
       pressedMouseButtonsRef.current.add(button);
     } else {
       pressedMouseButtonsRef.current.delete(button);
     }
     sessionController.sendMouseButton(button, pressed, point.x, point.y);
-  }, [sessionController, touchMode]);
+  }, [flushPendingPointerMove, sessionController]);
 
   const handleMobileScrollWheel = useCallback((deltaY: number) => {
     if (!sessionController) return;
@@ -2435,8 +2647,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
 
   // Host telemetry can report dimensions before the active surface has received a frame.
   const hasVideoFrame = !useWebCodecsCanvas && rtcVideoSize.width > 0;
-  const videoBox = computeScaledVideoRect(stageSize.width, stageSize.height, videoWidth, videoHeight, viewScaleMode);
-  const clickPoint = () => touchMode === 'direct' ? lastDirectPointRef.current : virtualCursorRef.current;
+  const clickPoint = () => virtualCursorRef.current;
   const activeFileTransferCount = fileTransfers.filter(
     (item) => item.status === 'offering' || item.status === 'transferring' || item.status === 'paused',
   ).length;
@@ -2448,20 +2659,32 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
   const canRequestBrowserPiP = !miniWindowNative && hasVideoFrame
     && typeof document !== 'undefined' && Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
 
-  const showAlwaysVisibleCursor = (touchMode === 'trackpad' || touchMode === 'immersive')
-    && !isPointerLocked
+  const showAlwaysVisibleCursor = !isPointerLocked
     && !sessionEnded
-    && !(isMobileRemote && controlPrefs.mouseMode === 'emulated');
+    && (isMobileRemote ? controlPrefs.mouseMode !== 'emulated' : desktopVirtualCursorEnabled);
   const activeKeyMappingProfile =
     keyMappingProfiles.find((item) => item.id === mobilePrefs.activeKeyMappingProfileId) ?? keyMappingProfiles[0];
+  const mobileCursorSize = computeMobileVirtualCursorMetrics(stageSize.height > 0 ? videoBox.height : 0);
+  const renderCursor = stageSize.width > 0 && stageSize.height > 0 ? virtualCursorRef.current : virtualCursor;
   const cursorStyle: React.CSSProperties = stageSize.width > 0 && stageSize.height > 0
     ? {
-        left: stageSize.width / 2 + pan.x + (videoBox.left + virtualCursor.x * videoBox.width - stageSize.width / 2) * zoom,
-        top: stageSize.height / 2 + pan.y + (videoBox.top + virtualCursor.y * videoBox.height - stageSize.height / 2) * zoom,
+        left: 0,
+        top: 0,
+        transform: computeCursorTransformStyle(
+          renderCursor,
+          stageSize,
+          videoBox,
+          pan,
+          zoom,
+          remoteCursorShape,
+          isMobileRemote,
+        ),
+        ...(isMobileRemote ? { width: `${mobileCursorSize.width}px`, height: `${mobileCursorSize.height}px` } : {}),
       }
     : {
-        left: `${virtualCursor.x * 100}%`,
-        top: `${virtualCursor.y * 100}%`,
+        left: `${renderCursor.x * 100}%`,
+        top: `${renderCursor.y * 100}%`,
+        ...(isMobileRemote ? { width: `${mobileCursorSize.width}px`, height: `${mobileCursorSize.height}px` } : {}),
       };
 
   const sharedDrawersProps = {
@@ -2493,10 +2716,21 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
     },
     quality: {
       host,
+      qualityTier,
+      onSelectQualityTier: selectQualityTier,
       fps,
       setFps,
+      onChangeFps: handleFpsChange,
       bitrateKbps,
       setBitrateKbps,
+      manualBitrateEnabled,
+      onToggleManualBitrate: handleToggleManualBitrate,
+      onRestoreAutoBitrate: handleRestoreAutoBitrate,
+      allowHighFps: allowHighFpsState,
+      onToggleAllowHighFps: handleToggleAllowHighFps,
+      clampDisplay,
+      migrationNotice,
+      onDismissMigrationNotice,
       maxWidth,
       setMaxWidth,
       monitorIndex,
@@ -2651,8 +2885,8 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       onBlur={releasePhysicalKeys}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
-      onTouchEnd={(e) => finishTouch(e, touchEndUsesTargetTouches ? e.targetTouches.length : e.touches.length, false)}
-      onTouchCancel={(e) => finishTouch(e, 0, true)}
+      onTouchEnd={(e) => finishTouch(touchEndUsesTargetTouches ? e.targetTouches.length : e.touches.length, false)}
+      onTouchCancel={() => finishTouch(0, true)}
       onDragEnter={handleStageDragEnter}
       onDragOver={handleStageDragOver}
       onDragLeave={handleStageDragLeave}
@@ -2696,6 +2930,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
       {showAlwaysVisibleCursor && (
         isMobileRemote ? (
           <div
+            ref={cursorElRef}
             className="mobile-virtual-cursor"
             style={cursorStyle}
             aria-hidden="true"
@@ -2705,7 +2940,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             <MobileVirtualCursorSvg shape={remoteCursorShape} />
           </div>
         ) : sessionState === 'connected' ? (
-          <div className="virtual-cursor" style={cursorStyle} />
+          <div ref={cursorElRef} className="virtual-cursor" style={cursorStyle} />
         ) : null
       )}
 
@@ -2805,7 +3040,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
           />
 
           <MobileMouseOverlay
-            visible={showFloatingMouse && !sessionEnded && !keyMappingEditMode && !floatingPcKeyboardOpen && touchMode !== 'tablet_touch'}
+            visible={showFloatingMouse && !sessionEnded && !keyMappingEditMode && !floatingPcKeyboardOpen}
             onMouseButtonChange={handleMobileMouseButtonChange}
             onScrollWheel={handleMobileScrollWheel}
           />
@@ -2934,6 +3169,14 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             stats={stats}
             monitorIndex={streamConfigRef.current.monitor_index ?? reportedMonitor}
             activePreset={activePreset}
+            activeTier={qualityTier}
+            fps={fps}
+            bitrateKbps={bitrateKbps}
+            manualBitrateEnabled={manualBitrateEnabled}
+            allowHighFps={allowHighFpsState}
+            clampNotice={clampDisplay.clampNotice}
+            migrationNotice={migrationNotice}
+            onDismissMigrationNotice={onDismissMigrationNotice}
             touchMode={touchMode}
             onTouchModeChange={handleMobileTouchModeChange}
             showFloatingMouse={showFloatingMouse}
@@ -2954,8 +3197,6 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             onToggleHapticFeedback={(enabled) =>
               setMobilePrefs((current) => ({ ...current, hapticFeedback: enabled }))
             }
-            hostSupportsMultiTouch={hostFeatureState?.supports_multi_touch}
-            hostMaxTouchPoints={hostFeatureState?.max_touch_points ?? 10}
             modeConflictNotice={modeConflictNotice}
             keyMappingEnabled={mobilePrefs.keyMappingEnabled}
             onToggleKeyMapping={handleToggleKeyMapping}
@@ -2980,6 +3221,9 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
             inputPrefs={inputPrefs}
             onInputPrefChange={onInputPrefChange}
             onMonitorSelect={selectMonitor}
+            onTierSelect={selectQualityTier}
+            onFpsChange={handleFpsChange}
+            onRestoreAutoBitrate={handleRestoreAutoBitrate}
             onPresetSelect={selectPreset}
             onRequestKeyframe={() => sessionController?.requestKeyframe()}
             onOpenDrawer={(drawer) => setDrawerTab(drawer)}
@@ -3175,6 +3419,11 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
           stats={stats}
           monitorIndex={streamConfigRef.current.monitor_index ?? reportedMonitor}
           activePreset={activePreset}
+          activeTier={qualityTier}
+          targetFps={fps}
+          targetBitrateKbps={bitrateKbps}
+          manualBitrateEnabled={manualBitrateEnabled}
+          clampNotice={clampDisplay.clampNotice}
           viewScaleMode={viewScaleMode}
           zoom={zoom}
           isFullscreen={isFullscreen}
@@ -3201,6 +3450,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
           onMonitorSelect={selectMonitor}
           onPrevMonitor={() => cycleMonitor(-1)}
           onNextMonitor={() => cycleMonitor(1)}
+          onTierSelect={selectQualityTier}
           onPresetSelect={selectPreset}
           onScaleModeChange={setViewScaleMode}
           onZoomChange={(nextZoom) => updateTransform(nextZoom, transformRef.current.pan)}
@@ -3386,6 +3636,22 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
         </div>
       )}
 
+      {!miniWindowActive && migrationNotice && drawerTab !== 'quality' && (
+        <div className="alert-banner" data-tone="accent" role="status" data-testid="stream-config-migration-notice">
+          <span>{migrationNotice}</span>
+          {onDismissMigrationNotice && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              data-testid="dismiss-migration-notice-btn"
+              onClick={onDismissMigrationNotice}
+            >
+              {COPY.remote.dismissNotice}
+            </button>
+          )}
+        </div>
+      )}
+
       {!miniWindowActive && sessionNotice && (
         <div className="alert-banner" data-tone={sessionNotice.tone ?? 'ok'} role="status">
           <span>{sessionNotice.message}</span>
@@ -3426,7 +3692,7 @@ export const RemoteViewport: React.FC<RemoteViewportProps> = ({
               privacyScreenActive={privacyActive}
               onPrivacyToggle={sessionState === 'connected' ? togglePrivacy : undefined}
               onSendSas={handleSendSas}
-              onTouchModeToggle={() => setTouchMode((current) => current === 'direct' ? 'trackpad' : 'direct')}
+              onTouchModeToggle={() => setTouchMode((current) => current === 'immersive' ? 'trackpad' : 'immersive')}
               onRightClickModeToggle={() => setRightClickMode((current) => !current)}
               onDragLockToggle={toggleDragLock}
               onSyncLockKeys={handleSyncLockKeys}

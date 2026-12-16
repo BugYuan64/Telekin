@@ -29,13 +29,17 @@ import {
 } from 'lucide-react';
 
 import { COPY } from '../../copy/zhCN';
-import type {
-  HostSummary,
-  MediaTransportMode,
-  MouseButtonKind,
-  RemoteInputPreferences,
-  SecondScreenOrientation,
-  TouchMode,
+import {
+  QUALITY_FPS_SPEC,
+  effectiveBitrateFor,
+  getQualityTierSpec,
+  type HostSummary,
+  type MediaTransportMode,
+  type MouseButtonKind,
+  type QualityTier,
+  type RemoteInputPreferences,
+  type SecondScreenOrientation,
+  type TouchMode,
 } from '../../protocol/messages';
 import type { ConnectionStats } from '../../rtc/remoteSession';
 import type { KeyMappingProfile } from './MobileKeyMapping';
@@ -43,15 +47,22 @@ import { DEFAULT_NAMED_SHORTCUTS, type NamedRemoteShortcut } from './MobileMacro
 import { MobilePcKeyboard } from './MobilePcKeyboard';
 import { NamedShortcutsSection } from './NamedShortcutsSection';
 import type { RemoteDrawer } from './RemoteDrawers';
-import { QUALITY_PRESETS, type QualityPreset, type QualityPresetId } from './RemoteInputMath';
+import {
+  QUALITY_PRESETS,
+  QUALITY_TIERS,
+  formatBitrateMbps,
+  resolveQualityTierId,
+  type LegacyQualityPresetId,
+  type QualityPreset,
+} from './RemoteInputMath';
 
 const DOCK_COPY = COPY.remote.mobileDock;
 
-const PRESET_LABELS: Record<QualityPresetId, string> = {
-  smooth: COPY.remote.presetSmooth,
-  balanced: COPY.remote.presetBalanced,
-  ultra: COPY.remote.presetUltra,
-  nativeHighFps: COPY.remote.presetNativeHighFps,
+const TIER_LABELS: Record<QualityTier, string> = {
+  smooth: COPY.remote.tierSmooth,
+  hd: COPY.remote.tierHd,
+  qhd: COPY.remote.tierQhd,
+  native: COPY.remote.tierNative,
 };
 
 const STICKY_MODIFIERS = [
@@ -341,21 +352,10 @@ export const MobileMouseOverlay: React.FC<MobileMouseOverlayProps> = ({
 const MOBILE_TOUCH_MODES: ReadonlyArray<{ mode: TouchMode; label: string; desc: string }> = [
   { mode: 'immersive', label: DOCK_COPY.touchModeImmersive, desc: DOCK_COPY.touchModeImmersiveDesc },
   { mode: 'trackpad', label: DOCK_COPY.touchModeRelative, desc: DOCK_COPY.touchModeRelativeDesc },
-  { mode: 'direct', label: DOCK_COPY.touchModeDirect, desc: DOCK_COPY.touchModeDirectDesc },
-  { mode: 'tablet_touch', label: DOCK_COPY.touchModeTablet, desc: DOCK_COPY.touchModeTabletDesc },
 ];
 
 function touchModeShortLabel(mode: TouchMode): string {
-  switch (mode) {
-    case 'immersive':
-      return DOCK_COPY.touchModeImmersive;
-    case 'tablet_touch':
-      return DOCK_COPY.touchModeTablet;
-    case 'direct':
-      return DOCK_COPY.touchModeDirect;
-    default:
-      return DOCK_COPY.touchModeRelative;
-  }
+  return mode === 'immersive' ? DOCK_COPY.touchModeImmersive : DOCK_COPY.touchModeRelative;
 }
 
 export interface MobileModeConflictBannerState {
@@ -515,7 +515,15 @@ export interface MobileRemotePanelsProps {
   sessionState: keyof typeof COPY.sessionState;
   stats: ConnectionStats | null;
   monitorIndex: number;
-  activePreset: QualityPresetId | undefined;
+  activePreset: QualityTier | LegacyQualityPresetId | undefined;
+  activeTier?: QualityTier;
+  fps?: number;
+  bitrateKbps?: number;
+  manualBitrateEnabled?: boolean;
+  allowHighFps?: boolean;
+  clampNotice?: string | null;
+  migrationNotice?: string | null;
+  onDismissMigrationNotice?: () => void;
   touchMode: TouchMode;
   onTouchModeChange: (mode: TouchMode) => void;
   showFloatingMouse: boolean;
@@ -548,6 +556,9 @@ export interface MobileRemotePanelsProps {
   inputPrefs: RemoteInputPreferences;
   onInputPrefChange: <K extends keyof RemoteInputPreferences>(key: K, value: RemoteInputPreferences[K]) => void;
   onMonitorSelect: (index: number) => void;
+  onTierSelect?: (tier: QualityTier) => void;
+  onFpsChange?: (fps: number) => void;
+  onRestoreAutoBitrate?: () => void;
   onPresetSelect: (preset: QualityPreset) => void;
   onRequestKeyframe: () => void;
   onOpenDrawer: (drawer: RemoteDrawer) => void;
@@ -586,6 +597,14 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   stats,
   monitorIndex,
   activePreset,
+  activeTier,
+  fps,
+  bitrateKbps,
+  manualBitrateEnabled = false,
+  allowHighFps,
+  clampNotice = null,
+  migrationNotice = null,
+  onDismissMigrationNotice,
   touchMode,
   onTouchModeChange,
   showFloatingMouse,
@@ -598,8 +617,6 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   onToggleInertialScroll,
   hapticFeedback = true,
   onToggleHapticFeedback,
-  hostSupportsMultiTouch,
-  hostMaxTouchPoints = 10,
   modeConflictNotice = null,
   keyMappingEnabled = false,
   onToggleKeyMapping,
@@ -618,6 +635,9 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   inputPrefs,
   onInputPrefChange,
   onMonitorSelect,
+  onTierSelect,
+  onFpsChange,
+  onRestoreAutoBitrate,
   onPresetSelect,
   onRequestKeyframe,
   onOpenDrawer,
@@ -660,6 +680,15 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
   if (activePanel === 'none') return null;
 
   const icePath = stats?.icePath ?? 'unknown';
+  const resolvedTier: QualityTier = resolveQualityTierId(activeTier ?? activePreset) ?? 'hd';
+  const resolvedFps = fps ?? 60;
+  const highFpsUnlocked = allowHighFps ?? resolvedFps > QUALITY_FPS_SPEC.max;
+  const fpsMin = QUALITY_FPS_SPEC.min;
+  const fpsMax = highFpsUnlocked ? QUALITY_FPS_SPEC.high_fps_max : QUALITY_FPS_SPEC.max;
+  const resolvedBitrateKbps =
+    bitrateKbps ?? effectiveBitrateFor(resolvedTier, resolvedFps);
+  const resolvedBitrateMbps = formatBitrateMbps(resolvedBitrateKbps);
+  const resolvedTierSpec = getQualityTierSpec(resolvedTier);
   const activeTouchModeMeta = MOBILE_TOUCH_MODES.find((item) => item.mode === touchMode) ?? MOBILE_TOUCH_MODES[1];
   const handleFallbackTriggerShortcut = (item: NamedRemoteShortcut) => {
     if (onTriggerNamedShortcut) {
@@ -695,9 +724,7 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
               <div className="mobile-panel-subtitle mono">
                 {COPY.sessionState[sessionState]} · {stats?.rttMs != null ? `${stats.rttMs}ms` : '--'} ·{' '}
                 {stats?.videoFps ?? 0} FPS · {COPY.icePath[icePath]}
-                {(touchMode === 'trackpad' || touchMode === 'immersive') && (
-                  <span className="mobile-cursor-badge">{COPY.remote.decoupledCursorBadge}</span>
-                )}
+                <span className="mobile-cursor-badge">{COPY.remote.decoupledCursorBadge}</span>
               </div>
             )}
           </div>
@@ -732,21 +759,6 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                   ))}
                 </div>
                 <div className="mobile-panel-hint">{activeTouchModeMeta.desc}</div>
-
-                {touchMode === 'tablet_touch' && (
-                  <div
-                    className="alert-banner mobile-panel-alert"
-                    data-tone={hostSupportsMultiTouch === false ? 'warn' : 'ok'}
-                    role="status"
-                    data-testid="mobile-multitouch-status"
-                  >
-                    <span>
-                      {hostSupportsMultiTouch === false
-                        ? DOCK_COPY.tabletMultiTouchFallback
-                        : DOCK_COPY.tabletMultiTouchSupported(hostMaxTouchPoints || 10)}
-                    </span>
-                  </div>
-                )}
 
                 {modeConflictNotice && (
                   <div
@@ -916,20 +928,92 @@ export const MobileRemotePanels: React.FC<MobileRemotePanelsProps> = ({
                 </label>
               </div>
 
-              <div className="mobile-panel-section">
-                <div className="mobile-panel-label">{COPY.remote.presetGroupAria}</div>
+              <div className="mobile-panel-section" data-testid="mobile-quality-section">
+                {migrationNotice && (
+                  <div className="alert-banner mobile-panel-alert" data-tone="accent" role="status" data-testid="mobile-migration-notice">
+                    <span>{migrationNotice}</span>
+                    {onDismissMigrationNotice && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        data-testid="mobile-dismiss-migration-notice-btn"
+                        onClick={onDismissMigrationNotice}
+                      >
+                        {COPY.remote.dismissNotice}
+                      </button>
+                    )}
+                  </div>
+                )}
+                <div className="quality-slider-header" style={{ marginBottom: 6 }}>
+                  <div className="mobile-panel-label" style={{ marginBottom: 0 }}>
+                    {COPY.remote.qualityTierGroupAria}
+                  </div>
+                  <span className="pill mono" data-testid="mobile-quality-summary">
+                    {resolvedTierSpec.label} · {resolvedFps}fps · {resolvedBitrateMbps} Mbps
+                  </span>
+                </div>
                 <div className="mobile-panel-chips">
-                  {QUALITY_PRESETS.map((preset) => (
+                  {QUALITY_TIERS.map((tier) => (
                     <button
-                      key={preset.id}
+                      key={tier.id}
                       type="button"
-                      className={`btn btn-sm${activePreset === preset.id ? ' btn-primary' : ''}`}
-                      onClick={() => onPresetSelect(preset)}
+                      className={`btn btn-sm${resolvedTier === tier.id ? ' btn-primary' : ''}`}
+                      aria-pressed={resolvedTier === tier.id}
+                      data-testid={`preset-${tier.id}`}
+                      onClick={() => {
+                        if (onTierSelect) {
+                          onTierSelect(tier.id);
+                        } else {
+                          const preset = QUALITY_PRESETS.find((p) => p.id === tier.id) ?? QUALITY_PRESETS[1];
+                          onPresetSelect(preset);
+                        }
+                      }}
                     >
-                      {PRESET_LABELS[preset.id]}
+                      {TIER_LABELS[tier.id]}
                     </button>
                   ))}
                 </div>
+                <div className="mobile-panel-hint">{resolvedTierSpec.description}</div>
+
+                <label className="input-prefs-slider" style={{ marginTop: 8 }}>
+                  <span className="field-label" style={{ marginBottom: 0 }}>
+                    {COPY.remote.fpsSliderLabel}: <span className="mono">{resolvedFps} fps</span> ({COPY.remote.fpsRangeHint(fpsMin, fpsMax)})
+                  </span>
+                  <input
+                    type="range"
+                    min={fpsMin}
+                    max={fpsMax}
+                    step={QUALITY_FPS_SPEC.step}
+                    value={Math.min(fpsMax, Math.max(fpsMin, resolvedFps))}
+                    data-testid="mobile-fps-slider"
+                    onChange={(e) => onFpsChange?.(Number(e.target.value))}
+                  />
+                </label>
+
+                <div className="quality-bitrate-summary" style={{ marginTop: 8 }} data-testid="mobile-effective-bitrate-row">
+                  <span className="mobile-panel-hint mono" style={{ marginTop: 0 }}>
+                    {manualBitrateEnabled
+                      ? COPY.remote.effectiveBitrateManual(resolvedBitrateMbps)
+                      : COPY.remote.effectiveBitrateAuto(resolvedBitrateMbps)}
+                  </span>
+                  {manualBitrateEnabled && onRestoreAutoBitrate && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      data-testid="mobile-restore-auto-bitrate-btn"
+                      onClick={onRestoreAutoBitrate}
+                    >
+                      {COPY.remote.restoreAutoBitrate}
+                    </button>
+                  )}
+                </div>
+
+                {clampNotice && (
+                  <div className="alert-banner mobile-panel-alert" data-tone="warn" role="status" data-testid="mobile-clamp-notice" style={{ marginTop: 8 }}>
+                    <span>{clampNotice}</span>
+                  </div>
+                )}
+
                 {host && host.monitors.length > 1 && (
                   <div className="mobile-panel-chips" style={{ marginTop: 8 }}>
                     {host.monitors.map((monitor) => (

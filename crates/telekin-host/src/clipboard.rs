@@ -538,6 +538,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
 #[derive(Clone)]
 pub struct ClipboardBridge {
     enabled: bool,
+    io_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<ClipboardSyncState>>,
 }
 
@@ -572,6 +573,7 @@ impl ClipboardBridge {
             .map(|p| hash_clipboard_text(&p.text));
         Self {
             enabled,
+            io_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(ClipboardSyncState {
                 last_hash: initial_hash,
                 last_text_hash: initial_text_hash,
@@ -594,6 +596,10 @@ impl ClipboardBridge {
             image_png_base64: None,
         };
         let incoming_payload_hash = hash_clipboard_payload(&plain_payload);
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|_| "剪贴板 I/O 锁异常".to_string())?;
         {
             let guard = self.state.lock().map_err(|_| "剪贴板状态锁异常".to_string())?;
             if guard.last_text_hash.as_deref() == Some(incoming_text_hash.as_str())
@@ -615,6 +621,19 @@ impl ClipboardBridge {
     /// 原子写入远端富剪贴板载荷（纯文本 / HTML / PNG + CF_DIB）并更新摘要与系统序号。
     /// 禁用、空载荷、任一字段超限或与最近摘要相同时返回 `Ok(false)`，写入成功返回 `Ok(true)`。
     pub fn apply_remote_payload(&self, payload: &ClipboardPayload) -> Result<bool, String> {
+        self.apply_remote_payload_if(payload, || true)
+    }
+
+    /// 在持有剪贴板 I/O 串行锁时先原子校验 `allow()`，通过后再写入远端富剪贴板载荷并更新摘要与系统序号。
+    /// 用于在写入系统剪贴板前即时校验人工控制权，消除检查与写入之间的竞态窗口。
+    pub fn apply_remote_payload_if<F>(
+        &self,
+        payload: &ClipboardPayload,
+        allow: F,
+    ) -> Result<bool, String>
+    where
+        F: FnOnce() -> bool,
+    {
         if !self.enabled {
             return Ok(false);
         }
@@ -634,6 +653,13 @@ impl ClipboardBridge {
         }
 
         let incoming_hash = hash_clipboard_payload(&normalized);
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|_| "剪贴板 I/O 锁异常".to_string())?;
+        if !allow() {
+            return Ok(false);
+        }
         {
             let guard = self.state.lock().map_err(|_| "剪贴板状态锁异常".to_string())?;
             if guard.last_hash.as_deref() == Some(incoming_hash.as_str()) {
@@ -657,6 +683,7 @@ impl ClipboardBridge {
         if !self.enabled {
             return None;
         }
+        let _io = self.io_lock.lock().ok()?;
         let current_seq = platform::sequence_number();
         {
             let guard = self.state.lock().ok()?;
@@ -698,6 +725,7 @@ impl ClipboardBridge {
         if !self.enabled {
             return None;
         }
+        let _io = self.io_lock.lock().ok()?;
         let current_seq = platform::sequence_number();
         {
             let guard = self.state.lock().ok()?;
@@ -1337,7 +1365,155 @@ mod tests {
         };
         assert!(!bridge.apply_remote_text("hello").unwrap());
         assert!(!bridge.apply_remote_payload(&payload).unwrap());
+        assert!(
+            !bridge
+                .apply_remote_payload_if(&payload, || panic!("disabled bridge must not invoke gate"))
+                .unwrap()
+        );
         assert_eq!(bridge.poll_local_change(), None);
         assert_eq!(bridge.poll_local_payload_change(), None);
+    }
+
+    #[test]
+    fn apply_remote_payload_if_respects_gate_and_deduplicates_without_touching_os() {
+        let payload = ClipboardPayload {
+            text: "gated-payload".into(),
+            html: Some("<p>gated</p>".into()),
+            image_png_base64: None,
+        };
+        let existing_hash = hash_clipboard_payload(&payload);
+        let bridge = ClipboardBridge {
+            enabled: true,
+            io_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(ClipboardSyncState {
+                last_hash: Some("initial-hash".into()),
+                last_text_hash: None,
+                last_seq_num: 42,
+                outbound_seq: 0,
+            })),
+        };
+
+        // 门控返回 false 时不得修改状态，也不应写入系统剪贴板。
+        let mut gate_called = false;
+        let applied = bridge
+            .apply_remote_payload_if(&payload, || {
+                gate_called = true;
+                false
+            })
+            .unwrap();
+        assert!(gate_called);
+        assert!(!applied);
+        {
+            let guard = bridge.state.lock().unwrap();
+            assert_eq!(guard.last_hash.as_deref(), Some("initial-hash"));
+            assert_eq!(guard.last_seq_num, 42);
+        }
+
+        // 命中既有摘要时在通过门控后短路返回 Ok(false)，避免重复写入系统剪贴板。
+        bridge.state.lock().unwrap().last_hash = Some(existing_hash);
+        let mut dedup_gate_called = false;
+        let deduped = bridge
+            .apply_remote_payload_if(&payload, || {
+                dedup_gate_called = true;
+                true
+            })
+            .unwrap();
+        assert!(dedup_gate_called);
+        assert!(!deduped);
+    }
+
+    #[test]
+    fn clipboard_bridge_serializes_concurrent_io_under_io_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let payload = ClipboardPayload {
+            text: "serialized-check".into(),
+            html: None,
+            image_png_base64: None,
+        };
+        let bridge = ClipboardBridge {
+            enabled: true,
+            io_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(ClipboardSyncState {
+                last_hash: None,
+                last_text_hash: None,
+                last_seq_num: platform::sequence_number(),
+                outbound_seq: 0,
+            })),
+        };
+
+        let active_in_io = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let second_entered = Arc::new(AtomicBool::new(false));
+        let (first_entered_tx, first_entered_rx) = mpsc::channel();
+        let (release_first_tx, release_first_rx) = mpsc::channel();
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let (poll_done_tx, poll_done_rx) = mpsc::channel();
+
+        let b1 = bridge.clone();
+        let p1 = payload.clone();
+        let active1 = Arc::clone(&active_in_io);
+        let max1 = Arc::clone(&max_concurrent);
+        let t1 = std::thread::spawn(move || {
+            b1.apply_remote_payload_if(&p1, || {
+                let current = active1.fetch_add(1, Ordering::SeqCst) + 1;
+                max1.fetch_max(current, Ordering::SeqCst);
+                first_entered_tx.send(()).unwrap();
+                release_first_rx.recv().unwrap();
+                active1.fetch_sub(1, Ordering::SeqCst);
+                false
+            })
+        });
+
+        first_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first writer should enter io_lock");
+        // 门控回调执行期间 io_lock 必须处于被占用状态。
+        assert!(bridge.io_lock.try_lock().is_err());
+
+        let b2 = bridge.clone();
+        let p2 = payload.clone();
+        let active2 = Arc::clone(&active_in_io);
+        let max2 = Arc::clone(&max_concurrent);
+        let second_flag = Arc::clone(&second_entered);
+        let t2 = std::thread::spawn(move || {
+            let res = b2.apply_remote_payload_if(&p2, || {
+                let current = active2.fetch_add(1, Ordering::SeqCst) + 1;
+                max2.fetch_max(current, Ordering::SeqCst);
+                second_flag.store(true, Ordering::SeqCst);
+                active2.fetch_sub(1, Ordering::SeqCst);
+                false
+            });
+            second_done_tx.send(()).unwrap();
+            res
+        });
+
+        let b3 = bridge.clone();
+        let t3 = std::thread::spawn(move || {
+            let res = b3.poll_local_payload_change();
+            poll_done_tx.send(()).unwrap();
+            res
+        });
+
+        // 在第一个任务释放 io_lock 之前，后续写任务和本地轮询均必须阻塞等待。
+        assert!(second_done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(poll_done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert!(!second_entered.load(Ordering::SeqCst));
+
+        release_first_tx.send(()).unwrap();
+        assert!(!t1.join().unwrap().unwrap());
+        assert!(!t2.join().unwrap().unwrap());
+        let _ = t3.join().unwrap();
+        second_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second writer should finish after io_lock released");
+        poll_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("local poll should finish after io_lock released");
+
+        assert!(second_entered.load(Ordering::SeqCst));
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

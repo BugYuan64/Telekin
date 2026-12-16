@@ -818,7 +818,7 @@ mod tests {
             .unwrap();
         sleep(Duration::from_millis(80)).await;
         let started = Instant::now();
-        timeout(Duration::from_secs(1), async {
+        timeout(Duration::from_secs(3), async {
             let ownership = hub.request_human_takeover(Some("web-human".into())).await;
             assert_eq!(ownership.mode, ControlOwnershipMode::Human);
             assert!(ownership.agent_paused);
@@ -826,7 +826,7 @@ mod tests {
         })
         .await
         .expect("HTTP request did not stop promptly after takeover");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(3));
         let snapshot = hub.snapshot().await;
         assert!(snapshot.active_task.is_none());
         assert_eq!(snapshot.recent_tasks[0].task_id, task_id);

@@ -51,6 +51,35 @@ jobs:
           npm ci
           npm run test
 
+      - name: Run Rust workspace unit & integration tests (3x host/ffi flake guard + ffmpeg loopback)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+          ffmpeg -version | Select-Object -First 1
+
+          cargo test --workspace --exclude telekin-core --exclude telekin-host --exclude telekin-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          for ($i = 1; $i -le 3; $i++) {
+            Write-Host "=== telekin-host --lib run $i/3 ==="
+            cargo test -p telekin-host --lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          cargo test -p telekin-core --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cargo test -p telekin-core --test host_loopback
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          for ($i = 1; $i -le 3; $i++) {
+            Write-Host "=== telekin-ffi run $i/3 ==="
+            cargo test -p telekin-ffi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Build Tauri Windows installers (NSIS & MSI)
         working-directory: apps/web
         shell: pwsh
@@ -84,7 +113,7 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    name: Build Android App (Universal APK)
+    name: Build Android App (Native Compose + Rust Universal APK)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -99,13 +128,6 @@ jobs:
             TAG="${{ github.ref_name }}"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -124,7 +146,10 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          NDK_DIR=$(ls -1d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ ! -d "$SDK/platforms/android-36" ]; then
+            yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" >/dev/null
+          fi
+          NDK_DIR=$(ls -1d "$SDK"/ndk/27.* 2>/dev/null | sort -V | tail -n 1 || true)
           if [ -z "$NDK_DIR" ]; then
             yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
             NDK_DIR="$SDK/ndk/27.2.12479018"
@@ -135,198 +160,57 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: 'apps/web/src-tauri -> target'
 
-      - name: Install frontend dependencies
-        working-directory: apps/web
-        run: npm ci
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
 
-      - name: Initialize Tauri Android project & configure WebRTC/LAN permissions
-        working-directory: apps/web
+      - name: Install cargo-ndk
         run: |
-          npx tauri android init --ci --skip-targets-install
-          npx tauri icon src-tauri/icons/icon.png
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-          android_main = Path("src-tauri/gen/android/app/src/main")
-          manifest = android_main / "AndroidManifest.xml"
-          text = manifest.read_text(encoding="utf-8")
-          perms = [
-              "android.permission.INTERNET",
-              "android.permission.ACCESS_NETWORK_STATE",
-              "android.permission.WAKE_LOCK",
-              "android.permission.MODIFY_AUDIO_SETTINGS",
-          ]
-          for perm in perms:
-              tag = f'<uses-permission android:name="{perm}" />'
-              if perm not in text:
-                  text = text.replace("<application", f"    {tag}\n    <application", 1)
-          text, replacements = re.subn(
-              r'android:usesCleartextTraffic="[^"]*"',
-              'android:usesCleartextTraffic="true"',
-              text,
-          )
-          if replacements == 0:
-              text = text.replace(
-                  "<application",
-                  '<application\n        android:usesCleartextTraffic="true"',
-                  1,
-              )
-          required_changes = (
-              "orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
-          ).split("|")
-          config_pattern = r'android:configChanges="([^"]*)"'
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --locked
+          fi
 
-          def update_config_changes(match):
-              activity = match[0]
-              config = re.search(config_pattern, activity)
-              values = config[1].split("|") if config else []
-              changes = "|".join(dict.fromkeys(filter(None, [*values, *required_changes])))
-              attribute = f'android:configChanges="{changes}"'
-              if config:
-                  return re.sub(config_pattern, attribute, activity)
-              return activity.replace("<activity", f"<activity {attribute}", 1)
+      - name: Run Rust controller core & FFI unit tests (3x FFI flake guard)
+        run: |
+          set -euo pipefail
+          cargo test -p telekin-protocol
+          cargo test -p telekin-core --lib
+          for i in 1 2 3; do
+            echo "=== telekin-ffi run $i/3 ==="
+            cargo test -p telekin-ffi
+          done
 
-          text, activity_count = re.subn(
-              r'<activity(?=\s)[^>]*\bandroid:name="(?:[^"<>]*\.)?MainActivity"[^>]*>',
-              update_config_changes,
-              text,
-          )
-          if activity_count != 1:
-              raise SystemExit(f"Expected one manifest entry for MainActivity, found {activity_count}")
-          manifest.write_text(text, encoding="utf-8")
-          print("Patched AndroidManifest.xml cleanly")
+      - name: Cross-compile libtelekin_core.so (arm64-v8a + armeabi-v7a, API 29+)
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 \
+            -o apps/android/app/src/main/jniLibs \
+            build --release -p telekin-ffi
+          ls -lh apps/android/app/src/main/jniLibs/*/*.so
 
-          activities = list((android_main / "java").rglob("MainActivity.kt"))
-          if len(activities) != 1:
-              raise SystemExit(f"Expected one generated MainActivity.kt, found {len(activities)}")
-          main_activity = activities[0]
-          kotlin = main_activity.read_text(encoding="utf-8")
-          if "class TelekinAndroidBridge" not in kotlin:
-              imports = (
-                  "android.content.Context",
-                  "android.content.pm.ActivityInfo",
-                  "android.content.pm.PackageManager",
-                  "android.media.AudioManager",
-                  "android.os.Build",
-                  "android.view.HapticFeedbackConstants",
-                  "android.view.WindowManager",
-                  "android.webkit.JavascriptInterface",
-                  "android.webkit.WebView",
-                  "androidx.core.view.WindowCompat",
-                  "androidx.core.view.WindowInsetsCompat",
-                  "androidx.core.view.WindowInsetsControllerCompat",
-              )
-              package_line = re.search(r"^package [^\n]+$", kotlin, re.MULTILINE)
-              if not package_line:
-                  raise SystemExit(f"Missing package declaration in {main_activity}")
-              existing_imports = set(re.findall(r"^import (\S+)$", kotlin, re.MULTILINE))
-              added_imports = "\n".join(f"import {name}" for name in imports if name not in existing_imports)
-              if added_imports:
-                  offset = package_line.end()
-                  kotlin = kotlin[:offset] + "\n\n" + added_imports + kotlin[offset:]
+      - name: Verify UniFFI Kotlin bindings match compiled Rust library
+        run: |
+          set -euo pipefail
+          cargo build -p telekin-ffi --lib
+          rm -rf /tmp/uniffi-verify
+          mkdir -p /tmp/uniffi-verify
+          cargo run -p telekin-ffi --bin uniffi-bindgen -- generate \
+            --library target/debug/libtelekin_core.so \
+            --language kotlin \
+            --out-dir /tmp/uniffi-verify \
+            --no-format
+          diff -u --strip-trailing-cr \
+            apps/android/app/src/main/java/uniffi/telekin_core/telekin_core.kt \
+            /tmp/uniffi-verify/uniffi/telekin_core/telekin_core.kt
 
-              activity_class = re.search(r"\bclass MainActivity\s*:\s*TauriActivity\(\)\s*(\{)?", kotlin)
-              if not activity_class or "override fun onWebViewCreate" in kotlin:
-                  raise SystemExit(f"Unexpected MainActivity template in {main_activity}")
-              bridge = r"""
-              override fun onWebViewCreate(webView: WebView) {
-                  super.onWebViewCreate(webView)
-                  webView.settings.mediaPlaybackRequiresUserGesture = false
-                  webView.settings.domStorageEnabled = true
-                  webView.addJavascriptInterface(TelekinAndroidBridge(this), "TelekinAndroid")
-              }
-
-              private class TelekinAndroidBridge(private val activity: MainActivity) {
-                  @JavascriptInterface
-                  fun getDeviceName(): String {
-                      val manufacturer = Build.MANUFACTURER.trim()
-                      val model = Build.MODEL.trim()
-                      return if (model.startsWith(manufacturer, ignoreCase = true)) {
-                          model
-                      } else {
-                          "$manufacturer $model".trim()
-                      }
-                  }
-
-                  @JavascriptInterface
-                  fun getDeviceTierInfo(): String {
-                      val sw = activity.resources.configuration.smallestScreenWidthDp
-                      val isTablet = sw >= 600
-                      val pm = activity.packageManager
-                      val maxTouch = when {
-                          pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN_MULTITOUCH_JAZZHAND) -> 10
-                          pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN_MULTITOUCH_DISTINCT) -> 5
-                          else -> 2
-                      }
-                      return "{\"sdkInt\":${Build.VERSION.SDK_INT},\"isTablet\":$isTablet,\"maxTouchPoints\":$maxTouch}"
-                  }
-
-                  @JavascriptInterface
-                  fun performHapticFeedback(kind: String) {
-                      activity.runOnUiThread {
-                          val constant = when (kind) {
-                              "heavy" -> HapticFeedbackConstants.LONG_PRESS
-                              "tick" -> HapticFeedbackConstants.CLOCK_TICK
-                              else -> HapticFeedbackConstants.KEYBOARD_TAP
-                          }
-                          activity.window.decorView.performHapticFeedback(constant)
-                      }
-                  }
-
-                  @JavascriptInterface
-                  fun setAudioCommunicationMode(voiceAec: Boolean) {
-                      activity.runOnUiThread {
-                          val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                          audioManager?.mode = if (voiceAec) {
-                              AudioManager.MODE_IN_COMMUNICATION
-                          } else {
-                              AudioManager.MODE_NORMAL
-                          }
-                      }
-                  }
-
-                  @JavascriptInterface
-                  fun setScreenOrientation(mode: String) {
-                      activity.runOnUiThread {
-                          val window = activity.window
-                          val controller = WindowCompat.getInsetsController(window, window.decorView)
-                          activity.requestedOrientation = when (mode) {
-                              "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                              "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                              else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                          }
-                          if (mode == "landscape" || mode == "portrait") {
-                              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                              controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                              controller.hide(WindowInsetsCompat.Type.systemBars())
-                          } else {
-                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                              controller.show(WindowInsetsCompat.Type.systemBars())
-                          }
-                      }
-                  }
-              }
-          """
-              offset = activity_class.end()
-              if activity_class[1]:
-                  kotlin = kotlin[:offset] + bridge + kotlin[offset:]
-              else:
-                  kotlin = kotlin[:offset].rstrip() + " {" + bridge + "}\n" + kotlin[offset:]
-              main_activity.write_text(kotlin, encoding="utf-8")
-          print(f"Patched Android WebView and device bridge in {main_activity}")
-          PY
-
-      - name: Build Android universal APK (arm64 + armv7)
-        working-directory: apps/web
+      - name: Test and build Android native release APK
+        working-directory: apps/android
         env:
-          VITE_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
+          TELEKIN_DEFAULT_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
         run: |
-          npx tauri android build --apk --ci --target aarch64 --target armv7
+          chmod +x ./gradlew
+          ./gradlew :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleRelease --no-daemon
 
-      - name: Align and sign Android APK for direct installation
+      - name: Align and sign Android APK for direct installation (fail-closed)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -334,17 +218,20 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+            echo "ERROR: Android release signing secrets are required (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and optionally ANDROID_KEY_PASSWORD)." >&2
+            echo "Refusing to generate an ephemeral self-signed keystore because doing so breaks in-place APK upgrades." >&2
+            exit 1
+          fi
+
           TAG="${{ steps.meta.outputs.tag }}"
           OUT_DIR="release-assets/android"
           mkdir -p "$OUT_DIR"
 
-          RAW_APK=$(find apps/web/src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*release*.apk" | head -n 1 || true)
-          if [ -z "$RAW_APK" ]; then
-            RAW_APK=$(find apps/web/src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" | head -n 1 || true)
-          fi
+          RAW_APK=$(find apps/android/app/build/outputs/apk/release -type f -name "*.apk" | head -n 1 || true)
           if [ -z "$RAW_APK" ]; then
             echo "ERROR: No built release APK found"
-            find apps/web/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            find apps/android/app/build/outputs/apk -type f || true
             exit 1
           fi
           echo "Found raw APK: $RAW_APK"
@@ -358,26 +245,10 @@ jobs:
           "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
 
           KEYSTORE_PATH="/tmp/telekin-release.keystore"
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
-            KEY_ALIAS="${ANDROID_KEY_ALIAS:-telekin}"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
-          else
-            KS_PASS="telekin-ci-release-key"
-            KEY_ALIAS="telekin"
-            KEY_PASS="$KS_PASS"
-            keytool -genkeypair -v \
-              -keystore "$KEYSTORE_PATH" \
-              -storetype PKCS12 \
-              -alias "$KEY_ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$KS_PASS" \
-              -keypass "$KEY_PASS" \
-              -dname "CN=Telekin,OU=Release,O=Telekin,L=Global,S=Global,C=CN"
-          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+          KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
 
           "$APKSIGNER" sign \
             --ks "$KEYSTORE_PATH" \
@@ -447,12 +318,12 @@ jobs:
           | --- | --- | --- |
           | **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [下载 ${WIN_EXE}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_EXE}) |
           | **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
-          | **Android (ARM64 + ARMv7)** | 手机远程控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
+          | **Android (ARM64 + ARMv7)** | 原生 Jetpack Compose + Rust 内核控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### 使用说明
           - **账号与连接**。客户端内置信令服务器，登录后可在「连接与外观」设置中自定义地址。注册账号时需输入通过邮箱收到的 6 位验证码。
           - **Windows 控/被控一体客户端**。安装 FFmpeg 后，启动客户端并登录即可自动上线，允许同账号的其他设备远程控制本机。关闭窗口可最小化到系统托盘。
-          - **Android 控制端**。安装 APK 并登录同一邮箱，选择在线电脑即可自动横屏远控，支持直触和触控板操作。
+          - **Android 原生控制端**。安装 APK 并登录同一邮箱，选择在线电脑即可自动横屏低延迟硬解远控，支持沉浸鼠标与相对触控操作。
 
           ### 校验摘要（SHA-256）
           \`\`\`text
