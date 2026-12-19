@@ -67,8 +67,8 @@ android {
         applicationId = "com.bugyuan64.telekin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1000
-        versionName = "0.10.0"
+        versionCode = 1100
+        versionName = "0.11.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SIGNALING_WS_URL", "\"$telekinDefaultSignalingUrl\"")

@@ -1,5 +1,7 @@
 # Telekin Windows 被控端配置模板（二维码配对，无账号）
 # 复制为 host.local.toml 并替换占位符（*.local.toml 已在 .gitignore 排除）
+# 说明：桌面端 UI 已固定信令服务器并内置裁剪版 FFmpeg，不在界面暴露本模板中的服务器/编码器/FFmpeg 等高级项；
+#       本模板保留给 telekin-host CLI、Windows 服务或开发调试使用。
 
 # 信令服务 WebSocket 地址（公网部署使用 wss://<SIGNALING_HOST>/ws）
 signaling_url = "wss://<SIGNALING_HOST>/ws"

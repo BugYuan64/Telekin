@@ -1,10 +1,10 @@
 //! Telekin Windows 极简被控端 Tauri 壳。
 //!
 //! 仅提供：
-//! - 二维码展示与倒计时、连接/被控状态；
+//! - 暖白极简主界面：设备状态、允许远程连接开关与「绑定设备」二维码绑定码弹窗；
 //! - 配对弹窗确认（允许本次 / 始终信任 / 拒绝）；
-//! - 启动/停止被控服务、刷新二维码、移除已绑定手机；
-//! - 基础采集设置。
+//! - 齿轮设置抽屉：已绑定手机管理、Windows 服务/Agent IPC 与高级文件目录；
+//! - 固定内置信令服务器与内置裁剪 FFmpeg，普通用户无需修改服务器、编码器或工具路径。
 //! 所有网络、配对、媒体与输入逻辑都在 Rust 内核 `telekin-host` 中，无网页控制端。
 
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use telekin_host::capture::enumerate_monitors;
-use telekin_host::config::{EncoderPreference, HostConfig, MAX_STREAM_BITRATE_KBPS, MAX_STREAM_FPS};
+use telekin_host::config::{DEFAULT_SIGNALING_URL, EncoderPreference, HostConfig};
 use telekin_host::encoder::probe_encoder;
 use telekin_host::identity::TrustedControllerStore;
 use telekin_host::signaling::{
@@ -27,42 +27,22 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 mod system_bridge;
 
+/// 桌面端仅持久化用户真正需要的选项：是否允许远程连接、Agent IPC 开关与高级文件目录。
+/// 信令服务器、显示名、编码器、FFmpeg 路径和画质参数均固定/自动处理，不再暴露给用户。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct HostSettings {
-    signaling_url: String,
-    display_name: String,
-    fps: u32,
-    bitrate_kbps: u32,
-    max_width: u32,
-    monitor_index: u32,
-    encoder: String,
-    audio_enabled: bool,
-    clipboard_enabled: bool,
-    ffmpeg_path: String,
-    file_receive_dir: String,
-    pair_ttl_secs: u64,
-    test_pattern: bool,
+    allow_remote: bool,
     ipc_enabled: bool,
+    file_receive_dir: String,
 }
 
 impl Default for HostSettings {
     fn default() -> Self {
         Self {
-            signaling_url: telekin_host::config::DEFAULT_SIGNALING_URL.to_string(),
-            display_name: telekin_host::config::default_display_name(),
-            fps: 30,
-            bitrate_kbps: 4000,
-            max_width: 1920,
-            monitor_index: 0,
-            encoder: "auto".to_string(),
-            audio_enabled: true,
-            clipboard_enabled: true,
-            ffmpeg_path: "ffmpeg".to_string(),
-            file_receive_dir: String::new(),
-            pair_ttl_secs: 180,
-            test_pattern: false,
+            allow_remote: true,
             ipc_enabled: true,
+            file_receive_dir: String::new(),
         }
     }
 }
@@ -90,24 +70,11 @@ fn save_settings_file(settings: &HostSettings) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_encoder(raw: &str) -> Result<EncoderPreference, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => Ok(EncoderPreference::Auto),
-        "amf" => Ok(EncoderPreference::Amf),
-        "nvenc" => Ok(EncoderPreference::Nvenc),
-        "qsv" => Ok(EncoderPreference::Qsv),
-        "mf" => Ok(EncoderPreference::Mf),
-        "x264" | "libx264" => Ok(EncoderPreference::X264),
-        other => Err(format!("不支持的编码器偏好: {other}")),
-    }
-}
-
 fn build_config(settings: &HostSettings) -> Result<HostConfig, String> {
-    let signaling_url = settings.signaling_url.trim().to_string();
+    // 桌面端固定使用内置信令服务器与自动探测参数，避免普通用户误改导致无法连接。
+    let signaling_url = DEFAULT_SIGNALING_URL.to_string();
     validate_signaling_url(&signaling_url)
-        .map_err(|_| "信令地址必须为 wss://（本地开发允许 ws://127.0.0.1）".to_string())?;
-    let encoder = parse_encoder(&settings.encoder)?;
-    let display_name = settings.display_name.trim();
+        .map_err(|_| "内置信令地址无效".to_string())?;
     Ok(HostConfig {
         signaling_url,
         email: None,
@@ -116,25 +83,17 @@ fn build_config(settings: &HostSettings) -> Result<HostConfig, String> {
         access_token: None,
         token_file: telekin_host::config::state_dir().join("host-session.json"),
         host_id: telekin_host::config::default_host_id_for_machine(),
-        display_name: if display_name.is_empty() {
-            telekin_host::config::default_display_name()
-        } else {
-            display_name.to_string()
-        },
-        fps: settings.fps.clamp(5, MAX_STREAM_FPS),
-        bitrate_kbps: settings.bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS),
-        max_width: settings.max_width,
-        monitor_index: settings.monitor_index,
-        encoder,
-        audio_enabled: settings.audio_enabled,
-        clipboard_enabled: settings.clipboard_enabled,
+        display_name: telekin_host::config::default_display_name(),
+        fps: 30,
+        bitrate_kbps: 4000,
+        max_width: 1920,
+        monitor_index: 0,
+        encoder: EncoderPreference::Auto,
+        audio_enabled: true,
+        clipboard_enabled: true,
         disable_input: false,
-        test_pattern: settings.test_pattern,
-        ffmpeg_path: if settings.ffmpeg_path.trim().is_empty() {
-            "ffmpeg".to_string()
-        } else {
-            settings.ffmpeg_path.trim().to_string()
-        },
+        test_pattern: false,
+        ffmpeg_path: "ffmpeg".to_string(),
         ipc_pipe: DEFAULT_WINDOWS_IPC_PIPE.to_string(),
         disable_ipc: !settings.ipc_enabled,
         require_consent: false,
@@ -149,7 +108,7 @@ fn build_config(settings: &HostSettings) -> Result<HostConfig, String> {
         disabled_encoders: Vec::new(),
         disabled_codecs: Vec::new(),
         audio_device_id: None,
-        pair_ttl_secs: settings.pair_ttl_secs.clamp(30, 900),
+        pair_ttl_secs: 180,
     })
 }
 
@@ -171,13 +130,13 @@ struct HostStatusSnapshot {
 }
 
 impl HostStatusSnapshot {
-    fn initial(settings: &HostSettings, monitor_count: usize) -> Self {
+    fn initial(monitor_count: usize) -> Self {
         Self {
             lifecycle: "stopped".to_string(),
             message: None,
             host_id: None,
-            display_name: Some(settings.display_name.clone()),
-            signaling_url: settings.signaling_url.clone(),
+            display_name: Some(telekin_host::config::default_display_name()),
+            signaling_url: DEFAULT_SIGNALING_URL.to_string(),
             qr_svg: None,
             qr_uri: None,
             expires_at_ms: None,
@@ -283,12 +242,11 @@ pub struct HostManager {
 
 impl HostManager {
     fn new() -> Self {
-        let settings = load_settings();
-        let monitor_count = enumerate_monitors(settings.test_pattern).len();
+        let monitor_count = enumerate_monitors(false).len();
         Self {
             inner: Arc::new(ManagerInner {
                 app: Mutex::new(None),
-                status: Mutex::new(HostStatusSnapshot::initial(&settings, monitor_count)),
+                status: Mutex::new(HostStatusSnapshot::initial(monitor_count)),
                 pending_prompts: Mutex::new(HashMap::new()),
             }),
             shutdown_tx: Mutex::new(None),
@@ -594,11 +552,10 @@ fn get_runtime_platform() -> RuntimePlatformInfo {
 
 #[tauri::command]
 async fn probe_env(ffmpeg_path: Option<String>) -> Result<EnvInfo, String> {
-    let settings = load_settings();
     let ffmpeg = ffmpeg_path
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or(settings.ffmpeg_path);
-    let prefer = parse_encoder(&settings.encoder).unwrap_or_default();
+        .unwrap_or_else(|| "ffmpeg".to_string());
+    let prefer = EncoderPreference::Auto;
     tokio::task::spawn_blocking(move || {
         let monitors = enumerate_monitors(false)
             .into_iter()
@@ -791,4 +748,44 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("无法运行 Telekin Windows 被控端");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_config_uses_fixed_server_and_auto_defaults() {
+        let config = build_config(&HostSettings::default()).expect("config");
+        assert_eq!(config.signaling_url, DEFAULT_SIGNALING_URL);
+        assert_eq!(config.display_name, telekin_host::config::default_display_name());
+        assert_eq!(config.encoder, EncoderPreference::Auto);
+        assert_eq!(config.ffmpeg_path, "ffmpeg");
+        assert_eq!(config.fps, 30);
+        assert_eq!(config.bitrate_kbps, 4000);
+        assert_eq!(config.max_width, 1920);
+        assert_eq!(config.monitor_index, 0);
+        assert!(config.audio_enabled);
+        assert!(config.clipboard_enabled);
+        assert!(!config.test_pattern);
+        assert!(!config.disable_ipc);
+        assert_eq!(config.pair_ttl_secs, 180);
+        assert!(config.file_receive_dir.is_none());
+    }
+
+    #[test]
+    fn build_config_keeps_advanced_ipc_and_file_settings() {
+        let settings = HostSettings {
+            allow_remote: false,
+            ipc_enabled: false,
+            file_receive_dir: "D:\\TelekinDrops".to_string(),
+        };
+        let config = build_config(&settings).expect("config");
+        assert!(config.disable_ipc);
+        assert_eq!(
+            config.file_receive_dir.as_deref(),
+            Some(std::path::Path::new("D:\\TelekinDrops"))
+        );
+    }
 }

@@ -1024,8 +1024,10 @@ pub fn build_profile_ffmpeg_args_with_quality(
                     &[
                         "-preset",
                         "11",
+                        // SVT-AV1 3.x 仅在显式 rc=2 时启用低延迟 CBR；不要同时传 -maxrate，
+                        // 否则 FFmpeg 会把 max_bit_rate 传给 SVT-AV1 并因非 CRF 模式被拒绝。
                         "-svtav1-params",
-                        "pred-struct=1:lookahead=0",
+                        "pred-struct=1:lookahead=0:rc=2",
                     ],
                 ),
             }
@@ -1049,11 +1051,6 @@ pub fn build_profile_ffmpeg_args_with_quality(
     .collect::<Vec<_>>();
     if profile.codec != VideoCodec::Av1 {
         args.extend(["-bf", "0"].map(str::to_owned));
-    }
-    if name == "libsvtav1" {
-        // SVT-AV1 的低延迟模式要求 CBR，FFmpeg 以相等的目标与峰值码率启用它。
-        let buffer = format!("{}k", (bitrate_kbps / 2).max(1));
-        args.extend(["-maxrate", &bitrate, "-bufsize", &buffer].map(str::to_owned));
     }
     if hdr10 {
         args.extend(
@@ -1706,6 +1703,24 @@ mod tests {
             assert_eq!(option(&args, "-pix_fmt"), pix_fmt);
             assert_eq!(option(&args, "-color_trc"), "smpte2084");
         }
+    }
+
+    #[test]
+    fn libsvtav1_uses_explicit_cbr_mode_without_maxrate_conflict() {
+        let profile = VideoEncodeProfile {
+            codec: VideoCodec::Av1,
+            ..Default::default()
+        };
+        let (name, args, muxer) =
+            build_profile_ffmpeg_args(profile, ResolvedEncoder::X264, &full_caps(), 30, 4000);
+        assert_eq!(name, "libsvtav1");
+        assert_eq!(muxer, "ivf");
+        assert_eq!(option(&args, "-b:v"), "4000k");
+        let params = option(&args, "-svtav1-params");
+        assert!(params.contains("rc=2"), "params={params}");
+        assert!(params.contains("pred-struct=1"));
+        assert!(params.contains("lookahead=0"));
+        assert!(!args.iter().any(|arg| arg == "-maxrate"));
     }
 
     #[test]

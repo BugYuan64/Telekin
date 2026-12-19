@@ -5,6 +5,10 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let windows_gnu = target_os == "windows" && target_env == "gnu";
+    if windows_gnu {
+        // 桌面端仅需 rlib 链接进主程序；阻止 MinGW 为移动端保留的 cdylib 自动导出全部传递符号。
+        println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-all-symbols");
+    }
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let mut attrs = tauri_build::Attributes::new();
     if windows_gnu && !manifest_dir.to_string_lossy().is_ascii() {

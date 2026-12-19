@@ -315,8 +315,9 @@ fn default_ipc_pipe() -> String {
     DEFAULT_WINDOWS_IPC_PIPE.to_string()
 }
 
-/// 去掉配置值首尾的空白并保留显式路径。对于空值或默认命令名，优先使用当前可执行文件
-/// 同目录下的 FFmpeg，找不到时返回 `ffmpeg` 供系统查找。
+/// 去掉配置值首尾的空白并保留显式路径。对于空值或默认命令名，优先使用随应用打包的
+/// FFmpeg（安装目录同级的 `ffmpeg.exe` 或 `resources/ffmpeg.exe`，并兼容开发目录向上查找），
+/// 找不到时返回 `ffmpeg` 供系统 PATH 查找。
 pub fn resolve_ffmpeg_binary(configured: &str) -> String {
     let configured = configured.trim();
     if !configured.is_empty()
@@ -326,14 +327,39 @@ pub fn resolve_ffmpeg_binary(configured: &str) -> String {
         return configured.to_string();
     }
 
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(found) = find_bundled_ffmpeg(&exe)
+    {
+        return found.to_string_lossy().into_owned();
+    }
+
     let binary_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    if let Ok(exe) = std::env::current_exe() {
-        let bundled = exe.with_file_name(binary_name);
-        if bundled.is_file() {
-            return bundled.to_string_lossy().into_owned();
+    if let Ok(cwd) = std::env::current_dir() {
+        let in_resources = cwd.join("resources").join(binary_name);
+        if in_resources.is_file() {
+            return in_resources.to_string_lossy().into_owned();
         }
     }
     default_ffmpeg_path()
+}
+
+/// 在可执行文件所在目录、相邻 `resources/` 子目录及开发构建的上级目录中查找内置 FFmpeg。
+fn find_bundled_ffmpeg(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let binary_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut dir = exe.parent()?;
+    for _ in 0..5 {
+        for candidate in [
+            dir.join(binary_name),
+            dir.join("resources").join(binary_name),
+            dir.join("ffmpeg").join(binary_name),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        dir = dir.parent()?;
+    }
+    None
 }
 
 impl Default for HostConfig {
@@ -688,6 +714,33 @@ mod tests {
     }
 
     /// 验证显式路径只裁剪空白，默认命令名在可执行文件同目录与系统路径之间选择。
+    #[test]
+    fn finds_bundled_ffmpeg_next_to_exe_or_in_resources() {
+        let dir = std::env::temp_dir().join(format!(
+            "telekin-bundled-ffmpeg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(if cfg!(windows) { "telekin-host.exe" } else { "telekin-host" });
+        assert_eq!(super::find_bundled_ffmpeg(&exe), None);
+
+        let resources = dir.join("resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        let bundled = resources.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        std::fs::write(&bundled, b"stub").unwrap();
+        assert_eq!(super::find_bundled_ffmpeg(&exe), Some(bundled.clone()));
+
+        std::fs::remove_file(&bundled).unwrap();
+        let sibling = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        std::fs::write(&sibling, b"stub").unwrap();
+        assert_eq!(super::find_bundled_ffmpeg(&exe), Some(sibling));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn resolves_ffmpeg_binary() {
         assert_eq!(

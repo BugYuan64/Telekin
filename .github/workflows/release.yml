@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.10.0)'
+        description: 'Release tag name (e.g. v0.11.0)'
         required: true
-        default: 'v0.10.0'
+        default: 'v0.11.0'
 
 permissions:
   contents: write
@@ -68,6 +68,13 @@ jobs:
             cargo test -p telekin-ffi
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Verify bundled FFmpeg resource
+        shell: pwsh
+        run: |
+          $ff = "apps/windows-host/resources/ffmpeg.exe"
+          if (-not (Test-Path $ff)) { throw "Missing bundled FFmpeg resource: $ff" }
+          Get-Item $ff | Select-Object Name, Length
 
       - name: Install Tauri CLI (Rust, no Node required)
         shell: pwsh
@@ -313,7 +320,7 @@ jobs:
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### 使用说明
-          - **Windows 被控端**：安装 FFmpeg 后启动客户端，自动连接信令并显示二维码；手机扫码后在电脑弹窗选择「允许本次 / 始终信任 / 拒绝」。关闭窗口最小化到系统托盘。
+          - **Windows 被控端**：直接安装即可使用，安装包已内置裁剪静态版 FFmpeg，无需单独安装 FFmpeg 或配置路径。主界面只保留设备状态、「允许远程连接」开关与「绑定设备」按钮；点击「绑定设备」弹出二维码，手机扫码后在电脑弹窗选择「允许本次 / 始终信任 / 拒绝」。已绑定手机、Windows 服务/Agent 接入与高级文件目录收在右上角齿轮设置中。关闭窗口最小化到系统托盘。
           - **Android 控制端**：首次打开点击「扫码绑定」扫描电脑二维码；绑定信息仅保存在手机本机。首页点击已绑定电脑的「进入」，主页面顶部实时显示电脑窗口，点击窗口或按钮即可全屏横屏观看与控制。
           - **服务端（自建）**：信令服务零持久化，仅内存路由；不再需要账号、邮件、数据库或网页控制端。
 

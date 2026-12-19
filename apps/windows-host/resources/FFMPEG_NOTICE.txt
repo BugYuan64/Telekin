@@ -1,0 +1,59 @@
+Telekin Windows 被控端 — 内置 FFmpeg 说明与第三方许可
+============================================================
+
+本目录随 Telekin Windows 安装包内置一个裁剪静态版 ffmpeg.exe，仅用于本机音视频编码与编码能力探测，
+用户无需另行安装 FFmpeg，也不需要在界面中配置 FFmpeg 路径或编码器后端。
+
+构建版本
+--------
+- FFmpeg: 8.1.4 (Windows x86-64, PE32+, 静态链接, stripped)
+- 二进制 SHA-256: cad774d72c8bcae2189c29eedd3321a747533b9df30a08764920685517e994ca
+- 主要编码器:
+  - H.264: libx264, h264_amf, h264_nvenc, h264_qsv, h264_mf
+  - H.265/HEVC: libx265, hevc_amf, hevc_nvenc, hevc_qsv, hevc_mf
+  - AV1: libsvtav1, av1_amf, av1_nvenc, av1_qsv, av1_mf
+  - 音频: libopus
+- 输入/封装/滤镜仅保留 Telekin 实际使用的原始帧输入（rawvideo/PCM）、lavfi color 探测源、
+  h264/hevc/ivf/avi/ogg/null 封装以及音频/缩放所需滤镜，已关闭网络、文档、ffprobe/ffplay 等非必要组件。
+
+FFmpeg 8.1.4 configure 参数（摘要）
+----------------------------------
+--prefix=/opt/telekin-ffmpeg --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-
+--pkg-config=pkg-config --pkg-config-flags=--static --enable-cross-compile --disable-shared --enable-static
+--disable-debug --disable-doc --disable-network --disable-autodetect --disable-everything
+--disable-programs --enable-ffmpeg --disable-ffplay --disable-ffprobe --enable-gpl --enable-d3d11va
+--enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libopus --enable-libvpl --enable-ffnvcodec
+--enable-nvenc --enable-amf --enable-mediafoundation
+--enable-encoder='libx264,libx265,libsvtav1,libopus,h264_amf,h264_nvenc,h264_qsv,h264_mf,hevc_amf,hevc_nvenc,hevc_qsv,hevc_mf,av1_amf,av1_nvenc,av1_qsv,av1_mf'
+--enable-decoder='rawvideo,pcm_f32le,pcm_s16le,pcm_s32le,wrapped_avframe'
+--enable-demuxer='rawvideo,pcm_f32le,pcm_s16le,pcm_s32le'
+--enable-muxer='h264,hevc,ivf,avi,ogg,null'
+--enable-indev=lavfi
+--enable-filter='color,scale,format,aresample,aformat,highpass,lowpass,afftdn,alimiter,acompressor,null,anull,anullsrc'
+--enable-protocol='file,pipe'
+
+上游组件与源码
+--------------
+- FFmpeg 8.1.4: https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
+- x264 (X264_BUILD 165): https://code.videolan.org/videolan/x264
+- x265 3.4: https://github.com/videolan/x265/archive/refs/tags/3.4.tar.gz
+- SVT-AV1 3.0.2: https://github.com/AOMediaCodec/SVT-AV1/archive/refs/tags/v3.0.2.tar.gz
+- libopus 1.5.2: https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
+- nv-codec-headers n12.2.72.0: https://github.com/FFmpeg/nv-codec-headers
+- AMF headers v1.4.36: https://github.com/GPUOpen-LibrariesAndSDKs/AMF
+- libvpl 2.14.0: https://github.com/intel/libvpl
+
+许可证
+------
+本 ffmpeg.exe 以 --enable-gpl 构建，并包含 libx264、libx265 等 GPL 组件，整体按 GNU General Public
+License 第 2 版或更高版本（GPL-2.0-or-later）及相应组件许可证分发；其他组件许可证见本目录
+`licenses/` 子目录中的原始许可文本（FFmpeg、x264、x265、libopus、SVT-AV1、AMF、libvpl）。
+
+根据 GPL 要求，随附组件的对应源代码可从上述上游地址获取；Telekin 项目仓库同时保留构建说明，
+如需与二进制对应的完整源码/构建脚本，请通过项目仓库获取。FFmpeg 是 FFmpeg 项目团队的商标，
+本软件与 FFmpeg 项目无隶属或背书关系。
+
+硬件编码说明
+------------
+NVENC/AMF/QSV/MF 等硬件编码器运行时依赖用户电脑对应的显卡驱动与系统组件；不可用时 Telekin 会按
+AMF → NVENC → QSV → MF → libx264 自动回退，不影响基础远程控制。
