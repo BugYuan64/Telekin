@@ -28,30 +28,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material.icons.rounded.Monitor
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.UploadFile
-import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,7 +55,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,57 +62,49 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bugyuan64.telekin.core.CoreBridge
-import com.bugyuan64.telekin.core.toFfi
-import com.bugyuan64.telekin.core.toPref
 import com.bugyuan64.telekin.data.MobileTouchMode
-import com.bugyuan64.telekin.input.MacroEngine
-import com.bugyuan64.telekin.input.NamedRemoteShortcut
-import com.bugyuan64.telekin.input.NamedShortcutKind
-import com.bugyuan64.telekin.media.MIME_VIDEO_AV1
-import com.bugyuan64.telekin.media.MIME_VIDEO_AVC
-import com.bugyuan64.telekin.media.MIME_VIDEO_HEVC
-import com.bugyuan64.telekin.media.QualityIssueSeverity
-import com.bugyuan64.telekin.media.QualityMath
-import com.bugyuan64.telekin.media.QualityProfileInput
-import com.bugyuan64.telekin.media.QualitySemantics
-import com.bugyuan64.telekin.media.QualityTier
-import com.bugyuan64.telekin.media.StreamChromaPreference
-import com.bugyuan64.telekin.media.StreamCodecPreference
-import com.bugyuan64.telekin.media.StreamColorDepthPreference
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import uniffi.telekin_core.FfiAgentStepRecord
+import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiFileTransferSnapshot
 import uniffi.telekin_core.FfiFileTransferStatus
+import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private enum class DrawerTab(val label: String) {
+enum class DrawerTab(val label: String) {
     OPS("操作"),
     DISPLAY("画质/屏幕"),
     CLIPBOARD_FILES("剪贴板/文件"),
-    SHORTCUTS("快捷指令"),
+    AGENT("Agent"),
 }
 
+/**
+ * 全屏会话侧边控制抽屉：触控手感 / 完整画质与屏幕控制（含隐私屏、SAS、音频）/
+ * 剪贴板与文件传输 / 内置与外部 Agent 操控面板。
+ */
 @Composable
 fun SessionDrawers(
     coreBridge: CoreBridge,
     hostName: String,
     floatingMouseVisible: Boolean,
-    keymapVisible: Boolean,
+    initialTab: DrawerTab = DrawerTab.OPS,
     onToggleFloatingMouse: (Boolean) -> Unit,
-    onToggleKeymap: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = TelekinTheme.tokens
-    var activeTab by rememberSaveable { mutableStateOf(DrawerTab.OPS) }
+    var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Scrim backdrop
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -137,13 +116,12 @@ fun SessionDrawers(
                 ),
         )
 
-        // Right-aligned modal side drawer sheet (landscape optimized)
         Surface(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .fillMaxWidth(0.72f)
-                .widthIn(min = 320.dp, max = 460.dp)
+                .fillMaxWidth(0.76f)
+                .widthIn(min = 320.dp, max = 480.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -155,7 +133,6 @@ fun SessionDrawers(
             shadowElevation = 10.dp,
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -178,15 +155,10 @@ fun SessionDrawers(
                         )
                     }
                     IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭控制中心",
-                            tint = tokens.textSecondary,
-                        )
+                        Icon(Icons.Rounded.Close, contentDescription = "关闭控制中心", tint = tokens.textSecondary)
                     }
                 }
 
-                // 4-tab bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -221,7 +193,6 @@ fun SessionDrawers(
                 Spacer(modifier = Modifier.height(8.dp))
                 HorizontalDivider(color = tokens.borderSubtle)
 
-                // Tab Content
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -233,16 +204,11 @@ fun SessionDrawers(
                         DrawerTab.OPS -> OpsTabContent(
                             coreBridge = coreBridge,
                             floatingMouseVisible = floatingMouseVisible,
-                            keymapVisible = keymapVisible,
                             onToggleFloatingMouse = onToggleFloatingMouse,
-                            onToggleKeymap = onToggleKeymap,
                         )
-
-                        DrawerTab.DISPLAY -> DisplayQualityTabContent(coreBridge = coreBridge)
-
-                        DrawerTab.CLIPBOARD_FILES -> ClipboardFilesTabContent(coreBridge = coreBridge)
-
-                        DrawerTab.SHORTCUTS -> ShortcutsTabContent(coreBridge = coreBridge)
+                        DrawerTab.DISPLAY -> DisplayTabContent(coreBridge)
+                        DrawerTab.CLIPBOARD_FILES -> ClipboardFilesTabContent(coreBridge)
+                        DrawerTab.AGENT -> AgentTabContent(coreBridge)
                     }
                 }
             }
@@ -254,125 +220,80 @@ fun SessionDrawers(
 private fun OpsTabContent(
     coreBridge: CoreBridge,
     floatingMouseVisible: Boolean,
-    keymapVisible: Boolean,
     onToggleFloatingMouse: (Boolean) -> Unit,
-    onToggleKeymap: (Boolean) -> Unit,
 ) {
     val tokens = TelekinTheme.tokens
     val prefs by coreBridge.prefsStore.state.collectAsState()
 
     Text(
-        text = "触控交互模式",
+        text = "触控模式",
         style = MaterialTheme.typography.labelLarge,
         fontWeight = FontWeight.SemiBold,
         color = tokens.textPrimary,
     )
-
-    // Strictly ONLY 2 touch mode chips: Immersive & Trackpad
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        TouchModeCard(
-            title = "沉浸鼠标",
-            subtitle = "380ms 长按右键",
-            selected = prefs.touchMode == MobileTouchMode.IMMERSIVE,
-            onClick = { coreBridge.prefsStore.touchMode = MobileTouchMode.IMMERSIVE },
-            modifier = Modifier.weight(1f),
-        )
-        TouchModeCard(
-            title = "相对触控",
-            subtitle = "450ms 长按右键",
-            selected = prefs.touchMode == MobileTouchMode.TRACKPAD,
-            onClick = { coreBridge.prefsStore.touchMode = MobileTouchMode.TRACKPAD },
-            modifier = Modifier.weight(1f),
-        )
+        listOf(
+            MobileTouchMode.IMMERSIVE to "沉浸鼠标",
+            MobileTouchMode.TRACKPAD to "触控板",
+        ).forEach { (mode, label) ->
+            val selected = prefs.touchMode == mode
+            Surface(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { coreBridge.prefsStore.touchMode = mode },
+                shape = RoundedCornerShape(10.dp),
+                color = if (selected) tokens.accentPrimary.copy(alpha = 0.14f) else tokens.elevated,
+                border = BorderStroke(1.dp, if (selected) tokens.accentPrimary else tokens.borderSubtle),
+            ) {
+                Text(
+                    text = label,
+                    modifier = Modifier.padding(vertical = 9.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (selected) tokens.accentPrimary else tokens.textPrimary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
     }
 
-    HorizontalDivider(color = tokens.borderSubtle)
-
-    // Pointer sensitivity slider
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = "光标灵敏度",
-            style = MaterialTheme.typography.bodyMedium,
-            color = tokens.textPrimary,
-        )
-        Text(
-            text = String.format(Locale.US, "%.2fx", prefs.pointerSensitivity),
-            style = MaterialTheme.typography.labelLarge,
-            color = tokens.accentPrimary,
-        )
+    SliderRow("指针灵敏度", prefs.pointerSensitivity, 0.25f..3.0f) {
+        coreBridge.prefsStore.pointerSensitivity = it
     }
-    Slider(
-        value = prefs.pointerSensitivity,
-        onValueChange = { coreBridge.prefsStore.pointerSensitivity = it },
-        valueRange = 0.25f..3.0f,
-    )
-
-    // Wheel speed slider
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            text = "滚轮速度",
-            style = MaterialTheme.typography.bodyMedium,
-            color = tokens.textPrimary,
-        )
-        Text(
-            text = String.format(Locale.US, "%.2fx", prefs.wheelSpeed),
-            style = MaterialTheme.typography.labelLarge,
-            color = tokens.accentPrimary,
-        )
+    SliderRow("滚轮速度", prefs.wheelSpeed, 0.25f..3.0f) {
+        coreBridge.prefsStore.wheelSpeed = it
     }
-    Slider(
-        value = prefs.wheelSpeed,
-        onValueChange = { coreBridge.prefsStore.wheelSpeed = it },
-        valueRange = 0.25f..3.0f,
-    )
-
     DrawerSwitchRow(
-        title = "自然滚动方向",
-        subtitle = "双指滑动方向与内容移动一致",
+        title = "自然滚动",
+        subtitle = "反向滚动方向",
         checked = prefs.naturalScroll,
         onCheckedChange = { coreBridge.prefsStore.naturalScroll = it },
     )
     DrawerSwitchRow(
         title = "自适应指针曲线",
-        subtitle = "微移精准定位，快速滑动加速跨屏",
+        subtitle = "慢速精细移动与快速滑动",
         checked = prefs.adaptivePointerCurve,
         onCheckedChange = { coreBridge.prefsStore.adaptivePointerCurve = it },
     )
     DrawerSwitchRow(
-        title = "惯性双指滚动",
-        subtitle = "抬手后平滑减速滑行",
+        title = "惯性滚动",
+        subtitle = "双指滑动松手继续滚动",
         checked = prefs.inertialScroll,
         onCheckedChange = { coreBridge.prefsStore.inertialScroll = it },
     )
     DrawerSwitchRow(
-        title = "触觉振动反馈",
-        subtitle = "点击、右键长按与拖拽启动轻震反馈",
+        title = "触觉反馈",
+        subtitle = "点击/长按轻微震动",
         checked = prefs.hapticFeedback,
         onCheckedChange = { coreBridge.prefsStore.hapticFeedback = it },
     )
-
-    HorizontalDivider(color = tokens.borderSubtle)
-
     DrawerSwitchRow(
         title = "悬浮鼠标按键",
-        subtitle = "底部 L / M / R 按键与右侧滚轮滑条",
+        subtitle = "屏幕悬浮 L/M/R 与滚动条",
         checked = floatingMouseVisible,
         onCheckedChange = onToggleFloatingMouse,
-    )
-    DrawerSwitchRow(
-        title = "虚拟按键映射",
-        subtitle = "虚拟摇杆、技能轮盘与自定义按键方案",
-        checked = keymapVisible,
-        onCheckedChange = onToggleKeymap,
     )
 
     Surface(
@@ -389,68 +310,19 @@ private fun OpsTabContent(
 }
 
 @Composable
-private fun TouchModeCard(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = TelekinTheme.tokens
-    Surface(
-        modifier = modifier.clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
-        color = if (selected) tokens.accentPrimary.copy(alpha = 0.14f) else tokens.elevated,
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) tokens.accentPrimary else tokens.borderSubtle,
-        ),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = if (selected) tokens.accentPrimary else tokens.textPrimary,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun DisplayQualityTabContent(coreBridge: CoreBridge) {
+private fun DisplayTabContent(coreBridge: CoreBridge) {
     val tokens = TelekinTheme.tokens
     val streamOpts by coreBridge.currentStreamOptions.collectAsState()
-    val prefs by coreBridge.prefsStore.state.collectAsState()
-    val deviceCodecSummary by coreBridge.deviceCodecSummary.collectAsState()
-    val clampNotice by coreBridge.streamClampNotice.collectAsState()
+    val hostInfo by coreBridge.hostInfo.collectAsState()
     val featureState by coreBridge.featureState.collectAsState()
-    val hosts by coreBridge.hosts.collectAsState()
-    val sessionHostId by coreBridge.sessionHostId.collectAsState()
-    val currentHost = remember(hosts, sessionHostId) {
-        hosts.firstOrNull { it.hostId == sessionHostId }
-    }
+    val prefs by coreBridge.prefsStore.state.collectAsState()
 
-    StreamQualityControls(
-        coreBridge = coreBridge,
-        prefs = prefs,
-        summary = deviceCodecSummary,
-        clampNotice = clampNotice,
-    )
+    QualityControls(coreBridge = coreBridge)
 
-    // Multi-monitor picker
-    val monitors = currentHost?.monitors.orEmpty()
+    HorizontalDivider(color = tokens.borderSubtle)
+
+    val monitors = hostInfo?.monitors.orEmpty()
     if (monitors.isNotEmpty()) {
-        HorizontalDivider(color = tokens.borderSubtle)
         Text(
             text = "显示器切换 (${monitors.size})",
             style = MaterialTheme.typography.labelLarge,
@@ -467,10 +339,7 @@ private fun DisplayQualityTabContent(coreBridge: CoreBridge) {
                         .clickable { coreBridge.selectMonitor(mon.index) },
                     shape = RoundedCornerShape(10.dp),
                     color = if (isSelected) tokens.accentPrimary.copy(alpha = 0.14f) else tokens.elevated,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isSelected) tokens.accentPrimary else tokens.borderSubtle,
-                    ),
+                    border = BorderStroke(1.dp, if (isSelected) tokens.accentPrimary else tokens.borderSubtle),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -500,14 +369,12 @@ private fun DisplayQualityTabContent(coreBridge: CoreBridge) {
                 }
             }
         }
+        HorizontalDivider(color = tokens.borderSubtle)
     }
 
-    HorizontalDivider(color = tokens.borderSubtle)
-
-    // Audio & Host controls
     DrawerSwitchRow(
         title = "接收远端声音",
-        subtitle = "48kHz Stereo Opus 低延迟音频",
+        subtitle = "48kHz 立体声 Opus 低延迟音频",
         checked = prefs.audioEnabled,
         onCheckedChange = { coreBridge.setSessionAudioEnabled(it) },
     )
@@ -527,13 +394,13 @@ private fun DisplayQualityTabContent(coreBridge: CoreBridge) {
     val privacyActive = featureState?.privacyScreen?.let {
         it.isNotBlank() && !it.equals("off", ignoreCase = true)
     } == true
-    val privacySupported = featureState?.privacySupported ?: false
+    val privacySupported = featureState?.privacySupported == true
     DrawerSwitchRow(
         title = "隐私黑屏",
-        subtitle = if (privacySupported) {
-            "关闭被控端物理显示器画面"
-        } else {
-            "当前主机未启用或不支持隐私黑屏"
+        subtitle = when {
+            privacySupported -> "关闭被控端物理显示器画面"
+            featureState == null -> "正在读取主机隐私屏能力..."
+            else -> "当前主机未启用或不支持隐私黑屏"
         },
         checked = privacyActive,
         enabled = privacySupported,
@@ -550,11 +417,7 @@ private fun DisplayQualityTabContent(coreBridge: CoreBridge) {
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.weight(1f),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Security,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-            )
+            Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(5.dp))
             Text("Ctrl+Alt+Del", maxLines = 1)
         }
@@ -563,13 +426,30 @@ private fun DisplayQualityTabContent(coreBridge: CoreBridge) {
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.weight(1f),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Refresh,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-            )
+            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(5.dp))
             Text("请求关键帧", maxLines = 1)
+        }
+    }
+
+    val featureDetails = buildList {
+        featureState?.activeTransport?.takeIf { it.isNotBlank() }?.let { add("传输 $it") }
+        featureState?.capturePixelFormat?.takeIf { it.isNotBlank() }?.let { add("采集 $it") }
+        featureState?.inputBackend?.takeIf { it.isNotBlank() }?.let { add("输入 $it") }
+        featureState?.primaryGpu?.takeIf { it.isNotBlank() }?.let { add("GPU $it") }
+    }
+    if (featureDetails.isNotEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = tokens.elevated,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = "主机管线：" + featureDetails.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+                modifier = Modifier.padding(10.dp),
+            )
         }
     }
 }
@@ -593,7 +473,6 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
         }
     }
 
-    // Remote Clipboard Viewer
     Text(
         text = "远端剪贴板内容",
         style = MaterialTheme.typography.labelLarge,
@@ -614,13 +493,10 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
                 text = remoteClipboard.ifBlank { "尚未收到 Windows 剪贴板文本" },
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (remoteClipboard.isBlank()) tokens.textSecondary else tokens.textPrimary,
-                maxLines = 4,
+                maxLines = 5,
                 overflow = TextOverflow.Ellipsis,
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 OutlinedButton(
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -630,11 +506,7 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
                     enabled = remoteClipboard.isNotEmpty(),
                     shape = RoundedCornerShape(8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(modifier = Modifier.width(5.dp))
                     Text("复制到本机")
                 }
@@ -642,7 +514,6 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
         }
     }
 
-    // Push clipboard text to Windows
     OutlinedTextField(
         value = outboundText,
         onValueChange = { outboundText = it },
@@ -659,18 +530,12 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
             onClick = {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                if (!clipText.isNullOrEmpty()) {
-                    outboundText = clipText
-                }
+                if (!clipText.isNullOrEmpty()) outboundText = clipText
             },
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.weight(1f),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.ContentPaste,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-            )
+            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(5.dp))
             Text("读取本机")
         }
@@ -689,27 +554,17 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
             ),
             modifier = Modifier.weight(1f),
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.Send,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp),
-            )
+            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(5.dp))
             Text("发送剪贴板")
         }
     }
-
     if (!feedbackHint.isNullOrBlank()) {
-        Text(
-            text = feedbackHint.orEmpty(),
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.statusOk,
-        )
+        Text(text = feedbackHint.orEmpty(), style = MaterialTheme.typography.labelSmall, color = tokens.statusOk)
     }
 
     HorizontalDivider(color = tokens.borderSubtle)
 
-    // File transfer section
     Text(
         text = "文件传输到 Windows",
         style = MaterialTheme.typography.labelLarge,
@@ -725,11 +580,7 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Icon(
-            imageVector = Icons.Rounded.UploadFile,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-        )
+        Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(modifier = Modifier.width(6.dp))
         Text("选择本机文件发送")
     }
@@ -805,10 +656,7 @@ private fun FileTransferRow(
                     )
                 }
                 if (canCancel) {
-                    IconButton(
-                        onClick = onCancel,
-                        modifier = Modifier.size(28.dp),
-                    ) {
+                    IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.Cancel,
                             contentDescription = "取消传输",
@@ -839,498 +687,528 @@ private fun FileTransferRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ShortcutsTabContent(coreBridge: CoreBridge) {
+private fun AgentTabContent(coreBridge: CoreBridge) {
     val tokens = TelekinTheme.tokens
-    val prefs by coreBridge.prefsStore.state.collectAsState()
-    val runningMacroName by coreBridge.runningMacroName.collectAsState()
-    val items = prefs.namedShortcuts
+    val sessionState by coreBridge.sessionState.collectAsState()
+    val ownership by coreBridge.ownershipState.collectAsState()
+    val agentTask by coreBridge.agentTask.collectAsState()
+    val recentTasks by coreBridge.agentRecentTasks.collectAsState()
+    val streamOpts by coreBridge.currentStreamOptions.collectAsState()
 
-    var showEditorDialog by remember { mutableStateOf(false) }
-    var editingTarget by remember { mutableStateOf<NamedRemoteShortcut?>(null) }
-    var deletingTarget by remember { mutableStateOf<NamedRemoteShortcut?>(null) }
-    var showRestoreDialog by remember { mutableStateOf(false) }
+    var goal by rememberSaveable { mutableStateOf("") }
+    var observeMode by rememberSaveable { mutableStateOf("auto") }
+    var maxStepsDraft by rememberSaveable { mutableStateOf("12") }
+    var dryRun by rememberSaveable { mutableStateOf(false) }
+    var apiOverrideOpen by rememberSaveable { mutableStateOf(false) }
+    var apiBaseUrl by rememberSaveable { mutableStateOf("") }
+    var model by rememberSaveable { mutableStateOf("") }
+    var apiKey by rememberSaveable { mutableStateOf("") }
+    var formHint by remember { mutableStateOf<String?>(null) }
 
-    // Header with Create & Restore Defaults
-    Row(
+    val connected = sessionState == FfiSessionState.CONNECTED
+    val mode = ownership?.mode ?: "unowned"
+    val busy = mode == "builtin_agent" || mode == "external_agent"
+    val paused = ownership?.agentPaused == true
+    val externalAllowed = (ownership?.externalAgentAllowed == true) && !paused
+    val stepLimit = maxStepsDraft.toIntOrNull()
+    val canStart = connected && !busy && goal.trim().isNotEmpty() && stepLimit != null && stepLimit in 1..50
+
+    Text(
+        text = "控制权与人工接管",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = tokens.textPrimary,
+    )
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = tokens.elevated,
+        border = BorderStroke(1.dp, tokens.borderSubtle),
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(
-            text = "快捷指令与宏 (${items.size})",
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = tokens.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextButton(
-                onClick = {
-                    editingTarget = null
-                    showEditorDialog = true
-                },
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(2.dp))
-                Text("新建")
-            }
-            TextButton(onClick = { showRestoreDialog = true }) {
-                Icon(
-                    imageVector = Icons.Rounded.RestartAlt,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(2.dp))
-                Text("还原默认")
-            }
-        }
-    }
-
-    // Active running macro banner
-    val activeMacro = runningMacroName?.takeIf { it.isNotBlank() }
-    if (activeMacro != null) {
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = tokens.statusWarn.copy(alpha = 0.14f),
-            border = BorderStroke(1.dp, tokens.statusWarn.copy(alpha = 0.65f)),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Bolt,
-                    contentDescription = null,
-                    tint = tokens.statusWarn,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "正在执行宏：$activeMacro",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = tokens.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Button(
-                    onClick = { coreBridge.stopRunningMacro() },
-                    colors = ButtonDefaults.buttonColors(containerColor = tokens.statusDanger),
-                    shape = RoundedCornerShape(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Stop,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text("停止宏")
-                }
-            }
-        }
-    }
-
-    if (items.isEmpty()) {
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = tokens.elevated,
-            border = BorderStroke(1.dp, tokens.borderSubtle),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = "暂无快捷指令或宏，点击右上角「+ 新建」添加自定义快捷键或多步宏。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = tokens.textSecondary,
-                modifier = Modifier.padding(14.dp),
-            )
-        }
-    } else {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items.forEach { item ->
-                val isMacro = item.kind == NamedShortcutKind.MACRO
-                val summary = if (isMacro) {
-                    "${item.steps.size} 步宏"
-                } else {
-                    MacroEngine.formatKeyCodesSummary(item.codes)
-                }
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { coreBridge.triggerNamedShortcut(item) },
-                    shape = RoundedCornerShape(12.dp),
-                    color = tokens.elevated,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isMacro) tokens.statusWarn.copy(alpha = 0.45f) else tokens.borderSubtle,
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = if (isMacro) Icons.Rounded.Bolt else Icons.Rounded.Keyboard,
-                            contentDescription = null,
-                            tint = if (isMacro) tokens.statusWarn else tokens.accentPrimary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = item.name,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = tokens.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = summary,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isMacro) tokens.statusWarn else tokens.accentPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                editingTarget = item
-                                showEditorDialog = true
-                            },
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Edit,
-                                contentDescription = "编辑",
-                                tint = tokens.textSecondary,
-                                modifier = Modifier.size(17.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = { deletingTarget = item },
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除",
-                                tint = tokens.statusDanger,
-                                modifier = Modifier.size(17.dp),
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    HorizontalDivider(color = tokens.borderSubtle)
-
-    OutlinedButton(
-        onClick = { coreBridge.releaseAllKeys() },
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Text("释放全部按住按键（防卡键）")
-    }
-
-    // Create / Edit Shortcut or Macro Dialog
-    if (showEditorDialog) {
-        NamedShortcutEditorDialog(
-            existing = editingTarget,
-            onSave = { draft ->
-                coreBridge.prefsStore.upsertNamedShortcut(draft)
-            },
-            onSaved = {
-                showEditorDialog = false
-                editingTarget = null
-            },
-            onDismiss = {
-                showEditorDialog = false
-                editingTarget = null
-            },
-        )
-    }
-
-    // Delete Confirmation Dialog
-    deletingTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deletingTarget = null },
-            title = { Text("删除快捷指令") },
-            text = { Text("确定要删除快捷键「${target.name}」？") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        coreBridge.prefsStore.deleteNamedShortcut(target.id)
-                        deletingTarget = null
+                    shape = RoundedCornerShape(999.dp),
+                    color = when {
+                        busy -> tokens.statusWarn.copy(alpha = 0.16f)
+                        mode == "human" -> tokens.statusOk.copy(alpha = 0.16f)
+                        else -> tokens.surface
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = tokens.statusDanger),
                 ) {
-                    Text("删除")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingTarget = null }) {
-                    Text("取消")
-                }
-            },
-        )
-    }
-
-    // Restore Defaults Confirmation Dialog
-    if (showRestoreDialog) {
-        AlertDialog(
-            onDismissRequest = { showRestoreDialog = false },
-            title = { Text("还原默认快捷键与宏") },
-            text = { Text("确定要还原默认快捷键与宏？自定义条目将被重置。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        coreBridge.prefsStore.restoreDefaultNamedShortcuts()
-                        showRestoreDialog = false
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = tokens.statusWarn),
-                ) {
-                    Text("还原默认")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRestoreDialog = false }) {
-                    Text("取消")
-                }
-            },
-        )
-    }
-}
-
-@Composable
-private fun NamedShortcutEditorDialog(
-    existing: NamedRemoteShortcut?,
-    onSave: (NamedRemoteShortcut) -> Result<List<NamedRemoteShortcut>>,
-    onSaved: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val tokens = TelekinTheme.tokens
-    var kind by remember(existing?.id) {
-        mutableStateOf(existing?.kind ?: NamedShortcutKind.SHORTCUT)
-    }
-    var nameDraft by remember(existing?.id) {
-        mutableStateOf(existing?.name ?: "")
-    }
-    var comboExprDraft by remember(existing?.id) {
-        mutableStateOf(
-            if (existing?.kind == NamedShortcutKind.SHORTCUT) {
-                MacroEngine.formatKeyCodesSummary(existing.codes)
-            } else {
-                ""
-            },
-        )
-    }
-    var macroLinesDraft by remember(existing?.id) {
-        mutableStateOf(
-            if (existing?.kind == NamedShortcutKind.MACRO) {
-                MacroEngine.serializeMacroStepsToLines(existing.steps)
-            } else {
-                "Ctrl+A | 80\nCtrl+C | 0"
-            },
-        )
-    }
-    var errorText by remember(existing?.id) { mutableStateOf<String?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = if (existing == null) "新建快捷指令 / 宏" else "编辑快捷指令 / 宏",
-                style = MaterialTheme.typography.titleMedium,
-            )
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // Segmented kind toggle
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(tokens.elevated)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    listOf(
-                        NamedShortcutKind.SHORTCUT to "组合快捷键",
-                        NamedShortcutKind.MACRO to "多步宏",
-                    ).forEach { (itemKind, label) ->
-                        val selected = kind == itemKind
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) tokens.surface else tokens.elevated)
-                                .clickable {
-                                    kind = itemKind
-                                    errorText = null
-                                }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) tokens.accentPrimary else tokens.textSecondary,
-                            )
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = nameDraft,
-                    onValueChange = {
-                        nameDraft = it.take(MacroEngine.MAX_SHORTCUT_NAME_LENGTH)
-                        errorText = null
-                    },
-                    label = { Text("名称") },
-                    placeholder = { Text(if (kind == NamedShortcutKind.MACRO) "例如：全选并复制" else "例如：系统截图") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (kind == NamedShortcutKind.SHORTCUT) {
-                    OutlinedTextField(
-                        value = comboExprDraft,
-                        onValueChange = {
-                            comboExprDraft = it
-                            errorText = null
-                        },
-                        label = { Text("组合快捷键表达式") },
-                        placeholder = { Text("如 Ctrl+Shift+S、Alt+F4、Win+D") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    val parsedCodes = remember(comboExprDraft) {
-                        MacroEngine.parseKeyCodesExpression(comboExprDraft)
-                    }
-                    if (parsedCodes.isNotEmpty()) {
-                        Text(
-                            text = "解析预览：${MacroEngine.formatKeyCodesSummary(parsedCodes)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.accentPrimary,
-                        )
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = macroLinesDraft,
-                        onValueChange = {
-                            macroLinesDraft = it
-                            errorText = null
-                        },
-                        label = { Text("多步宏动作（每行一步）") },
-                        placeholder = { Text("Ctrl+A | 80\ntext:hello | 50\nEnter | 0") },
-                        minLines = 4,
-                        maxLines = 8,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                     Text(
-                        text = "格式：按键组合 | 延迟毫秒 或 text:文本内容 | 延迟毫秒（最多 ${MacroEngine.MAX_MACRO_STEPS} 步，延迟 0~${MacroEngine.MAX_MACRO_STEP_DELAY_MS}ms）",
+                        text = agentOwnershipLabel(mode),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            busy -> tokens.statusWarn
+                            mode == "human" -> tokens.statusOk
+                            else -> tokens.textSecondary
+                        },
+                    )
+                }
+                ownership?.let { own ->
+                    Text(
+                        text = "#${own.epoch}",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary,
                     )
                 }
-
-                if (!errorText.isNullOrBlank()) {
+            }
+            ownership?.activeActor?.takeIf { it.isNotBlank() }?.let { actor ->
+                Text(
+                    text = "操控方 · $actor",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                )
+            }
+            if (busy) {
+                Button(
+                    onClick = { coreBridge.requestHumanTakeover() },
+                    enabled = connected,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = tokens.accentPrimary,
+                        contentColor = tokens.accentForeground,
+                    ),
+                ) {
+                    Icon(Icons.Rounded.PanTool, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("立即接管控制权")
+                }
+            }
+            HorizontalDivider(color = tokens.borderSubtle)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = when {
+                        ownership == null -> "正在读取主机控制权"
+                        paused -> "人工接管后，外部 MCP 已暂停"
+                        externalAllowed -> "外部 MCP 已获准申请控制权"
+                        else -> "已禁止外部 MCP 申请控制权"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                )
+                OutlinedButton(
+                    onClick = { coreBridge.setExternalAgentAllowed(!externalAllowed) },
+                    enabled = connected && ownership != null,
+                    shape = RoundedCornerShape(10.dp),
+                ) {
                     Text(
-                        text = errorText.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.statusDanger,
+                        when {
+                            paused -> "恢复外部 MCP 权限"
+                            externalAllowed -> "禁止外部 MCP"
+                            else -> "允许外部 MCP"
+                        },
                     )
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val trimmedName = nameDraft.trim()
-                    if (trimmedName.isEmpty()) {
-                        errorText = "请填写名称"
-                        return@Button
-                    }
-                    val draft: NamedRemoteShortcut = when (kind) {
-                        NamedShortcutKind.SHORTCUT -> {
-                            val codes = MacroEngine.parseKeyCodesExpression(comboExprDraft)
-                            if (codes.isEmpty()) {
-                                errorText = "无法识别快捷键表达式，请使用如 Ctrl+Shift+S 或 Alt+F4"
-                                return@Button
-                            }
-                            NamedRemoteShortcut(
-                                id = existing?.id ?: "custom-sc-${System.currentTimeMillis()}",
-                                name = trimmedName,
-                                kind = NamedShortcutKind.SHORTCUT,
-                                codes = codes,
-                                steps = emptyList(),
-                                builtin = existing?.builtin ?: false,
-                            )
-                        }
+        }
+    }
 
-                        NamedShortcutKind.MACRO -> {
-                            val parsed = MacroEngine.parseMacroLines(macroLinesDraft)
-                            val steps = parsed.getOrElse { err ->
-                                errorText = err.message ?: "宏步骤格式有误"
-                                return@Button
-                            }
-                            NamedRemoteShortcut(
-                                id = existing?.id ?: "custom-macro-${System.currentTimeMillis()}",
-                                name = trimmedName,
-                                kind = NamedShortcutKind.MACRO,
-                                codes = emptyList(),
-                                steps = steps,
-                                builtin = existing?.builtin ?: false,
-                            )
-                        }
-                    }
-
-                    onSave(draft)
-                        .onSuccess { onSaved() }
-                        .onFailure { err ->
-                            errorText = err.message ?: "保存失败"
-                        }
-                },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.accentPrimary,
-                    contentColor = tokens.accentForeground,
-                ),
-            ) {
-                Text("保存")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消")
-            }
-        },
+    Text(
+        text = "派发内置 Agent 任务",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = tokens.textPrimary,
     )
+    OutlinedTextField(
+        value = goal,
+        onValueChange = { goal = it },
+        label = { Text("任务目标") },
+        placeholder = { Text("描述希望 Agent 在远程桌面完成的任务") },
+        minLines = 3,
+        maxLines = 5,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Text(
+        text = "观测模式",
+        style = MaterialTheme.typography.bodyMedium,
+        color = tokens.textPrimary,
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        listOf(
+            "auto" to "自动选择",
+            "hybrid" to "控件树与视觉",
+            "ui_tree_only" to "仅控件树",
+            "vision_only" to "仅视觉",
+        ).forEach { (value, label) ->
+            FilterChip(
+                selected = observeMode == value,
+                onClick = { observeMode = value },
+                label = { Text(label) },
+            )
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        OutlinedTextField(
+            value = maxStepsDraft,
+            onValueChange = { raw -> maxStepsDraft = raw.filter(Char::isDigit).take(2) },
+            label = { Text("最大步数 1-50") },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text("试运行（仅观测和规划）", style = MaterialTheme.typography.bodySmall, color = tokens.textPrimary)
+            Switch(checked = dryRun, onCheckedChange = { dryRun = it })
+        }
+    }
+    TextButton(onClick = { apiOverrideOpen = !apiOverrideOpen }) {
+        Text(if (apiOverrideOpen) "收起 API 设置（可选）" else "展开 API 设置（可选）")
+    }
+    if (apiOverrideOpen) {
+        OutlinedTextField(
+            value = apiBaseUrl,
+            onValueChange = { apiBaseUrl = it },
+            label = { Text("Base URL") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = model,
+            onValueChange = { model = it },
+            label = { Text("Model") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = apiKey,
+            onValueChange = { apiKey = it },
+            label = { Text("API Key（不落盘）") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+    if (busy) {
+        Text(
+            text = "人工、内置 Agent 与外部 MCP 同时只能有一方控制桌面。请先接管或等待当前任务结束。",
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.statusWarn,
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Button(
+            onClick = {
+                val steps = stepLimit ?: return@Button
+                formHint = null
+                coreBridge.startBuiltinAgent(
+                    goal = goal,
+                    observeMode = observeMode,
+                    maxSteps = steps,
+                    dryRun = dryRun,
+                    apiBaseUrl = apiBaseUrl,
+                    model = model,
+                    apiKey = apiKey,
+                )
+                apiKey = ""
+                formHint = "任务请求已发送到主机"
+            },
+            enabled = canStart,
+            shape = RoundedCornerShape(10.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = tokens.accentPrimary,
+                contentColor = tokens.accentForeground,
+            ),
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("开始任务")
+        }
+        if (mode == "builtin_agent") {
+            OutlinedButton(
+                onClick = { coreBridge.cancelBuiltinAgent(ownership?.activeTaskId) },
+                enabled = connected,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("取消任务")
+            }
+        }
+    }
+    formHint?.let { hint ->
+        Text(text = hint, style = MaterialTheme.typography.labelSmall, color = tokens.statusOk)
+    }
+
+    HorizontalDivider(color = tokens.borderSubtle)
+    AgentProgressCard(report = agentTask)
+
+    HorizontalDivider(color = tokens.borderSubtle)
+    AgentSummaryCard(agentTask = agentTask, recentTasks = recentTasks)
+
+    Text(
+        text = "当前显示器：#${(streamOpts.monitorIndex ?: 0u) + 1u}；Agent 观测、文件与控制权状态均实时来自 Windows 主机。",
+        style = MaterialTheme.typography.labelSmall,
+        color = tokens.textSecondary,
+    )
+}
+
+@Composable
+private fun AgentProgressCard(report: FfiAgentTaskReport?) {
+    val tokens = TelekinTheme.tokens
+    Text(
+        text = "任务进度",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = tokens.textPrimary,
+    )
+    if (report == null) {
+        Text(
+            text = "暂无 Agent 任务",
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.textSecondary,
+        )
+        return
+    }
+    val progress = report.progressPercent.toInt().coerceIn(0, 100)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = tokens.elevated,
+        border = BorderStroke(1.dp, tokens.borderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AgentBadges(report)
+            if (report.goal.isNotBlank()) {
+                Text(text = report.goal, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    text = "${report.currentStep} / ${report.maxSteps}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                )
+                Text(
+                    text = "$progress%",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.accentPrimary,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp)),
+                color = tokens.accentPrimary,
+            )
+            if (report.currentPhase.isNotBlank()) {
+                Text(
+                    text = report.currentPhase,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                )
+            }
+            Text(
+                text = "控件树 ${report.uiTreeActions} 次 · 视觉 ${report.visionActions} 次",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+            )
+            val steps = report.steps
+                .sortedWith(compareBy<FfiAgentStepRecord> { it.timestampMs }.thenBy { it.stepIndex })
+                .takeLast(30)
+            if (steps.isNotEmpty()) {
+                HorizontalDivider(color = tokens.borderSubtle)
+                steps.forEach { step ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${step.stepIndex}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.accentPrimary,
+                            modifier = Modifier.width(20.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = step.actionSummary.ifBlank { step.actionKind },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = tokens.textPrimary,
+                            )
+                            Text(
+                                text = "${agentChannelLabel(step.channel)} · ${agentStepStatusLabel(step.status)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.textSecondary,
+                            )
+                            if (step.detail.isNotBlank()) {
+                                Text(
+                                    text = step.detail,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentSummaryCard(agentTask: FfiAgentTaskReport?, recentTasks: List<FfiAgentTaskReport>) {
+    val tokens = TelekinTheme.tokens
+    Text(
+        text = "操控总结",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = tokens.textPrimary,
+    )
+    val latestFinished = recentTasks.firstOrNull()
+    val report = agentTask ?: latestFinished
+    val summaryReport = if (report != null && (report.status == "running" || report.status == "idle")) {
+        latestFinished
+    } else {
+        report
+    }
+    if (summaryReport == null) {
+        Text(
+            text = "任务结束后将在此显示总结。",
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.textSecondary,
+        )
+        return
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = tokens.elevated,
+        border = BorderStroke(1.dp, tokens.borderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AgentBadges(summaryReport)
+            Text(
+                text = summaryReport.summary?.takeIf { it.isNotBlank() }
+                    ?: summaryReport.lastError?.takeIf { it.isNotBlank() }
+                    ?: "任务结束后将在此显示总结。",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textPrimary,
+            )
+        }
+    }
+    if (recentTasks.isNotEmpty()) {
+        Text(
+            text = "近期任务",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = tokens.textPrimary,
+        )
+        recentTasks.take(5).forEach { task ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = tokens.elevated,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    AgentBadges(task)
+                    Text(
+                        text = task.summary?.takeIf { it.isNotBlank() }
+                            ?: task.lastError?.takeIf { it.isNotBlank() }
+                            ?: task.goal,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentBadges(report: FfiAgentTaskReport) {
+    val tokens = TelekinTheme.tokens
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = tokens.accentPrimary.copy(alpha = 0.14f),
+        ) {
+            Text(
+                text = agentSourceLabel(report.source),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.accentPrimary,
+            )
+        }
+        val statusColor = when (report.status) {
+            "completed" -> tokens.statusOk
+            "failed" -> tokens.statusDanger
+            "interrupted_by_human" -> tokens.statusWarn
+            "running" -> tokens.accentPrimary
+            else -> tokens.textSecondary
+        }
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = statusColor.copy(alpha = 0.14f),
+        ) {
+            Text(
+                text = agentStatusLabel(report.status),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = statusColor,
+            )
+        }
+    }
+}
+
+private fun agentOwnershipLabel(mode: String): String = when (mode) {
+    "builtin_agent" -> "内置 Agent 操控中"
+    "external_agent" -> "外部 MCP Agent 操控中"
+    "human" -> "人工控制中"
+    else -> "未分配"
+}
+
+private fun agentSourceLabel(source: String): String = when (source) {
+    "builtin_agent" -> "内置 Agent"
+    "external_agent" -> "外部 MCP Agent"
+    "human" -> "人工"
+    else -> "未分配"
+}
+
+private fun agentStatusLabel(status: String): String = when (status) {
+    "idle" -> "待执行"
+    "running" -> "执行中"
+    "completed" -> "已完成"
+    "interrupted_by_human" -> "已被人工接管"
+    "failed" -> "执行失败"
+    "cancelled" -> "已取消"
+    else -> status
+}
+
+private fun agentChannelLabel(channel: String): String = when (channel) {
+    "ui_tree" -> "控件树"
+    "hybrid" -> "混合"
+    "vision" -> "视觉"
+    else -> channel
+}
+
+private fun agentStepStatusLabel(status: String): String = when (status) {
+    "observed" -> "已观测"
+    "injected" -> "已注入"
+    "dry_run" -> "试运行"
+    "rejected" -> "被拒绝"
+    "interrupted" -> "被中断"
+    "partially_injected" -> "部分注入"
+    else -> status
 }
 
 @Composable
@@ -1350,283 +1228,37 @@ private fun DrawerSwitchRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
                 color = if (enabled) tokens.textPrimary else tokens.textSecondary,
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
-            )
+            Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
         }
-        Spacer(modifier = Modifier.width(8.dp))
-        Switch(
-            checked = checked,
-            enabled = enabled,
-            onCheckedChange = onCheckedChange,
-        )
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun StreamQualityControls(
-    coreBridge: CoreBridge,
-    prefs: com.bugyuan64.telekin.data.PrefsSnapshot,
-    summary: com.bugyuan64.telekin.media.SupportedCodecsSummary,
-    clampNotice: String?,
+private fun SliderRow(
+    title: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
 ) {
     val tokens = TelekinTheme.tokens
-    var advancedOpen by rememberSaveable { mutableStateOf(false) }
-    var codecOpen by rememberSaveable { mutableStateOf(false) }
-    val maxFps = if (prefs.allowHighFps) QualityMath.HIGH_FPS_MAX else QualityMath.FPS_MAX
-    val activeCodecMime = when (prefs.defaultCodec) {
-        StreamCodecPreference.H264 -> MIME_VIDEO_AVC
-        StreamCodecPreference.H265 -> MIME_VIDEO_HEVC
-        StreamCodecPreference.AV1 -> MIME_VIDEO_AV1
-    }
-    val clamp = QualityMath.resolveEffectiveStreamClamp(
-        tier = prefs.qualityTier,
-        requestedFps = prefs.defaultFps,
-        customMaxWidth = prefs.customMaxWidth,
-        customBitrateKbps = prefs.customBitrateKbps,
-        codecMime = activeCodecMime,
-        summary = summary.takeIf { it.caps.isNotEmpty() },
-    )
-    val effectiveBitrate = clamp.effectiveBitrateKbps
-    val displayClampNotice = clampNotice ?: clamp.clampNotice
-
-    prefs.streamConfigMigrationNotice?.let { notice ->
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = tokens.accentPrimary.copy(alpha = 0.12f),
-            border = BorderStroke(1.dp, tokens.accentPrimary.copy(alpha = 0.4f)),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier.padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = notice,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textPrimary,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { coreBridge.dismissStreamMigrationNotice() }) {
-                    Text("知道了")
-                }
-            }
-        }
-    }
-
-    Text(
-        text = "画质",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        QualityTier.entries.forEach { tier ->
-            FilterChip(
-                selected = prefs.qualityTier == tier,
-                onClick = { coreBridge.setSessionQualityTier(tier) },
-                label = {
-                    Text(
-                        text = tier.label,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = tokens.accentPrimary.copy(alpha = 0.16f),
-                    selectedLabelColor = tokens.accentPrimary,
-                ),
-            )
-        }
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("帧率", style = MaterialTheme.typography.labelLarge, color = tokens.textPrimary)
-        Text(
-            text = if (clamp.fpsClamped) {
-                "${prefs.defaultFps}fps → 实际 ${clamp.effectiveFps}fps"
-            } else {
-                "${prefs.defaultFps}fps"
-            },
-            style = MaterialTheme.typography.labelLarge,
-            color = if (clamp.fpsClamped) tokens.statusWarn else tokens.accentPrimary,
-        )
-    }
-    Slider(
-        value = prefs.defaultFps.coerceIn(QualityMath.FPS_MIN, maxFps).toFloat(),
-        onValueChange = { raw ->
-            val stepped = ((raw / QualityMath.FPS_STEP).roundToInt() * QualityMath.FPS_STEP)
-                .coerceIn(QualityMath.FPS_MIN, maxFps)
-            coreBridge.setSessionFps(stepped)
-        },
-        valueRange = QualityMath.FPS_MIN.toFloat()..maxFps.toFloat(),
-        steps = ((maxFps - QualityMath.FPS_MIN) / QualityMath.FPS_STEP) - 1,
-    )
-    displayClampNotice?.let { notice ->
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = tokens.statusWarn.copy(alpha = 0.12f),
-            border = BorderStroke(1.dp, tokens.statusWarn.copy(alpha = 0.45f)),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = notice,
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.statusWarn,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.textPrimary,
+                modifier = Modifier.weight(1f),
             )
-        }
-    }
-
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text("目标码率", style = MaterialTheme.typography.labelLarge, color = tokens.textPrimary)
             Text(
-                text = if (prefs.customBitrateKbps != null) {
-                    "手动覆盖 · ${QualityMath.formatBitrateMbps(effectiveBitrate)}"
-                } else {
-                    "自动 · ${QualityMath.formatBitrateMbps(effectiveBitrate)}（随画质与帧率缩放）"
-                },
+                text = String.format(Locale.US, "%.2f", value),
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.textSecondary,
             )
         }
-        if (prefs.customBitrateKbps != null) {
-            TextButton(onClick = { coreBridge.setSessionCustomBitrate(null) }) {
-                Text("恢复自动")
-            }
-        }
-    }
-
-    TextButton(onClick = { advancedOpen = !advancedOpen }, modifier = Modifier.fillMaxWidth()) {
-        Text(if (advancedOpen) "收起高级设置" else "高级设置")
-    }
-    if (advancedOpen) {
-        val currentWidthCapFps = summary.maxFpsForWidth(activeCodecMime, prefs.defaultMaxWidth)
-        DrawerSwitchRow(
-            title = "解锁 120 fps",
-            subtitle = if (currentWidthCapFps in 1..119) {
-                "当前分辨率下本机解码上限为 ${currentWidthCapFps}fps，实际帧率将自动受限"
-            } else {
-                "将帧率滑块上限扩展至 120fps"
-            },
-            checked = prefs.allowHighFps,
-            onCheckedChange = { coreBridge.setSessionAllowHighFps(it) },
-        )
-
-        val customBitrate = prefs.customBitrateKbps
-        DrawerSwitchRow(
-            title = "自定义码率覆盖",
-            subtitle = if (customBitrate != null) {
-                "当前 ${QualityMath.formatBitrateMbps(customBitrate)}"
-            } else {
-                "关闭时按画质与帧率自动计算"
-            },
-            checked = customBitrate != null,
-            onCheckedChange = { enabled ->
-                coreBridge.setSessionCustomBitrate(if (enabled) effectiveBitrate else null)
-            },
-        )
-        if (customBitrate != null) {
-            Slider(
-                value = customBitrate.toFloat().coerceIn(300f, 50_000f),
-                onValueChange = { raw ->
-                    val stepped = ((raw / 100f).roundToInt() * 100).coerceIn(300, 50_000)
-                    coreBridge.setSessionCustomBitrate(stepped)
-                },
-                valueRange = 300f..50_000f,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        Text("自定义最大宽度覆盖", style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            listOf<Pair<Int?, String>>(
-                null to "跟随画质",
-                1280 to "720p",
-                1920 to "1080p",
-                2560 to "2K",
-                0 to "原画",
-            ).forEach { (width, label) ->
-                FilterChip(
-                    selected = prefs.customMaxWidth == width,
-                    onClick = { coreBridge.setSessionCustomMaxWidth(width) },
-                    label = { Text(label) },
-                )
-            }
-        }
-
-        HorizontalDivider(color = tokens.borderSubtle)
-        TextButton(onClick = { codecOpen = !codecOpen }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (codecOpen) "收起高级编码（实验）" else "高级编码（实验）")
-        }
-        if (codecOpen) {
-            Text(
-                text = "默认 H.264 硬解；以下选项为实验能力，仅在设备硬件支持时开放",
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.statusWarn,
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val codecs = buildList {
-                    add(StreamCodecPreference.H264 to "H.264")
-                    if (summary.hasHardwareHevc) add(StreamCodecPreference.H265 to "HEVC · 实验")
-                    if (summary.hasHardwareAv1) add(StreamCodecPreference.AV1 to "AV1 · 实验")
-                }
-                codecs.forEach { (codec, label) ->
-                    FilterChip(
-                        selected = prefs.defaultCodec == codec,
-                        onClick = { coreBridge.setSessionCodec(codec) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-            if (summary.supportsYuv444) {
-                FilterChip(
-                    selected = prefs.defaultChroma == StreamChromaPreference.YUV444,
-                    onClick = {
-                        val next = if (prefs.defaultChroma == StreamChromaPreference.YUV444) {
-                            StreamChromaPreference.YUV420
-                        } else {
-                            StreamChromaPreference.YUV444
-                        }
-                        coreBridge.setSessionChroma(next)
-                    },
-                    label = { Text("4:4:4 · 实验") },
-                )
-            }
-            if (summary.supports10Bit && summary.displaySupportsHdr10) {
-                FilterChip(
-                    selected = prefs.defaultColorDepth == StreamColorDepthPreference.BIT10_HDR10,
-                    onClick = {
-                        val next = if (prefs.defaultColorDepth == StreamColorDepthPreference.BIT10_HDR10) {
-                            StreamColorDepthPreference.BIT8
-                        } else {
-                            StreamColorDepthPreference.BIT10_HDR10
-                        }
-                        coreBridge.setSessionColorDepth(next)
-                    },
-                    label = { Text("HDR10 · 实验") },
-                )
-            }
-        }
+        Slider(value = value, onValueChange = onChange, valueRange = range)
     }
 }
 

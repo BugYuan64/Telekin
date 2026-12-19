@@ -1,4 +1,4 @@
-name: Release Windows & Android Apps
+name: Release Windows Host & Android App
 
 on:
   push:
@@ -7,16 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.2.0)'
+        description: 'Release tag name (e.g. v0.10.0)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.10.0'
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
-    name: Build Windows Desktop (All-in-One)
+    name: Build Windows Host (Tauri minimal shell)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -29,29 +29,15 @@ jobs:
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo artifacts
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: 'apps/web/src-tauri -> target'
+          workspaces: 'apps/windows-host -> target'
 
-      - name: Install frontend dependencies & run tests
-        working-directory: apps/web
-        shell: pwsh
-        run: |
-          npm ci
-          npm run test
-
-      - name: Run Rust workspace unit & integration tests (3x host/ffi flake guard + ffmpeg loopback)
+      - name: Install FFmpeg (host tests / encoder probe)
         shell: pwsh
         run: |
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
@@ -59,6 +45,9 @@ jobs:
           }
           ffmpeg -version | Select-Object -First 1
 
+      - name: Run Rust workspace tests
+        shell: pwsh
+        run: |
           cargo test --workspace --exclude telekin-core --exclude telekin-host --exclude telekin-ffi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -71,7 +60,7 @@ jobs:
           cargo test -p telekin-core --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cargo test -p telekin-core --test host_loopback
+          cargo test -p telekin-core --test pairing_e2e
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           for ($i = 1; $i -le 3; $i++) {
@@ -80,13 +69,18 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Build Tauri Windows installers (NSIS & MSI)
-        working-directory: apps/web
+      - name: Install Tauri CLI (Rust, no Node required)
         shell: pwsh
-        env:
-          VITE_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
         run: |
-          npx tauri build --ci --bundles nsis,msi
+          if (-not (Get-Command cargo-tauri -ErrorAction SilentlyContinue)) {
+            cargo install tauri-cli --version "^2" --locked
+          }
+
+      - name: Build Windows Host installers (NSIS & MSI)
+        working-directory: apps/windows-host
+        shell: pwsh
+        run: |
+          cargo tauri build --ci --bundles nsis,msi
 
       - name: Stage standardized Windows release assets
         shell: pwsh
@@ -95,8 +89,8 @@ jobs:
           $outDir = "release-assets/windows"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $nsis = Get-ChildItem -Path "apps/web/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
-          $msi  = Get-ChildItem -Path "apps/web/src-tauri/target/release/bundle/msi" -Filter "*.msi" | Select-Object -First 1
+          $nsis = Get-ChildItem -Path "apps/windows-host/target/release/bundle/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $msi  = Get-ChildItem -Path "apps/windows-host/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
 
           if (-not $nsis) { throw "NSIS installer .exe not found" }
           if (-not $msi)  { throw "MSI installer .msi not found" }
@@ -113,7 +107,7 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    name: Build Android App (Native Compose + Rust Universal APK)
+    name: Build Android App (Native Compose + Rust Kernel + QR Pairing)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -170,10 +164,11 @@ jobs:
             cargo install cargo-ndk --locked
           fi
 
-      - name: Run Rust controller core & FFI unit tests (3x FFI flake guard)
+      - name: Run Rust protocol/signaling/core/ffi tests
         run: |
           set -euo pipefail
           cargo test -p telekin-protocol
+          cargo test -p telekin-signaling
           cargo test -p telekin-core --lib
           for i in 1 2 3; do
             echo "=== telekin-ffi run $i/3 ==="
@@ -219,8 +214,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
-            echo "ERROR: Android release signing secrets are required (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and optionally ANDROID_KEY_PASSWORD)." >&2
-            echo "Refusing to generate an ephemeral self-signed keystore because doing so breaks in-place APK upgrades." >&2
+            echo "ERROR: Android release signing secrets are required (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, optionally ANDROID_KEY_PASSWORD)." >&2
             exit 1
           fi
 
@@ -231,10 +225,8 @@ jobs:
           RAW_APK=$(find apps/android/app/build/outputs/apk/release -type f -name "*.apk" | head -n 1 || true)
           if [ -z "$RAW_APK" ]; then
             echo "ERROR: No built release APK found"
-            find apps/android/app/build/outputs/apk -type f || true
             exit 1
           fi
-          echo "Found raw APK: $RAW_APK"
 
           BUILD_TOOLS=$(ls -1d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           ZIPALIGN="$BUILD_TOOLS/zipalign"
@@ -307,29 +299,29 @@ jobs:
 
           (cd release-assets && sha256sum "$WIN_EXE" "$WIN_MSI" "$AND_APK" > SHA256SUMS.txt)
 
-          cat > release-notes.md <<EOF
-          ## Telekin ${TAG} 跨端客户端发布
+          cat > release-notes.md <<NOTES_EOF
+          ## Telekin ${TAG} 跨端发布（二维码绑定 · 无账号 · 零持久化信令）
 
-          支持 **WebRTC P2P 打洞直连 + 邮箱账号自动绑定 + 同账号单设备控制与单设备互斥独占**。
+          支持 **Android 扫描 Windows 被控端二维码绑定 + WebRTC P2P/TURN 低延迟远控 + 设备 Ed25519 签名鉴权**。
 
           ### 独立下载链接
 
           | 平台 | 客户端形态 | 下载链接 |
           | --- | --- | --- |
-          | **Windows (x64)** | 控/被控一体桌面端（NSIS 安装包，推荐） | [下载 ${WIN_EXE}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_EXE}) |
-          | **Windows (x64)** | 控/被控一体桌面端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
-          | **Android (ARM64 + ARMv7)** | 原生 Jetpack Compose + Rust 内核控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
+          | **Windows (x64)** | 被控端（NSIS 安装包，推荐） | [下载 ${WIN_EXE}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_EXE}) |
+          | **Windows (x64)** | 被控端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
+          | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### 使用说明
-          - **账号与连接**。客户端内置信令服务器，登录后可在「连接与外观」设置中自定义地址。注册账号时需输入通过邮箱收到的 6 位验证码。
-          - **Windows 控/被控一体客户端**。安装 FFmpeg 后，启动客户端并登录即可自动上线，允许同账号的其他设备远程控制本机。关闭窗口可最小化到系统托盘。
-          - **Android 原生控制端**。安装 APK 并登录同一邮箱，选择在线电脑即可自动横屏低延迟硬解远控，支持沉浸鼠标与相对触控操作。
+          - **Windows 被控端**：安装 FFmpeg 后启动客户端，自动连接信令并显示二维码；手机扫码后在电脑弹窗选择「允许本次 / 始终信任 / 拒绝」。关闭窗口最小化到系统托盘。
+          - **Android 控制端**：首次打开点击「扫码绑定」扫描电脑二维码；绑定信息仅保存在手机本机。首页点击已绑定电脑的「进入」，主页面顶部实时显示电脑窗口，点击窗口或按钮即可全屏横屏观看与控制。
+          - **服务端（自建）**：信令服务零持久化，仅内存路由；不再需要账号、邮件、数据库或网页控制端。
 
           ### 校验摘要（SHA-256）
           \`\`\`text
           $(cat release-assets/SHA256SUMS.txt)
           \`\`\`
-          EOF
+          NOTES_EOF
 
       - name: Create or update GitHub Release
         env:

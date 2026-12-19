@@ -3,15 +3,10 @@ package com.bugyuan64.telekin.ui.session
 import android.os.Build
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
-import android.view.Surface as AndroidSurface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
-import java.util.concurrent.atomic.AtomicReference
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,15 +18,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.HourglassTop
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.ZoomOutMap
+import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,14 +62,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.bugyuan64.telekin.core.CoreBridge
-import com.bugyuan64.telekin.core.toPref
 import com.bugyuan64.telekin.input.HapticCue
-import com.bugyuan64.telekin.input.KeyMappingMouseButton
 import com.bugyuan64.telekin.input.NormalizedPoint
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.input.TouchActionListener
@@ -86,9 +73,12 @@ import com.bugyuan64.telekin.input.TouchController
 import com.bugyuan64.telekin.input.computeContainedVideoRect
 import com.bugyuan64.telekin.input.computeMobileCursorDp
 import com.bugyuan64.telekin.ui.overlay.FloatingMouseOverlay
-import com.bugyuan64.telekin.ui.overlay.KeymapOverlay
 import com.bugyuan64.telekin.ui.overlay.PcKeyboardOverlay
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import uniffi.telekin_core.FfiAgentTaskReport
+import uniffi.telekin_core.FfiConsentState
+import uniffi.telekin_core.FfiConsentStatus
+import uniffi.telekin_core.FfiControlOwnershipState
 import uniffi.telekin_core.FfiCursorShape
 import uniffi.telekin_core.FfiMouseButton
 import uniffi.telekin_core.FfiSessionState
@@ -97,10 +87,14 @@ import java.util.Locale
 private val CURSOR_FILL_COLOR = Color(0xFFD8FF2E)
 private val CURSOR_STROKE_COLOR = Color(0xFF111827)
 
+/**
+ * 手机全屏横屏观看页：完整远控手势、键盘、鼠标悬浮键、HUD、控制中心与状态覆盖层。
+ */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun SessionScreen(
     coreBridge: CoreBridge,
+    onExitFullscreen: () -> Unit,
     onSuppressHardwareKeyboardChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -109,45 +103,36 @@ fun SessionScreen(
     val view = LocalView.current
 
     val sessionState by coreBridge.sessionState.collectAsState()
-    val sessionHostId by coreBridge.sessionHostId.collectAsState()
+    val binding by coreBridge.activeBinding.collectAsState()
+    val hostInfo by coreBridge.hostInfo.collectAsState()
     val sessionDetail by coreBridge.sessionDetail.collectAsState()
-    val consentState by coreBridge.consentState.collectAsState()
-    val hosts by coreBridge.hosts.collectAsState()
+    val errorMessage by coreBridge.errorMessage.collectAsState()
     val stats by coreBridge.stats.collectAsState()
-    val featureState by coreBridge.featureState.collectAsState()
     val renderedFps by coreBridge.renderedFps.collectAsState()
     val videoSize by coreBridge.videoSize.collectAsState()
-    val runningMacroName by coreBridge.runningMacroName.collectAsState()
-    val errorMessage by coreBridge.errorMessage.collectAsState()
     val prefs by coreBridge.prefsStore.state.collectAsState()
     val streamOpts by coreBridge.currentStreamOptions.collectAsState()
+    val consentState by coreBridge.consentState.collectAsState()
+    val featureState by coreBridge.featureState.collectAsState()
+    val ownershipState by coreBridge.ownershipState.collectAsState()
+    val agentTask by coreBridge.agentTask.collectAsState()
 
-    val hostName = remember(hosts, sessionHostId) {
-        hosts.firstOrNull { it.hostId == sessionHostId }?.displayName
-            ?.takeIf { it.isNotBlank() }
-            ?: sessionHostId
-            ?: "远程主机"
-    }
+    val hostName = binding?.hostName ?: hostInfo?.displayName ?: "远程电脑"
 
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
+    var drawerInitialTab by remember { mutableStateOf(DrawerTab.OPS) }
     var keyboardOpen by rememberSaveable { mutableStateOf(false) }
-    var keymapVisible by rememberSaveable { mutableStateOf(false) }
     var floatingMouseVisible by rememberSaveable { mutableStateOf(false) }
     var showDisconnectDialog by remember { mutableStateOf(false) }
 
-    // Hot-path graphicsLayer-only state holders: read ONLY inside graphicsLayer lambdas
-    // so pointer drags, pinches, and remote cursor updates trigger zero Compose recompositions.
     val cursorPositionState = remember { mutableStateOf(NormalizedPoint(0.5f, 0.5f)) }
     val cursorHiddenState = remember { mutableStateOf(coreBridge.cursorHidden.value) }
     val zoomState = remember { mutableFloatStateOf(1f) }
     val panXState = remember { mutableFloatStateOf(0f) }
     val panYState = remember { mutableFloatStateOf(0f) }
     val lastLocalCursorMoveAtMs = remember { mutableLongStateOf(0L) }
-
-    val isZoomed by remember {
-        derivedStateOf { zoomState.floatValue > TouchController.ZOOM_PAN_THRESHOLD }
-    }
+    val isZoomed by remember { derivedStateOf { zoomState.floatValue > TouchController.ZOOM_PAN_THRESHOLD } }
 
     val touchController = remember(coreBridge, view) {
         TouchController(
@@ -194,7 +179,6 @@ fun SessionScreen(
                         } else {
                             HapticFeedbackConstants.VIRTUAL_KEY
                         }
-
                         HapticCue.MIDDLE_CLICK -> HapticFeedbackConstants.CONTEXT_CLICK
                     }
                     view.performHapticFeedback(constant)
@@ -204,7 +188,6 @@ fun SessionScreen(
         )
     }
 
-    // Keep TouchController settings synchronized with PrefsStore.
     LaunchedEffect(prefs, density.density) {
         touchController.density = density.density
         touchController.touchMode = prefs.touchMode
@@ -216,7 +199,6 @@ fun SessionScreen(
         touchController.hapticFeedback = prefs.hapticFeedback
     }
 
-    // Keep TouchController viewport geometry synchronized with measured stage and decoded video size.
     val videoBox = remember(stageSize, videoSize) {
         computeContainedVideoRect(
             stageW = stageSize.width.toFloat(),
@@ -237,9 +219,6 @@ fun SessionScreen(
         }
     }
 
-    val boundSurfaceRef = remember { AtomicReference<AndroidSurface?>(null) }
-
-    // Sync remote cursor updates gently when user is not actively moving locally.
     DisposableEffect(coreBridge, touchController) {
         coreBridge.onRemoteCursorCallback = { remote ->
             val hidden = !remote.visible || remote.shape == FfiCursorShape.HIDDEN
@@ -254,9 +233,6 @@ fun SessionScreen(
         onDispose {
             coreBridge.onRemoteCursorCallback = null
             touchController.reset()
-            boundSurfaceRef.getAndSet(null)?.let { surface ->
-                coreBridge.videoDecoder.detachSurface(surface)
-            }
             onSuppressHardwareKeyboardChanged(false)
         }
     }
@@ -269,12 +245,7 @@ fun SessionScreen(
         when {
             drawerOpen -> drawerOpen = false
             keyboardOpen -> keyboardOpen = false
-            sessionState == FfiSessionState.FAILED -> coreBridge.dismissSession()
-            sessionState == FfiSessionState.CONNECTING ||
-                sessionState == FfiSessionState.PENDING_CONSENT ||
-                sessionState == FfiSessionState.NEGOTIATING -> coreBridge.cancelConnect()
-
-            else -> showDisconnectDialog = true
+            else -> onExitFullscreen()
         }
     }
 
@@ -291,7 +262,6 @@ fun SessionScreen(
             .clipToBounds()
             .onSizeChanged { stageSize = it },
     ) {
-        // Aspect-ratio-preserving native SurfaceView wired directly to MediaCodec
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -303,56 +273,18 @@ fun SessionScreen(
                     translationY = panYState.floatValue
                 },
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        holder.addCallback(
-                            object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(holder: SurfaceHolder) {
-                                    boundSurfaceRef.set(holder.surface)
-                                    coreBridge.videoDecoder.attachSurface(holder.surface)
-                                }
-
-                                override fun surfaceChanged(
-                                    holder: SurfaceHolder,
-                                    format: Int,
-                                    width: Int,
-                                    height: Int,
-                                ) {
-                                    if (holder.surface.isValid) {
-                                        boundSurfaceRef.set(holder.surface)
-                                        coreBridge.videoDecoder.attachSurface(holder.surface)
-                                    }
-                                }
-
-                                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                    boundSurfaceRef.compareAndSet(holder.surface, null)
-                                    coreBridge.videoDecoder.detachSurface(holder.surface)
-                                }
-                            },
-                        )
-                    }
-                },
-            )
+            RemoteVideoSurface(coreBridge = coreBridge, modifier = Modifier.fillMaxSize())
         }
 
-        // Full-stage native MotionEvent touch capture layer (Immersive & Trackpad only)
         if (sessionState == FfiSessionState.CONNECTED) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInteropFilter { motionEvent ->
-                        touchController.onTouchEvent(motionEvent)
-                    },
+                    .pointerInteropFilter { motionEvent -> touchController.onTouchEvent(motionEvent) },
             )
         }
 
-        // Zero-recomposition local virtual cursor arrow
-        if (sessionState == FfiSessionState.CONNECTED &&
-            stageSize.width > 0 &&
-            stageSize.height > 0
-        ) {
+        if (sessionState == FfiSessionState.CONNECTED && stageSize.width > 0 && stageSize.height > 0) {
             VirtualCursorArrow(
                 widthDp = cursorWidthDp,
                 heightDp = cursorHeightDp,
@@ -374,35 +306,6 @@ fun SessionScreen(
             )
         }
 
-        // Virtual Keymap Overlay (buttons, 8-way joysticks, radial wheels, multi-profile editor)
-        if (sessionState == FfiSessionState.CONNECTED && keymapVisible) {
-            KeymapOverlay(
-                profiles = prefs.keyMappingProfiles,
-                activeProfileId = prefs.activeKeyMappingProfileId,
-                opacity = prefs.keyMappingOpacity,
-                namedShortcuts = prefs.namedShortcuts,
-                onKeyEvent = { code, pressed -> coreBridge.sendKey(code, pressed) },
-                onShortcut = { codes -> coreBridge.sendShortcut(codes) },
-                onMouseButton = { button, pressed ->
-                    val cur = cursorPositionState.value
-                    coreBridge.sendMouseButton(
-                        button = button.toFfi(),
-                        pressed = pressed,
-                        x = cur.x.toDouble(),
-                        y = cur.y.toDouble(),
-                    )
-                },
-                onRunMacro = { macroId -> coreBridge.triggerNamedShortcutById(macroId) },
-                onUpdateProfile = { coreBridge.prefsStore.updateKeyMappingProfile(it) },
-                onSelectProfile = { coreBridge.prefsStore.activeKeyMappingProfileId = it },
-                onOpacityChange = { coreBridge.prefsStore.keyMappingOpacity = it },
-                onRestoreDefaults = { coreBridge.prefsStore.restoreDefaultKeyMappingProfiles() },
-                onImportProfile = { coreBridge.prefsStore.importKeyMappingProfile(it) },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-
-        // Floating Mouse Buttons + Vertical Scroll Track Overlay
         if (sessionState == FfiSessionState.CONNECTED && floatingMouseVisible) {
             FloatingMouseOverlay(
                 onMouseButton = { button, pressed ->
@@ -423,28 +326,35 @@ fun SessionScreen(
             )
         }
 
-        // Top collapsible HUD capsule + Diagnostics popover
         if (sessionState == FfiSessionState.CONNECTED) {
             SessionHud(
                 hostName = hostName,
                 sessionState = sessionState,
                 stats = stats,
-                featureState = featureState,
                 qualitySummary = run {
-                    val tier = streamOpts.qualityTier?.toPref() ?: prefs.qualityTier
                     val effFps = streamOpts.fps.toInt()
                     val effKbps = streamOpts.bitrateKbps.toInt()
-                    "${tier.label} · ${effFps}fps · ${String.format(Locale.US, "%.1f", effKbps / 1000.0)}M"
+                    "${qualityTierLabel(streamOpts.qualityTier)} · ${effFps}fps · ${
+                        String.format(Locale.US, "%.1f", effKbps / 1000.0)
+                    }M"
                 },
                 renderedFps = renderedFps,
                 videoSize = videoSize,
                 keyboardOpen = keyboardOpen,
-                keymapOpen = keymapVisible,
-                onOpenDrawer = { drawerOpen = true },
+                onOpenDrawer = {
+                    drawerInitialTab = DrawerTab.OPS
+                    drawerOpen = true
+                },
                 onToggleKeyboard = { keyboardOpen = !keyboardOpen },
-                onToggleKeymap = { keymapVisible = !keymapVisible },
                 onRequestKeyframe = { coreBridge.requestKeyframe() },
+                onExitFullscreen = onExitFullscreen,
                 onDisconnect = { showDisconnectDialog = true },
+                featureState = featureState,
+                agentActive = ownershipState?.mode == "builtin_agent" || ownershipState?.mode == "external_agent",
+                onOpenAgent = {
+                    drawerInitialTab = DrawerTab.AGENT
+                    drawerOpen = true
+                },
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
@@ -452,101 +362,41 @@ fun SessionScreen(
             )
         }
 
-        // Top-end floating status pills (Zoom reset & Running Macro stop pill)
-        val activeMacroName = runningMacroName?.takeIf { it.isNotBlank() }
-        if (sessionState == FfiSessionState.CONNECTED && (isZoomed || activeMacroName != null)) {
-            Column(
+        val agentMode = ownershipState?.mode
+        if (sessionState == FfiSessionState.CONNECTED &&
+            (agentMode == "builtin_agent" || agentMode == "external_agent")
+        ) {
+            AgentTakeoverBanner(
+                ownership = ownershipState,
+                agentTask = agentTask,
+                onTakeover = { coreBridge.requestHumanTakeover() },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 64.dp),
+            )
+        }
+
+        if (sessionState == FfiSessionState.CONNECTED && isZoomed) {
+            Surface(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
-                    .padding(top = 8.dp, end = 12.dp),
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(top = 8.dp, end = 12.dp)
+                    .graphicsLayer { translationY = 54.dp.toPx() }
+                    .clickableReset { touchController.resetViewportTransform() },
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xCC111827),
             ) {
-                if (isZoomed) {
-                    Surface(
-                        modifier = Modifier.clickable { touchController.resetViewportTransform() },
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color(0xCC111827),
-                        border = BorderStroke(1.dp, Color(0x44FFFFFF)),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.ZoomOutMap,
-                                contentDescription = "重置缩放",
-                                tint = tokens.accentPrimary,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = String.format(Locale.US, "%.1fx 重置", zoomState.floatValue),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                            )
-                        }
-                    }
-                }
-
-                if (activeMacroName != null) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = Color(0xDD111827),
-                        border = BorderStroke(1.dp, tokens.statusWarn.copy(alpha = 0.7f)),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bolt,
-                                contentDescription = null,
-                                tint = tokens.statusWarn,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Text(
-                                text = "执行宏: $activeMacroName",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 160.dp),
-                            )
-                            Surface(
-                                modifier = Modifier.clickable { coreBridge.stopRunningMacro() },
-                                shape = RoundedCornerShape(999.dp),
-                                color = tokens.statusDanger.copy(alpha = 0.24f),
-                                border = BorderStroke(1.dp, tokens.statusDanger.copy(alpha = 0.8f)),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Stop,
-                                        contentDescription = "停止宏",
-                                        tint = tokens.statusDanger,
-                                        modifier = Modifier.size(12.dp),
-                                    )
-                                    Text(
-                                        text = "停止",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = tokens.statusDanger,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                Text(
+                    text = "缩放 ${String.format(Locale.US, "%.1f", zoomState.floatValue)}× · 点击复位",
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                )
             }
         }
 
-        // PC Keyboard & IME Direct Input Overlay
         if (sessionState == FfiSessionState.CONNECTED && keyboardOpen) {
             PcKeyboardOverlay(
                 onKey = { code, pressed -> coreBridge.sendKey(code, pressed) },
@@ -557,29 +407,29 @@ fun SessionScreen(
             )
         }
 
-        // Modal side drawer (操作 / 画质屏幕 / 剪贴板文件 / 快捷指令)
         if (drawerOpen && sessionState == FfiSessionState.CONNECTED) {
             SessionDrawers(
                 coreBridge = coreBridge,
                 hostName = hostName,
                 floatingMouseVisible = floatingMouseVisible,
-                keymapVisible = keymapVisible,
+                initialTab = drawerInitialTab,
                 onToggleFloatingMouse = { floatingMouseVisible = it },
-                onToggleKeymap = { keymapVisible = it },
                 onDismiss = { drawerOpen = false },
             )
         }
 
-        // Connecting / Pending Consent / Negotiating / Failed StateCard overlays
         if (sessionState != FfiSessionState.CONNECTED) {
             SessionStateOverlayCard(
                 sessionState = sessionState,
                 hostName = hostName,
-                detail = sessionDetail ?: consentState?.reason ?: errorMessage,
-                consentHostName = consentState?.hostName,
-                onCancel = { coreBridge.cancelConnect() },
+                detail = sessionDetail ?: errorMessage,
+                consentState = consentState,
+                onCancel = {
+                    coreBridge.leaveSession()
+                    onExitFullscreen()
+                },
                 onRetry = { coreBridge.retryLastConnection() },
-                onBack = { coreBridge.dismissSession() },
+                onBack = onExitFullscreen,
             )
         }
     }
@@ -593,21 +443,25 @@ fun SessionScreen(
                 Button(
                     onClick = {
                         showDisconnectDialog = false
-                        coreBridge.disconnect()
+                        coreBridge.leaveSession()
+                        onExitFullscreen()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = tokens.statusDanger),
-                ) {
-                    Text("断开连接")
-                }
+                ) { Text("断开连接") }
             },
             dismissButton = {
-                TextButton(onClick = { showDisconnectDialog = false }) {
-                    Text("继续控制")
-                }
+                TextButton(onClick = { showDisconnectDialog = false }) { Text("继续控制") }
             },
         )
     }
 }
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun Modifier.clickableReset(onClick: () -> Unit): Modifier =
+    this.then(Modifier.pointerInteropFilter { event ->
+        if (event.action == android.view.MotionEvent.ACTION_UP) onClick()
+        true
+    })
 
 @Composable
 private fun VirtualCursorArrow(
@@ -646,7 +500,7 @@ private fun SessionStateOverlayCard(
     sessionState: FfiSessionState,
     hostName: String,
     detail: String?,
-    consentHostName: String?,
+    consentState: FfiConsentState?,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
@@ -674,100 +528,138 @@ private fun SessionStateOverlayCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                when (sessionState) {
-                    FfiSessionState.PENDING_CONSENT -> {
-                        Icon(
-                            imageVector = Icons.Rounded.HourglassTop,
-                            contentDescription = null,
-                            tint = tokens.statusWarn,
-                            modifier = Modifier.size(34.dp),
-                        )
-                        Text(
-                            text = "等待对方同意接入",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = tokens.textPrimary,
-                        )
-                        Text(
-                            text = "已在「${consentHostName?.takeIf { it.isNotBlank() } ?: hostName}」弹出确认提示，请等待主机用户允许。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        OutlinedButton(onClick = onCancel) {
-                            Text("取消申请")
-                        }
+                val failed = sessionState == FfiSessionState.FAILED ||
+                    sessionState == FfiSessionState.CLOSED ||
+                    sessionState == FfiSessionState.IDLE
+                if (failed) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = tokens.statusDanger,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Text(
+                        text = "连接已断开",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary,
+                    )
+                    Text(
+                        text = detail?.takeIf { it.isNotBlank() }
+                            ?: "与「$hostName」的连接已断开，请重试或返回。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.textSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(onClick = onBack) { Text("返回") }
+                        Button(
+                            onClick = onRetry,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tokens.accentPrimary,
+                                contentColor = tokens.accentForeground,
+                            ),
+                        ) { Text("重试连接") }
                     }
-
-                    FfiSessionState.FAILED -> {
-                        Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = tokens.statusDanger,
-                            modifier = Modifier.size(36.dp),
-                        )
-                        Text(
-                            text = "连接未能建立",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = tokens.textPrimary,
-                        )
-                        Text(
-                            text = detail?.takeIf { it.isNotBlank() }
-                                ?: "无法与「$hostName」建立媒体会话，请检查网络或主机状态。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            OutlinedButton(onClick = onBack) {
-                                Text("返回设备列表")
-                            }
-                            Button(
-                                onClick = onRetry,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = tokens.accentPrimary,
-                                    contentColor = tokens.accentForeground,
-                                ),
-                            ) {
-                                Text("重试连接")
-                            }
-                        }
-                    }
-
-                    else -> {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(32.dp),
-                            strokeWidth = 3.dp,
-                            color = tokens.accentPrimary,
-                        )
-                        Text(
-                            text = when (sessionState) {
-                                FfiSessionState.NEGOTIATING -> "正在协商媒体通道"
-                                else -> "正在连接 $hostName"
-                            },
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = tokens.textPrimary,
-                        )
-                        Text(
-                            text = detail?.takeIf { it.isNotBlank() }
-                                ?: "正在建立低延迟加密通道与硬件解码器...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        OutlinedButton(onClick = onCancel) {
-                            Text("取消连接")
-                        }
-                    }
+                } else {
+                    val pendingConsent = sessionState == FfiSessionState.PENDING_CONSENT ||
+                        consentState?.status == FfiConsentStatus.PENDING
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(32.dp),
+                        strokeWidth = 3.dp,
+                        color = tokens.accentPrimary,
+                    )
+                    Text(
+                        text = when {
+                            pendingConsent -> "等待电脑端确认"
+                            sessionState == FfiSessionState.NEGOTIATING -> "正在协商媒体通道"
+                            sessionState == FfiSessionState.AUTHENTICATING -> "正在验证设备身份"
+                            else -> "正在连接 $hostName"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.textPrimary,
+                    )
+                    Text(
+                        text = if (pendingConsent) {
+                            detail?.takeIf { it.isNotBlank() }
+                                ?: "已在「${consentState?.hostName?.takeIf { it.isNotBlank() } ?: hostName}」弹出确认提示，请等待主机用户允许本次控制。"
+                        } else {
+                            detail?.takeIf { it.isNotBlank() }
+                                ?: "正在建立低延迟加密通道与硬件解码器..."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.textSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                    OutlinedButton(onClick = onCancel) { Text("取消连接") }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentTakeoverBanner(
+    ownership: FfiControlOwnershipState?,
+    agentTask: FfiAgentTaskReport?,
+    onTakeover: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    val mode = ownership?.mode ?: return
+    val modeLabel = when (mode) {
+        "builtin_agent" -> "内置 Agent 操控中"
+        "external_agent" -> "外部 MCP Agent 操控中"
+        else -> return
+    }
+    val showProgress = agentTask?.status == "running" && agentTask.source == mode &&
+        (ownership.activeTaskId.isNullOrBlank() || agentTask.taskId == ownership.activeTaskId)
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = Color(0xE60F172A),
+        border = BorderStroke(1.dp, tokens.statusWarn.copy(alpha = 0.6f)),
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column {
+                Text(
+                    text = modeLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.statusWarn,
+                )
+                if (showProgress && agentTask != null) {
+                    val pct = agentTask.progressPercent.toInt().coerceIn(0, 100)
+                    val phase = agentTask.currentPhase.takeIf { it.isNotBlank() }
+                    Text(
+                        text = "$pct%" + (phase?.let { " · $it" } ?: ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFCBD5E1),
+                        maxLines = 1,
+                    )
+                }
+            }
+            Button(
+                onClick = onTakeover,
+                shape = RoundedCornerShape(999.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = tokens.accentPrimary,
+                    contentColor = tokens.accentForeground,
+                ),
+            ) {
+                Icon(Icons.Rounded.PanTool, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.size(4.dp))
+                Text("立即接管控制权", style = MaterialTheme.typography.labelSmall)
             }
         }
     }
@@ -777,14 +669,6 @@ private fun PointerButton.toFfi(): FfiMouseButton = when (this) {
     PointerButton.LEFT -> FfiMouseButton.LEFT
     PointerButton.RIGHT -> FfiMouseButton.RIGHT
     PointerButton.MIDDLE -> FfiMouseButton.MIDDLE
-}
-
-private fun KeyMappingMouseButton.toFfi(): FfiMouseButton = when (this) {
-    KeyMappingMouseButton.LEFT -> FfiMouseButton.LEFT
-    KeyMappingMouseButton.RIGHT -> FfiMouseButton.RIGHT
-    KeyMappingMouseButton.MIDDLE -> FfiMouseButton.MIDDLE
-    KeyMappingMouseButton.BACK -> FfiMouseButton.BACK
-    KeyMappingMouseButton.FORWARD -> FfiMouseButton.FORWARD
 }
 
 private const val REMOTE_CURSOR_SYNC_IDLE_MS = 450L

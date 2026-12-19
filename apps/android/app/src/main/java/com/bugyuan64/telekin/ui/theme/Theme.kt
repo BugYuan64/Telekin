@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Semantic color tokens mapped 1:1 from `apps/web/src/theme/themeStore.ts`.
+ * Semantic color tokens for the Android control UI (dark/light themes).
  */
 @Immutable
 data class TelekinTokens(

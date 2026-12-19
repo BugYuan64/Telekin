@@ -2,376 +2,280 @@ package com.bugyuan64.telekin.ui.settings
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.DarkMode
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.bugyuan64.telekin.BuildConfig
 import com.bugyuan64.telekin.core.CoreBridge
-import com.bugyuan64.telekin.media.QualityMath
-import com.bugyuan64.telekin.ui.session.StreamQualityControls
+import com.bugyuan64.telekin.data.MobileTouchMode
+import com.bugyuan64.telekin.ui.session.QualityControls
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import java.util.Locale
 
+/** 设置页：默认画质/帧率、触控手感、主题、音频与本机设备身份。 */
 @Composable
 fun SettingsScreen(
     coreBridge: CoreBridge,
     modifier: Modifier = Modifier,
 ) {
     val tokens = TelekinTheme.tokens
-    val user by coreBridge.user.collectAsState()
     val prefs by coreBridge.prefsStore.state.collectAsState()
-    val deviceCodecSummary by coreBridge.deviceCodecSummary.collectAsState()
-    val streamClampNotice by coreBridge.streamClampNotice.collectAsState()
-    val currentNetworkKind by coreBridge.currentNetworkKind.collectAsState()
-    val deviceIdDisplay by coreBridge.deviceIdDisplay.collectAsState()
-    val secureStorageAvailable by coreBridge.secureStorageAvailable.collectAsState()
-
-    var serverUrlDraft by rememberSaveable(prefs.signalingWsUrl) {
-        mutableStateOf(prefs.signalingWsUrl)
-    }
-    var savedHint by remember { mutableStateOf<String?>(null) }
-    var serverError by remember { mutableStateOf<String?>(null) }
-    var showLogoutDialog by remember { mutableStateOf(false) }
+    val identity by coreBridge.identity.collectAsState()
+    val bindings by coreBridge.bindings.collectAsState()
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.canvas)
-            .statusBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Text(
             text = "设置",
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             color = tokens.textPrimary,
         )
 
-        // Account Card
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = tokens.surface,
-            border = BorderStroke(1.dp, tokens.borderSubtle),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val initial = (user?.displayName?.firstOrNull()
-                    ?: user?.email?.firstOrNull()
-                    ?: 'T').uppercaseChar().toString()
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(tokens.accentPrimary.copy(alpha = 0.16f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = initial,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = tokens.accentPrimary,
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = user?.displayName?.ifBlank { "Telekin 用户" } ?: "未登录",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = tokens.textPrimary,
-                    )
-                    Text(
-                        text = user?.email.orEmpty(),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.textSecondary,
-                    )
-                }
-                OutlinedButton(
-                    onClick = { showLogoutDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, tokens.statusDanger.copy(alpha = 0.5f)),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Logout,
-                        contentDescription = null,
-                        tint = tokens.statusDanger,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("退出登录", color = tokens.statusDanger)
-                }
-            }
+        SettingsCard(title = "默认画质与帧率") {
+            QualityControls(coreBridge = coreBridge)
         }
 
-        // Signaling Server Card
-        SettingsSectionCard(
-            icon = Icons.Rounded.Dns,
-            title = "信令服务器",
-        ) {
-            OutlinedTextField(
-                value = serverUrlDraft,
-                onValueChange = {
-                    serverUrlDraft = it
-                    savedHint = null
-                    serverError = null
-                },
-                label = { Text("服务器地址 (WSS / HTTPS)") },
-                placeholder = { Text(BuildConfig.DEFAULT_SIGNALING_WS_URL) },
-                isError = serverError != null,
-                supportingText = serverError?.let { err ->
-                    {
+        SettingsCard(title = "外观") {
+            SwitchRow(
+                title = "深色主题",
+                subtitle = "切换深色 / 浅色界面",
+                checked = prefs.darkTheme,
+                onCheckedChange = { coreBridge.prefsStore.darkTheme = it },
+            )
+        }
+
+        SettingsCard(title = "触控与输入") {
+            Text(
+                text = "触控模式",
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.textPrimary,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    MobileTouchMode.IMMERSIVE to "沉浸鼠标",
+                    MobileTouchMode.TRACKPAD to "触控板",
+                ).forEach { (mode, label) ->
+                    val selected = prefs.touchMode == mode
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { coreBridge.prefsStore.touchMode = mode },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) tokens.accentPrimary.copy(alpha = 0.14f) else tokens.elevated,
+                        border = BorderStroke(1.dp, if (selected) tokens.accentPrimary else tokens.borderSubtle),
+                    ) {
                         Text(
-                            text = err,
-                            color = tokens.statusDanger,
+                            text = label,
+                            modifier = Modifier.padding(vertical = 9.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (selected) tokens.accentPrimary else tokens.textPrimary,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         )
                     }
-                },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = savedHint.orEmpty(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.statusOk,
-                    modifier = Modifier.weight(1f),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(
-                        onClick = {
-                            coreBridge.updateSignalingUrl(BuildConfig.DEFAULT_SIGNALING_WS_URL)
-                                .onSuccess { normalized ->
-                                    serverUrlDraft = normalized
-                                    serverError = null
-                                    savedHint = "已恢复默认地址"
-                                }
-                                .onFailure { err ->
-                                    savedHint = null
-                                    serverError = err.message ?: "默认服务器地址无效"
-                                }
-                        },
-                    ) {
-                        Text("恢复默认")
-                    }
-                    Button(
-                        onClick = {
-                            coreBridge.updateSignalingUrl(serverUrlDraft)
-                                .onSuccess { normalized ->
-                                    serverUrlDraft = normalized
-                                    serverError = null
-                                    savedHint = "已保存并应用"
-                                }
-                                .onFailure { err ->
-                                    savedHint = null
-                                    serverError = err.message ?: "服务器地址无效"
-                                }
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                    ) {
-                        Text("保存")
-                    }
                 }
             }
+            SliderSetting(
+                title = "指针灵敏度",
+                value = prefs.pointerSensitivity,
+                range = 0.25f..3.0f,
+                onChange = { coreBridge.prefsStore.pointerSensitivity = it },
+            )
+            SliderSetting(
+                title = "滚轮速度",
+                value = prefs.wheelSpeed,
+                range = 0.25f..3.0f,
+                onChange = { coreBridge.prefsStore.wheelSpeed = it },
+            )
+            HorizontalDivider(color = tokens.borderSubtle)
+            SwitchRow(
+                title = "自然滚动",
+                subtitle = "反向滚动方向",
+                checked = prefs.naturalScroll,
+                onCheckedChange = { coreBridge.prefsStore.naturalScroll = it },
+            )
+            SwitchRow(
+                title = "自适应指针曲线",
+                subtitle = "慢速精细移动与快速滑动",
+                checked = prefs.adaptivePointerCurve,
+                onCheckedChange = { coreBridge.prefsStore.adaptivePointerCurve = it },
+            )
+            SwitchRow(
+                title = "惯性滚动",
+                subtitle = "双指滑动松手继续滚动",
+                checked = prefs.inertialScroll,
+                onCheckedChange = { coreBridge.prefsStore.inertialScroll = it },
+            )
+            SwitchRow(
+                title = "触觉反馈",
+                subtitle = "点击/长按轻微震动",
+                checked = prefs.hapticFeedback,
+                onCheckedChange = { coreBridge.prefsStore.hapticFeedback = it },
+            )
+            SwitchRow(
+                title = "接收远端声音",
+                subtitle = "48kHz 立体声 Opus 低延迟音频",
+                checked = prefs.audioEnabled,
+                onCheckedChange = { coreBridge.setSessionAudioEnabled(it) },
+            )
+            SwitchRow(
+                title = "语音降噪 / AEC",
+                subtitle = "开启通信模式回声消除与麦克风协同",
+                checked = prefs.voiceAec,
+                onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
+            )
         }
 
-        // Appearance Card
-        SettingsSectionCard(
-            icon = Icons.Rounded.DarkMode,
-            title = "外观主题",
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+        SettingsCard(title = "已绑定电脑") {
+            Text(
+                text = "绑定关系仅保存在本机（已绑定 ${bindings.size} 台电脑），服务端不保存任何设备或账号信息。",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textSecondary,
+            )
+            bindings.forEach { binding ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = binding.hostName, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
+                        Text(text = binding.hostId, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
+                    }
                     Text(
-                        text = "深色模式",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = tokens.textPrimary,
-                    )
-                    Text(
-                        text = "控制中心与设置页采用 Studio Dark 配色",
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = "指纹 ${binding.hostFingerprint.ifBlank { "--" }}",
+                        style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary,
                     )
                 }
-                Switch(
-                    checked = prefs.darkTheme,
-                    onCheckedChange = { coreBridge.prefsStore.darkTheme = it },
-                )
             }
         }
 
-        // Unified Stream Quality Card
-        val defaultNetworkFps = QualityMath.defaultFpsForNetwork(currentNetworkKind)
-        SettingsSectionCard(
-            icon = Icons.Rounded.Tune,
-            title = "默认画质与帧率",
-        ) {
-            StreamQualityControls(
-                coreBridge = coreBridge,
-                prefs = prefs,
-                summary = deviceCodecSummary,
-                clampNotice = streamClampNotice,
-            )
-            HorizontalDivider(color = tokens.borderSubtle)
-            TextButton(
-                onClick = { coreBridge.resetStreamDefaults() },
-            ) {
-                Text("恢复默认（高清 / ${defaultNetworkFps}fps / 自动码率 / H.264）")
-            }
+        SettingsCard(title = "本机设备身份") {
+            InfoRow("控制端 ID", identity?.controllerId ?: "--")
+            InfoRow("设备名称", identity?.controllerName ?: "--")
+            InfoRow("公钥指纹", identity?.fingerprint?.ifBlank { "--" } ?: "--")
+            InfoRow("加密存储", if (coreBridge.pairingStore.isEncrypted) "Android Keystore 已启用" else "仅内存（加密存储不可用）")
         }
 
-        // About Card
-        SettingsSectionCard(
-            icon = Icons.Rounded.Info,
-            title = "关于 Telekin",
-        ) {
-            InfoRow("版本", "v${BuildConfig.VERSION_NAME} (Native Plan B)")
-            InfoRow("本机硬件解码", deviceCodecSummary.displayLabel)
-            InfoRow("设备标识", deviceIdDisplay.take(12).ifBlank { "初始化中..." })
-            InfoRow(
-                "凭据存储",
-                if (secureStorageAvailable) "Android Keystore 加密" else "仅内存会话模式",
+        SettingsCard(title = "关于") {
+            InfoRow("应用", "Telekin Android")
+            InfoRow("协议版本", "v3（二维码配对 / 设备签名鉴权 / Agent 三方控制权）")
+            Text(
+                text = "Telekin 远程控制安卓端：扫码绑定 Windows 电脑，主页面顶部实时显示电脑窗口，点击即可全屏横屏控制；控制中心保留完整画质/编解码/帧率、显示器、剪贴板/文件、隐私屏/SAS 与内置/外部 Agent 操控面板。",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textSecondary,
             )
         }
-
-        Spacer(modifier = Modifier.height(12.dp))
-    }
-
-    if (showLogoutDialog) {
-        AlertDialog(
-            onDismissRequest = { showLogoutDialog = false },
-            title = { Text("退出登录") },
-            text = { Text("确定要退出当前账号吗？本地令牌将被清除。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showLogoutDialog = false
-                        coreBridge.logout()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = tokens.statusDanger),
-                ) {
-                    Text("确认退出")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLogoutDialog = false }) {
-                    Text("取消")
-                }
-            },
-        )
     }
 }
 
 @Composable
-private fun SettingsSectionCard(
-    icon: ImageVector,
+private fun SettingsCard(
     title: String,
     content: @Composable () -> Unit,
 ) {
     val tokens = TelekinTheme.tokens
     Surface(
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         color = tokens.surface,
         border = BorderStroke(1.dp, tokens.borderSubtle),
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = tokens.accentPrimary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = tokens.textPrimary,
-                )
-            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textPrimary,
+            )
             content()
         }
     }
 }
 
 @Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val tokens = TelekinTheme.tokens
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
+            Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun SliderSetting(
+    title: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    val tokens = TelekinTheme.tokens
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(text = title, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary, modifier = Modifier.weight(1f))
+            Text(
+                text = String.format(Locale.US, "%.2f", value),
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+            )
+        }
+        Slider(value = value, onValueChange = onChange, valueRange = range)
+    }
+}
+
+@Composable
 private fun InfoRow(label: String, value: String) {
     val tokens = TelekinTheme.tokens
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = tokens.textSecondary,
-        )
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(text = label, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+        Spacer(modifier = Modifier.width(10.dp))
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
+            style = MaterialTheme.typography.bodySmall,
             color = tokens.textPrimary,
+            modifier = Modifier.weight(1f),
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
         )
     }
 }

@@ -10,6 +10,7 @@ bytes = "1.10"
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+qrcode = { version = "0.14", features = ["svg"] }
 jpeg-encoder = "0.6"
 png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }

@@ -1,10 +1,11 @@
 # Rust / Cargo
 /target/
 **/target/
+apps/windows-host/target/
 Cargo.lock
 
 # Tauri generated mobile projects (built cleanly in CI or via tauri android init)
-apps/web/src-tauri/gen/
+apps/windows-host/gen/
 # Native Android (Plan B) build artifacts & machine-local SDK config
 apps/android/.gradle/
 apps/android/.kotlin/
@@ -20,8 +21,6 @@ apps/android/app/src/main/jniLibs/
 # Node / Web
 node_modules/
 **/node_modules/
-apps/web/dist/
-apps/web/.vite/
 *.tsbuildinfo
 
 # Local config & secrets (keep *.example.* templates tracked)

@@ -1,0 +1,28 @@
+[package]
+name = "telekin-windows-host"
+version = "0.10.0"
+description = "Telekin Windows 被控端（二维码配对 + 极简状态壳）"
+authors = ["BugYuan64"]
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "telekin_windows_host_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "telekin-windows-host"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = ["tray-icon"] }
+telekin-host = { path = "../../crates/telekin-host" }
+telekin-protocol = { path = "../../crates/telekin-protocol" }
+tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

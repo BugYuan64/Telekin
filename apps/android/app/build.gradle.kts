@@ -67,8 +67,8 @@ android {
         applicationId = "com.bugyuan64.telekin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 900
-        versionName = "0.9.0"
+        versionCode = 1000
+        versionName = "0.10.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SIGNALING_WS_URL", "\"$telekinDefaultSignalingUrl\"")
@@ -294,6 +294,14 @@ dependencies {
 
     // Required by UniFFI Kotlin generated bindings to load libtelekin_core.so
     implementation("net.java.dev.jna:jna:5.15.0@aar")
+
+    // QR scanning (offline ZXing + CameraX)
+    val cameraxVersion = "1.3.4"
+    implementation("androidx.camera:camera-core:$cameraxVersion")
+    implementation("androidx.camera:camera-camera2:$cameraxVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraxVersion")
+    implementation("androidx.camera:camera-view:$cameraxVersion")
+    implementation("com.google.zxing:core:3.5.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

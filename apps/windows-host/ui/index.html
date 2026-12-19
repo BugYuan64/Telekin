@@ -1,0 +1,822 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Telekin 被控端</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070d18;
+      --bg-soft: #0d1626;
+      --card: #111c2f;
+      --card-2: #0e1829;
+      --border: #233550;
+      --border-strong: #2f4869;
+      --text: #e8f0fb;
+      --muted: #8fa3be;
+      --accent: #38bdf8;
+      --accent-2: #22d3ee;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --danger: #fb7185;
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background:
+        radial-gradient(1100px 500px at 90% -10%, rgba(56, 189, 248, .16), transparent 60%),
+        radial-gradient(900px 480px at -10% 110%, rgba(34, 211, 238, .10), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      font-size: 14px;
+    }
+    .app { max-width: 1180px; margin: 0 auto; }
+
+    header {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+      margin-bottom: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 44px; height: 44px; border-radius: 13px;
+      background: linear-gradient(140deg, #0ea5e9, #22d3ee);
+      display: grid; place-items: center; color: #04121f; font-weight: 800; font-size: 20px;
+      box-shadow: 0 8px 24px rgba(14, 165, 233, .32);
+    }
+    h1 { font-size: 21px; margin: 0; letter-spacing: .2px; }
+    .sub { color: var(--muted); font-size: 12px; margin-top: 3px; line-height: 1.5; }
+    .header-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 11px; border-radius: 999px; font-size: 12px;
+      background: rgba(27, 42, 64, .8); border: 1px solid var(--border-strong); color: var(--text);
+      white-space: nowrap;
+    }
+    .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+    .pill.ok { color: #86efac; border-color: #1d6b45; background: rgba(15, 43, 32, .85); }
+    .pill.ok .dot { background: var(--ok); box-shadow: 0 0 10px rgba(74, 222, 128, .7); }
+    .pill.warn { color: #fde68a; border-color: #7a5a17; background: rgba(42, 33, 16, .85); }
+    .pill.warn .dot { background: var(--warn); }
+    .pill.danger { color: #fecdd3; border-color: #7f2b3a; background: rgba(43, 20, 25, .85); }
+    .pill.danger .dot { background: var(--danger); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(340px, 1fr) minmax(380px, 1.12fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+    .card {
+      background: linear-gradient(180deg, rgba(19, 30, 50, .96), rgba(14, 24, 41, .96));
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: 0 12px 32px rgba(2, 8, 20, .28);
+    }
+    .card-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    .card-title h2 { margin: 0; font-size: 15px; font-weight: 650; }
+    .card-title .hint { color: var(--muted); font-size: 12px; font-weight: 400; }
+
+    .row { display: flex; align-items: center; gap: 10px; }
+    .between { justify-content: space-between; }
+    .wrap { flex-wrap: wrap; }
+    .grow { flex: 1; min-width: 0; }
+
+    button {
+      border: 1px solid var(--border-strong); background: #17283f; color: var(--text);
+      padding: 8px 12px; border-radius: 10px; cursor: pointer; font-size: 13px;
+      transition: background .15s ease, border-color .15s ease, transform .05s ease;
+      font-family: inherit; white-space: nowrap;
+    }
+    button:hover:not(:disabled) { background: #1e3350; border-color: #45658f; }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button.primary {
+      background: linear-gradient(135deg, #0ea5e9, #22d3ee); border-color: transparent;
+      color: #04121f; font-weight: 700;
+    }
+    button.primary:hover:not(:disabled) { filter: brightness(1.07); background: linear-gradient(135deg, #0ea5e9, #22d3ee); }
+    button.danger { background: #331820; border-color: #7a3442; color: #fda4af; }
+    button.danger:hover:not(:disabled) { background: #411e28; border-color: #a84456; }
+    button.ghost { background: transparent; }
+    button.sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
+    button:disabled { opacity: .42; cursor: not-allowed; }
+
+    .qr-card { background: #ffffff; border-radius: 14px; padding: 12px; }
+    #qrWrap {
+      min-height: 286px; display: flex; align-items: center; justify-content: center;
+    }
+    #qrWrap svg { width: 276px; height: 276px; display: block; }
+    .placeholder { color: #64748b; font-size: 13px; text-align: center; padding: 20px; line-height: 1.7; }
+    #qrWrap .placeholder strong { color: #334155; display: block; margin-bottom: 4px; font-size: 14px; }
+    .qr-meter { height: 4px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin-top: 10px; }
+    .qr-meter-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #0ea5e9, #22d3ee); transition: width .4s linear; }
+
+    .status-banner {
+      margin-top: 12px; padding: 10px 12px; border-radius: 11px; font-size: 12px; line-height: 1.6;
+      background: rgba(56, 189, 248, .08); border: 1px solid rgba(56, 189, 248, .24);
+      color: #bae6fd;
+    }
+    .status-banner.warn { background: rgba(251, 191, 36, .08); border-color: rgba(251, 191, 36, .3); color: #fde68a; }
+    .status-banner.danger { background: rgba(251, 113, 133, .08); border-color: rgba(251, 113, 133, .3); color: #fecdd3; }
+    .status-banner.ok { background: rgba(74, 222, 128, .08); border-color: rgba(74, 222, 128, .28); color: #bbf7d0; }
+
+    .meta-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; margin-top: 12px;
+    }
+    .meta-item { min-width: 0; }
+    .meta-item .k { font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+    .meta-item .v {
+      font-size: 12px; color: #dbe7f6; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mono { font-family: "Cascadia Code", Consolas, monospace; letter-spacing: .1px; }
+    .error-line { margin-top: 10px; color: #fda4af; font-size: 12px; min-height: 16px; line-height: 1.5; }
+
+    .list-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 9px 0; border-bottom: 1px solid #1d2d45; font-size: 13px;
+    }
+    .list-item:last-child { border-bottom: none; padding-bottom: 0; }
+    .list-item:first-child { padding-top: 0; }
+    .muted { color: var(--muted); font-size: 12px; line-height: 1.55; }
+
+    .stats-strip {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+    }
+    .stat {
+      background: rgba(13, 22, 38, .75); border: 1px solid var(--border);
+      border-radius: 11px; padding: 9px 10px; min-width: 0;
+    }
+    .stat .k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .stat .v { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      font-size: 11px; padding: 4px 8px; border-radius: 7px;
+      background: #15243a; border: 1px solid #2b405e; color: #cfe0f4;
+    }
+    .chip.ok { color: #86efac; border-color: #246a48; background: #0f2a1f; }
+    .chip.off { color: #7f90a8; border-color: #28384f; background: #111c2e; }
+    .chip.warn { color: #fde68a; border-color: #705416; background: #261e0f; }
+
+    .service-status {
+      display: flex; align-items: center; gap: 12px; padding: 12px;
+      border-radius: 12px; background: rgba(13, 22, 38, .78); border: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .service-icon {
+      width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
+      background: #172b44; color: var(--accent); font-size: 18px; flex: none;
+    }
+    .service-status.ok .service-icon { color: var(--ok); background: rgba(15, 43, 32, .9); }
+    .service-status.warn .service-icon { color: var(--warn); background: rgba(42, 33, 16, .9); }
+    .service-status .name { font-size: 13px; font-weight: 650; }
+    .service-status .detail { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.45; word-break: break-word; }
+
+    .ipc-box {
+      display: flex; align-items: center; gap: 10px; padding: 10px 12px; margin-top: 10px;
+      border-radius: 11px; background: rgba(56, 189, 248, .06); border: 1px dashed rgba(56, 189, 248, .32);
+    }
+    .ipc-box .pipe { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; color: #7dd3fc; }
+    .ipc-box .desc { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.5; }
+
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid .full { grid-column: 1 / -1; }
+    label { font-size: 11.5px; color: var(--muted); display: block; margin-bottom: 5px; }
+    input, select {
+      width: 100%; background: #0a1322; border: 1px solid #2a3e59; color: var(--text);
+      border-radius: 9px; padding: 8px 10px; font-size: 13px; outline: none; font-family: inherit;
+      transition: border-color .15s ease, box-shadow .15s ease;
+    }
+    input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, .12); }
+    input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+    .toggle-row {
+      display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+      background: rgba(10, 19, 34, .65); border: 1px solid #22344e; border-radius: 9px;
+      cursor: pointer; user-select: none;
+    }
+    .toggle-row label { margin: 0; color: #cbd9eb; font-size: 12.5px; cursor: pointer; }
+
+    .actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; max-width: min(420px, calc(100vw - 40px));
+      padding: 10px 14px; border-radius: 11px; font-size: 12.5px; line-height: 1.5;
+      background: #12233a; border: 1px solid #2c5c82; color: #dbeafe;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+      opacity: 0; transform: translateY(8px); pointer-events: none;
+      transition: opacity .2s ease, transform .2s ease; z-index: 50;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.ok { border-color: #246a48; color: #bbf7d0; }
+    .toast.warn { border-color: #705416; color: #fde68a; }
+    .toast.danger { border-color: #7f2b3a; color: #fecdd3; }
+
+    #modal {
+      position: fixed; inset: 0; background: rgba(2, 6, 15, .74); backdrop-filter: blur(5px);
+      display: none; align-items: center; justify-content: center; padding: 20px; z-index: 100;
+    }
+    #modal.show { display: flex; }
+    #modal .box {
+      width: 100%; max-width: 460px; background: linear-gradient(180deg, #142238, #0e1829);
+      border: 1px solid #355173; border-radius: 18px; padding: 20px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, .55);
+    }
+    #modal h2 { margin: 0 0 4px; font-size: 18px; }
+    #modal .modal-sub { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+    #modal .kv { display: grid; grid-template-columns: 78px 1fr; gap: 7px 10px; font-size: 13px; }
+    #modal .kv .k { color: var(--muted); }
+    #modal .kv .v { word-break: break-all; }
+    #modal .actions button { flex: 1; min-width: 110px; }
+
+    @media (max-width: 860px) {
+      body { padding: 14px; }
+      .layout { grid-template-columns: 1fr; }
+      .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 520px) {
+      .grid, .meta-grid { grid-template-columns: 1fr; }
+      header { flex-direction: column; }
+      .header-pills { justify-content: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <div class="logo">T</div>
+        <div>
+          <h1>Telekin 被控端</h1>
+          <div class="sub">Windows 仅作为被控端 · 免账号 · 手机扫码绑定 · 内置 Agent 与 MCP 被控服务</div>
+        </div>
+      </div>
+      <div class="header-pills">
+        <span class="pill"><span class="dot"></span>服务端零持久化</span>
+        <span id="platformPill" class="pill">Windows</span>
+        <span id="statusPill" class="pill"><span class="dot"></span>加载中</span>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- 左列：二维码、已绑定设备 -->
+      <div class="col">
+        <section class="card">
+          <div class="card-title">
+            <div>
+              <h2>手机扫码绑定</h2>
+              <div class="hint" id="qrHint">等待启动被控服务...</div>
+            </div>
+            <div class="row">
+              <button id="refreshQrBtn" class="sm">刷新二维码</button>
+              <button id="toggleHostBtn" class="primary sm">启动被控端</button>
+            </div>
+          </div>
+
+          <div class="qr-card">
+            <div id="qrWrap">
+              <div class="placeholder"><strong>二维码尚未生成</strong>启动被控端后，手机使用 Telekin Android 扫码即可绑定</div>
+            </div>
+            <div class="qr-meter"><div id="qrMeterFill" class="qr-meter-fill"></div></div>
+          </div>
+
+          <div id="lifecycleBanner" class="status-banner">正在读取被控端状态...</div>
+
+          <div class="meta-grid">
+            <div class="meta-item"><div class="k">主机名称</div><div class="v" id="hostName">--</div></div>
+            <div class="meta-item"><div class="k">主机 ID</div><div class="v mono" id="hostId">--</div></div>
+            <div class="meta-item"><div class="k">信令地址</div><div class="v" id="signalingUrl">--</div></div>
+            <div class="meta-item"><div class="k">主机公钥指纹</div><div class="v mono" id="hostFingerprint">--</div></div>
+          </div>
+          <div class="error-line" id="errorLine"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-title">
+            <div>
+              <h2>已绑定手机</h2>
+              <div class="hint">信任关系仅保存在本机 <span class="mono">trusted-controllers.json</span></div>
+            </div>
+            <button id="revokeAllBtn" class="danger sm">全部移除</button>
+          </div>
+          <div id="trustedList" class="muted">暂无已绑定手机</div>
+        </section>
+
+        <section class="card">
+          <div class="card-title"><h2>运行概览</h2></div>
+          <div class="stats-strip">
+            <div class="stat"><div class="k">编码器</div><div class="v" id="encoderLabel">--</div></div>
+            <div class="stat"><div class="k">显示器</div><div class="v" id="monitorCount">--</div></div>
+            <div class="stat"><div class="k">已信任手机</div><div class="v" id="trustedCount">0</div></div>
+            <div class="stat"><div class="k">当前控制</div><div class="v" id="activeController">--</div></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- 右列：服务/能力、Agent/MCP、设置 -->
+      <div class="col">
+        <section class="card">
+          <div class="card-title">
+            <div>
+              <h2>Windows 服务与 Host 能力</h2>
+              <div class="hint">用于无人值守被控与 Agent 接管（SCM 服务 / UAC / 虚拟显示器）</div>
+            </div>
+            <button id="refreshCapBtn" class="sm">刷新能力</button>
+          </div>
+
+          <div id="serviceStatus" class="service-status">
+            <div class="service-icon">⚙</div>
+            <div class="grow">
+              <div class="name" id="serviceName">TelekinHostService</div>
+              <div class="detail" id="serviceDetail">正在探测 Windows 服务状态...</div>
+            </div>
+          </div>
+
+          <div class="row wrap" style="margin-bottom:10px">
+            <button id="installServiceBtn" class="primary sm">安装并启动服务</button>
+            <button id="uninstallServiceBtn" class="danger sm">卸载服务</button>
+            <span class="muted" id="privilegeLabel"></span>
+          </div>
+
+          <div class="chips" id="capChips"></div>
+
+          <div class="ipc-box">
+            <div class="service-icon" style="width:34px;height:34px;font-size:15px">◈</div>
+            <div class="grow">
+              <div class="row between">
+                <span class="pipe" id="ipcPipe">\\.\pipe\telekin-host-ipc</span>
+                <span class="chip ok" id="ipcStateChip">已启用</span>
+              </div>
+              <div class="desc">本机 Agent / telekin-mcp 通过该命名管道接入被控端并申请控制权；可在下方设置中关闭。</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-title">
+            <div>
+              <h2>被控端设置</h2>
+              <div class="hint">修改并保存后会按需重启被控端服务</div>
+            </div>
+          </div>
+          <div class="grid">
+            <div class="full">
+              <label>信令 WebSocket 地址（wss://.../ws）</label>
+              <input id="signalingUrlInput" placeholder="wss://<SIGNALING_HOST>/ws" spellcheck="false" />
+            </div>
+            <div>
+              <label>电脑名称</label>
+              <input id="displayNameInput" />
+            </div>
+            <div>
+              <label>编码器</label>
+              <select id="encoderInput">
+                <option value="auto">auto（自动选择）</option>
+                <option value="amf">amf（AMD）</option>
+                <option value="nvenc">nvenc（NVIDIA）</option>
+                <option value="qsv">qsv（Intel）</option>
+                <option value="mf">mf（Media Foundation）</option>
+                <option value="x264">x264（软件）</option>
+              </select>
+            </div>
+            <div>
+              <label>帧率 FPS（5~120）</label>
+              <input id="fpsInput" type="number" min="5" max="120" />
+            </div>
+            <div>
+              <label>码率 kbps（300~50000）</label>
+              <input id="bitrateInput" type="number" min="300" max="50000" />
+            </div>
+            <div>
+              <label>最大宽度 px（0=原始）</label>
+              <input id="maxWidthInput" type="number" min="0" />
+            </div>
+            <div>
+              <label>采集显示器编号（从 0 开始）</label>
+              <input id="monitorIndexInput" type="number" min="0" />
+            </div>
+            <div>
+              <label>二维码有效期（30~900 秒）</label>
+              <input id="pairTtlInput" type="number" min="30" max="900" />
+            </div>
+            <div>
+              <label>FFmpeg 路径</label>
+              <input id="ffmpegInput" spellcheck="false" />
+            </div>
+            <div class="full">
+              <label>远程文件接收目录（留空默认保存到用户 Downloads\Telekin）</label>
+              <input id="fileReceiveDirInput" placeholder="例如 D:\TelekinDownloads" spellcheck="false" />
+            </div>
+            <div class="full row wrap" style="gap:8px">
+              <div class="toggle-row grow">
+                <input id="audioInput" type="checkbox" />
+                <label for="audioInput">采集系统音频（WASAPI → Opus）</label>
+              </div>
+              <div class="toggle-row grow">
+                <input id="clipboardInput" type="checkbox" />
+                <label for="clipboardInput">双向剪贴板（文本 / 富文本 / 图片）</label>
+              </div>
+            </div>
+            <div class="full row wrap" style="gap:8px">
+              <div class="toggle-row grow">
+                <input id="ipcInput" type="checkbox" />
+                <label for="ipcInput">启用 Agent / MCP 命名管道（IPC）</label>
+              </div>
+              <div class="toggle-row grow">
+                <input id="testPatternInput" type="checkbox" />
+                <label for="testPatternInput">测试图案（无显示器/调试）</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="saveSettingsBtn" class="primary">保存并应用</button>
+            <button id="probeBtn">检测编码器与显示器</button>
+            <span class="muted" id="detectResult"></span>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal" role="dialog" aria-modal="true">
+    <div class="box">
+      <h2 id="modalTitle">手机请求配对</h2>
+      <div class="modal-sub" id="modalSub">请确认是否允许该设备控制本机</div>
+      <div class="kv" id="modalMeta"></div>
+      <div class="actions">
+        <button class="primary" data-decision="always">始终信任</button>
+        <button data-decision="allow_once">允许本次</button>
+        <button class="danger" data-decision="reject">拒绝</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status"></div>
+
+  <script>
+    const { invoke } = window.__TAURI__.core;
+    const { listen } = window.__TAURI__.event;
+
+    const IPC_PIPE = '\\.\pipe\telekin-host-ipc';
+    const $ = (id) => document.getElementById(id);
+    let status = null;
+    let settings = null;
+    let capabilities = null;
+    let promptId = null;
+    let toastTimer = null;
+
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function toast(message, tone = '') {
+      const el = $('toast');
+      el.textContent = message;
+      el.className = 'toast show ' + tone;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.className = 'toast ' + tone; }, 3600);
+    }
+
+    function lifecycleInfo(lifecycle) {
+      switch (lifecycle) {
+        case 'online': return { label: '等待扫码绑定', tone: 'ok', banner: '二维码已就绪，等待 Android 手机扫描绑定。', bannerTone: 'ok' };
+        case 'connecting': return { label: '正在连接信令', tone: 'warn', banner: '正在连接零持久化信令服务并生成一次性二维码...', bannerTone: 'warn' };
+        case 'controlling': return { label: '正在被远程控制', tone: 'ok', banner: '手机已通过设备签名鉴权并接入，本机桌面正在被远程控制。', bannerTone: 'ok' };
+        case 'error': return { label: '连接异常', tone: 'danger', banner: '被控端连接异常，请检查信令地址与网络后重试。', bannerTone: 'danger' };
+        default: return { label: '已停止', tone: '', banner: '被控端当前已停止，点击「启动被控端」开始等待手机扫码绑定。', bannerTone: '' };
+      }
+    }
+
+    function renderStatus(next) {
+      status = next;
+      const info = lifecycleInfo(status.lifecycle);
+      const pill = $('statusPill');
+      pill.className = 'pill ' + info.tone;
+      pill.innerHTML = '<span class="dot"></span>' + escapeHtml(info.label);
+      $('hostName').textContent = status.display_name || '--';
+      $('hostId').textContent = status.host_id || '--';
+      $('signalingUrl').textContent = status.signaling_url || '--';
+      $('hostFingerprint').textContent = status.fingerprint || '--';
+      $('encoderLabel').textContent = status.encoder_label || '--';
+      $('monitorCount').textContent = status.monitor_count != null ? String(status.monitor_count) + ' 台' : '--';
+      $('trustedCount').textContent = String(status.trusted_controller_count ?? 0);
+      $('activeController').textContent = status.active_controller_name || '无';
+      $('errorLine').textContent = status.message || '';
+
+      const banner = $('lifecycleBanner');
+      const bannerText = status.lifecycle === 'controlling' && status.active_controller_name
+        ? '正在被「' + status.active_controller_name + '」远程控制。'
+        : info.banner;
+      banner.textContent = status.lifecycle === 'error' && status.message ? status.message : bannerText;
+      banner.className = 'status-banner ' + info.bannerTone;
+
+      const qrWrap = $('qrWrap');
+      const running = status.lifecycle !== 'stopped' && status.lifecycle !== 'error';
+      $('toggleHostBtn').textContent = running ? '停止被控端' : '启动被控端';
+      $('toggleHostBtn').className = running ? 'danger sm' : 'primary sm';
+      $('refreshQrBtn').disabled = !running;
+
+      if (status.qr_svg) {
+        if (qrWrap.dataset.qrUri !== (status.qr_uri || '')) {
+          qrWrap.innerHTML = status.qr_svg;
+          qrWrap.dataset.qrUri = status.qr_uri || '';
+        }
+      } else {
+        qrWrap.dataset.qrUri = '';
+        const title = status.lifecycle === 'connecting' ? '正在生成二维码' : '二维码尚未生成';
+        const sub = status.lifecycle === 'connecting'
+          ? '正在连接信令服务，请稍候...'
+          : '启动被控端后，手机使用 Telekin Android 扫码即可绑定';
+        qrWrap.innerHTML = '<div class="placeholder"><strong>' + title + '</strong>' + sub + '</div>';
+      }
+      updateQrCountdown();
+    }
+
+    function updateQrCountdown() {
+      let percent = 0;
+      if (status && status.qr_svg && status.expires_at_ms) {
+        const left = Math.max(0, status.expires_at_ms - Date.now());
+        $('qrHint').textContent = '请用 Android 手机扫描 · 约 ' + Math.ceil(left / 1000) + ' 秒后自动刷新';
+        const ttl = Math.max(30, (settings && settings.pair_ttl_secs) || 180) * 1000;
+        percent = Math.min(100, Math.max(0, (left / ttl) * 100));
+      } else if (status) {
+        $('qrHint').textContent = status.lifecycle === 'connecting' ? '正在连接信令服务...' : '等待启动被控服务...';
+      }
+      $('qrMeterFill').style.width = percent.toFixed(1) + '%';
+    }
+
+    function renderTrusted(list) {
+      const wrap = $('trustedList');
+      if (!list || list.length === 0) {
+        wrap.innerHTML = '<div class="muted">暂无已绑定手机</div>';
+        return;
+      }
+      wrap.innerHTML = '';
+      for (const item of list) {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        const info = document.createElement('div');
+        info.className = 'grow';
+        info.innerHTML = '<div style="font-weight:600">' + escapeHtml(item.controller_name) + '</div>' +
+          '<div class="muted mono">' + escapeHtml(item.controller_id) + ' · 指纹 ' + escapeHtml(item.fingerprint || '--') + '</div>';
+        const btn = document.createElement('button');
+        btn.className = 'danger sm';
+        btn.textContent = '移除';
+        btn.onclick = async () => {
+          try {
+            await invoke('revoke_controller', { controllerId: item.controller_id });
+            toast('已移除绑定设备：' + item.controller_name, 'ok');
+            await refreshTrusted();
+          } catch (err) { toast(String(err), 'danger'); }
+        };
+        row.appendChild(info);
+        row.appendChild(btn);
+        wrap.appendChild(row);
+      }
+    }
+
+    async function refreshTrusted() {
+      const list = await invoke('list_trusted_controllers');
+      renderTrusted(list);
+    }
+
+    function fillSettings(s) {
+      settings = s;
+      $('signalingUrlInput').value = s.signaling_url || '';
+      $('displayNameInput').value = s.display_name || '';
+      $('encoderInput').value = s.encoder || 'auto';
+      $('fpsInput').value = s.fps ?? 30;
+      $('bitrateInput').value = s.bitrate_kbps ?? 4000;
+      $('maxWidthInput').value = s.max_width ?? 1920;
+      $('monitorIndexInput').value = s.monitor_index ?? 0;
+      $('pairTtlInput').value = s.pair_ttl_secs ?? 180;
+      $('ffmpegInput').value = s.ffmpeg_path || 'ffmpeg';
+      $('fileReceiveDirInput').value = s.file_receive_dir || '';
+      $('audioInput').checked = !!s.audio_enabled;
+      $('clipboardInput').checked = !!s.clipboard_enabled;
+      $('ipcInput').checked = s.ipc_enabled !== false;
+      $('testPatternInput').checked = !!s.test_pattern;
+      renderIpcState();
+    }
+
+    function renderIpcState() {
+      const enabled = $('ipcInput').checked;
+      const chip = $('ipcStateChip');
+      chip.textContent = enabled ? '已启用' : '已关闭';
+      chip.className = 'chip ' + (enabled ? 'ok' : 'off');
+    }
+
+    function collectSettings() {
+      const clampInt = (id, fallback, min, max) => {
+        const n = Number($(id).value);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, Math.round(n)));
+      };
+      return {
+        signaling_url: $('signalingUrlInput').value.trim(),
+        display_name: $('displayNameInput').value.trim(),
+        encoder: $('encoderInput').value,
+        fps: clampInt('fpsInput', 30, 5, 120),
+        bitrate_kbps: clampInt('bitrateInput', 4000, 300, 50000),
+        max_width: clampInt('maxWidthInput', 1920, 0, 16384),
+        monitor_index: clampInt('monitorIndexInput', 0, 0, 16),
+        pair_ttl_secs: clampInt('pairTtlInput', 180, 30, 900),
+        ffmpeg_path: $('ffmpegInput').value.trim() || 'ffmpeg',
+        file_receive_dir: $('fileReceiveDirInput').value.trim(),
+        audio_enabled: $('audioInput').checked,
+        clipboard_enabled: $('clipboardInput').checked,
+        ipc_enabled: $('ipcInput').checked,
+        test_pattern: $('testPatternInput').checked,
+      };
+    }
+
+    const privilegeLabels = {
+      standard_user: '标准用户',
+      elevated_admin: '管理员权限',
+      system_service: '系统服务（SYSTEM）',
+    };
+
+    function renderCapabilities(snapshot) {
+      capabilities = snapshot;
+      if (!snapshot) return;
+      $('platformPill').textContent = 'Windows · ' + (privilegeLabels[snapshot.privilege_level] || snapshot.privilege_level);
+      $('privilegeLabel').textContent = '当前权限：' + (privilegeLabels[snapshot.privilege_level] || snapshot.privilege_level);
+
+      const box = $('serviceStatus');
+      const running = snapshot.service_running;
+      const installed = snapshot.service_installed;
+      box.className = 'service-status ' + (running ? 'ok' : installed ? 'warn' : '');
+      $('serviceName').textContent = running ? 'TelekinHostService · 运行中' : installed ? 'TelekinHostService · 已安装未运行' : 'TelekinHostService · 未安装';
+      $('serviceDetail').textContent = snapshot.service_detail || '--';
+      $('installServiceBtn').disabled = installed;
+      $('uninstallServiceBtn').disabled = !installed;
+
+      const chips = [];
+      chips.push('<span class="chip ' + (snapshot.can_send_sas ? 'ok' : 'off') + '">SAS Ctrl+Alt+Del ' + (snapshot.can_send_sas ? '可用' : '不可用') + '</span>');
+      chips.push('<span class="chip ' + (snapshot.virtual_display_driver ? 'ok' : 'off') + '">虚拟显示器 ' +
+        (snapshot.virtual_display_driver ? escapeHtml(snapshot.virtual_display_driver) + ' ×' + snapshot.virtual_monitor_count : '未安装') + '</span>');
+      const codecNames = { h264: 'H.264', h265: 'H.265/HEVC', av1: 'AV1' };
+      for (const codec of (snapshot.supported_codecs || [])) {
+        chips.push('<span class="chip ok">' + escapeHtml(codecNames[codec] || codec) + '</span>');
+      }
+      chips.push('<span class="chip ' + (snapshot.supports_yuv444 ? 'ok' : 'off') + '">4:4:4 真彩 ' + (snapshot.supports_yuv444 ? '支持' : '不支持') + '</span>');
+      chips.push('<span class="chip ' + (snapshot.supports_hdr10 ? 'ok' : 'off') + '">HDR10 ' + (snapshot.supports_hdr10 ? '支持' : '不支持') + '</span>');
+      $('capChips').innerHTML = chips.join('');
+    }
+
+    async function refreshCapabilities(showToast = false) {
+      try {
+        const snapshot = await invoke('probe_stage3_capabilities', {
+          ffmpegPath: $('ffmpegInput').value.trim() || null,
+        });
+        renderCapabilities(snapshot);
+        if (showToast) toast('能力状态已刷新', 'ok');
+      } catch (err) {
+        if (showToast) toast('能力探测失败：' + String(err), 'danger');
+      }
+    }
+
+    async function manageService(action, successMessage) {
+      try {
+        const result = await invoke('manage_windows_service', { action });
+        renderCapabilities(result.snapshot);
+        toast(result.message || successMessage, result.ok ? 'ok' : 'warn');
+      } catch (err) {
+        toast(String(err), 'danger');
+      }
+    }
+
+    function showPrompt(event) {
+      promptId = event.request_id;
+      $('modalTitle').textContent = event.kind === 'reconnect' ? '已绑定手机请求重新连接' : '新手机请求配对';
+      $('modalSub').textContent = '请确认是否允许该设备控制本机桌面';
+      $('modalMeta').innerHTML =
+        '<div class="k">设备名称</div><div class="v"><strong>' + escapeHtml(event.controller_name) + '</strong></div>' +
+        '<div class="k">设备标识</div><div class="v mono">' + escapeHtml(event.controller_id) + '</div>' +
+        '<div class="k">公钥指纹</div><div class="v mono">' + escapeHtml(event.fingerprint || '--') + '</div>' +
+        '<div class="k">说明</div><div class="v muted">「始终信任」写入本机信任列表，后续自动连接；「允许本次」仅放行本次；「拒绝」立即终止请求。</div>';
+      $('modal').classList.add('show');
+    }
+
+    async function respond(decision) {
+      if (!promptId) return;
+      const id = promptId;
+      promptId = null;
+      $('modal').classList.remove('show');
+      try {
+        await invoke('respond_pairing', { requestId: id, decision });
+        await refreshTrusted();
+        toast(decision === 'reject' ? '已拒绝该设备请求' : decision === 'always' ? '已信任该设备' : '已允许本次控制', decision === 'reject' ? 'warn' : 'ok');
+      } catch (err) { toast(String(err), 'danger'); }
+    }
+
+    document.querySelectorAll('#modal button').forEach((btn) => {
+      btn.onclick = () => respond(btn.dataset.decision);
+    });
+
+    $('toggleHostBtn').onclick = async () => {
+      try {
+        if (status && status.lifecycle !== 'stopped' && status.lifecycle !== 'error') {
+          renderStatus(await invoke('stop_host'));
+          toast('被控端已停止', 'warn');
+        } else {
+          renderStatus(await invoke('start_host', { settings: collectSettings() }));
+        }
+      } catch (err) {
+        $('errorLine').textContent = String(err);
+        toast(String(err), 'danger');
+      }
+    };
+
+    $('refreshQrBtn').onclick = async () => {
+      try {
+        await invoke('refresh_qr');
+        toast('已请求刷新二维码', 'ok');
+      } catch (err) { toast(String(err), 'danger'); }
+    };
+
+    $('saveSettingsBtn').onclick = async () => {
+      try {
+        const saved = await invoke('save_host_settings', { settings: collectSettings() });
+        fillSettings(saved);
+        toast('设置已保存', 'ok');
+        if (status && status.lifecycle !== 'stopped' && status.lifecycle !== 'error') {
+          await invoke('stop_host');
+          renderStatus(await invoke('start_host', { settings: saved }));
+        }
+        await refreshCapabilities(false);
+      } catch (err) {
+        toast('保存失败：' + String(err), 'danger');
+      }
+    };
+
+    $('probeBtn').onclick = async () => {
+      $('detectResult').textContent = '正在检测...';
+      try {
+        const info = await invoke('probe_env', { ffmpegPath: $('ffmpegInput').value.trim() || null });
+        $('detectResult').textContent = info.ffmpeg_available
+          ? ('编码器 ' + (info.detected_encoder || '--') + ' · 显示器 ' + (info.monitors || []).length + ' 台')
+          : ('FFmpeg 不可用：' + (info.error || '未知错误'));
+        await refreshCapabilities(false);
+      } catch (err) {
+        $('detectResult').textContent = String(err);
+        toast(String(err), 'danger');
+      }
+    };
+
+    $('refreshCapBtn').onclick = () => refreshCapabilities(true);
+    $('installServiceBtn').onclick = () => manageService('install', 'Windows 服务已安装');
+    $('uninstallServiceBtn').onclick = async () => {
+      if (!confirm('确定要卸载 TelekinHostService 吗？卸载前请先停止被控端。')) return;
+      await manageService('uninstall', 'Windows 服务已卸载');
+    };
+
+    $('revokeAllBtn').onclick = async () => {
+      if (!confirm('确定移除全部已绑定手机吗？')) return;
+      try {
+        await invoke('revoke_all_controllers');
+        await refreshTrusted();
+        toast('已移除全部绑定手机', 'ok');
+      } catch (err) { toast(String(err), 'danger'); }
+    };
+
+    $('ipcInput').addEventListener('change', renderIpcState);
+
+    listen('host-status', (event) => renderStatus(event.payload));
+    listen('host-prompt', (event) => showPrompt(event.payload));
+
+    $('ipcPipe').textContent = IPC_PIPE;
+
+    (async () => {
+      try {
+        const platform = await invoke('get_runtime_platform');
+        $('platformPill').textContent = 'Telekin v' + platform.app_version + ' · ' + platform.os;
+        const loaded = await invoke('get_host_settings');
+        fillSettings(loaded);
+        const current = await invoke('get_host_status');
+        renderStatus(current);
+        await refreshTrusted();
+        await refreshCapabilities(false);
+        if (!current || current.lifecycle === 'stopped' || current.lifecycle === 'error') {
+          renderStatus(await invoke('start_host', { settings: loaded }));
+        }
+      } catch (err) {
+        $('errorLine').textContent = String(err);
+        toast('初始化失败：' + String(err), 'danger');
+      }
+    })();
+
+    setInterval(() => {
+      updateQrCountdown();
+    }, 1000);
+  </script>
+</body>
+</html>

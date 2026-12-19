@@ -658,85 +658,94 @@ internal interface UniffiCallbackInterfaceTelekinListenerMethod0 : com.sun.jna.C
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`detail`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceTelekinListenerMethod1 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`user`: RustBuffer.ByValue,`hosts`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
-}
-internal interface UniffiCallbackInterfaceTelekinListenerMethod2 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`hosts`: RustBuffer.ByValue,`activeHostId`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
-}
-internal interface UniffiCallbackInterfaceTelekinListenerMethod3 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`hostId`: RustBuffer.ByValue,`detail`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-internal interface UniffiCallbackInterfaceTelekinListenerMethod4 : com.sun.jna.Callback {
+internal interface UniffiCallbackInterfaceTelekinListenerMethod2 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`host`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceTelekinListenerMethod3 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceTelekinListenerMethod4 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceTelekinListenerMethod5 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`cfg`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
-}
-internal interface UniffiCallbackInterfaceTelekinListenerMethod6 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`au`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-internal interface UniffiCallbackInterfaceTelekinListenerMethod7 : com.sun.jna.Callback {
+internal interface UniffiCallbackInterfaceTelekinListenerMethod6 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`packet`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-internal interface UniffiCallbackInterfaceTelekinListenerMethod8 : com.sun.jna.Callback {
+internal interface UniffiCallbackInterfaceTelekinListenerMethod7 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`cursor`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-internal interface UniffiCallbackInterfaceTelekinListenerMethod9 : com.sun.jna.Callback {
+internal interface UniffiCallbackInterfaceTelekinListenerMethod8 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`payload`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-internal interface UniffiCallbackInterfaceTelekinListenerMethod10 : com.sun.jna.Callback {
+internal interface UniffiCallbackInterfaceTelekinListenerMethod9 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-internal interface UniffiCallbackInterfaceTelekinListenerMethod11 : com.sun.jna.Callback {
+internal interface UniffiCallbackInterfaceTelekinListenerMethod10 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceTelekinListenerMethod11 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceTelekinListenerMethod12 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`report`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceTelekinListenerMethod13 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceTelekinListenerMethod14 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceTelekinListenerMethod15 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`code`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("onSignalingState", "onAuth", "onHostsUpdated", "onSessionState", "onConsentState", "onVideoConfig", "onVideoAu", "onAudioOpus", "onCursor", "onClipboard", "onFeatureState", "onFileTransfer", "onStats", "onError", "uniffiFree")
+@Structure.FieldOrder("onSignalingState", "onSessionState", "onHostInfo", "onConsentState", "onVideoConfig", "onVideoAu", "onAudioOpus", "onCursor", "onClipboard", "onFeatureState", "onFileTransfer", "onControlOwnership", "onAgentTaskUpdate", "onAgentReportSnapshot", "onStats", "onError", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceTelekinListener(
     @JvmField internal var `onSignalingState`: UniffiCallbackInterfaceTelekinListenerMethod0? = null,
-    @JvmField internal var `onAuth`: UniffiCallbackInterfaceTelekinListenerMethod1? = null,
-    @JvmField internal var `onHostsUpdated`: UniffiCallbackInterfaceTelekinListenerMethod2? = null,
-    @JvmField internal var `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod3? = null,
-    @JvmField internal var `onConsentState`: UniffiCallbackInterfaceTelekinListenerMethod4? = null,
-    @JvmField internal var `onVideoConfig`: UniffiCallbackInterfaceTelekinListenerMethod5? = null,
-    @JvmField internal var `onVideoAu`: UniffiCallbackInterfaceTelekinListenerMethod6? = null,
-    @JvmField internal var `onAudioOpus`: UniffiCallbackInterfaceTelekinListenerMethod7? = null,
-    @JvmField internal var `onCursor`: UniffiCallbackInterfaceTelekinListenerMethod8? = null,
-    @JvmField internal var `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod9? = null,
-    @JvmField internal var `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod10? = null,
-    @JvmField internal var `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
-    @JvmField internal var `onStats`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
-    @JvmField internal var `onError`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
+    @JvmField internal var `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod1? = null,
+    @JvmField internal var `onHostInfo`: UniffiCallbackInterfaceTelekinListenerMethod2? = null,
+    @JvmField internal var `onConsentState`: UniffiCallbackInterfaceTelekinListenerMethod3? = null,
+    @JvmField internal var `onVideoConfig`: UniffiCallbackInterfaceTelekinListenerMethod4? = null,
+    @JvmField internal var `onVideoAu`: UniffiCallbackInterfaceTelekinListenerMethod5? = null,
+    @JvmField internal var `onAudioOpus`: UniffiCallbackInterfaceTelekinListenerMethod6? = null,
+    @JvmField internal var `onCursor`: UniffiCallbackInterfaceTelekinListenerMethod7? = null,
+    @JvmField internal var `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod8? = null,
+    @JvmField internal var `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod9? = null,
+    @JvmField internal var `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod10? = null,
+    @JvmField internal var `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
+    @JvmField internal var `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
+    @JvmField internal var `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
+    @JvmField internal var `onStats`: UniffiCallbackInterfaceTelekinListenerMethod14? = null,
+    @JvmField internal var `onError`: UniffiCallbackInterfaceTelekinListenerMethod15? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
         `onSignalingState`: UniffiCallbackInterfaceTelekinListenerMethod0? = null,
-        `onAuth`: UniffiCallbackInterfaceTelekinListenerMethod1? = null,
-        `onHostsUpdated`: UniffiCallbackInterfaceTelekinListenerMethod2? = null,
-        `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod3? = null,
-        `onConsentState`: UniffiCallbackInterfaceTelekinListenerMethod4? = null,
-        `onVideoConfig`: UniffiCallbackInterfaceTelekinListenerMethod5? = null,
-        `onVideoAu`: UniffiCallbackInterfaceTelekinListenerMethod6? = null,
-        `onAudioOpus`: UniffiCallbackInterfaceTelekinListenerMethod7? = null,
-        `onCursor`: UniffiCallbackInterfaceTelekinListenerMethod8? = null,
-        `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod9? = null,
-        `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod10? = null,
-        `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
-        `onStats`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
-        `onError`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
+        `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod1? = null,
+        `onHostInfo`: UniffiCallbackInterfaceTelekinListenerMethod2? = null,
+        `onConsentState`: UniffiCallbackInterfaceTelekinListenerMethod3? = null,
+        `onVideoConfig`: UniffiCallbackInterfaceTelekinListenerMethod4? = null,
+        `onVideoAu`: UniffiCallbackInterfaceTelekinListenerMethod5? = null,
+        `onAudioOpus`: UniffiCallbackInterfaceTelekinListenerMethod6? = null,
+        `onCursor`: UniffiCallbackInterfaceTelekinListenerMethod7? = null,
+        `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod8? = null,
+        `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod9? = null,
+        `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod10? = null,
+        `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
+        `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
+        `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
+        `onStats`: UniffiCallbackInterfaceTelekinListenerMethod14? = null,
+        `onError`: UniffiCallbackInterfaceTelekinListenerMethod15? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceTelekinListener(`onSignalingState`,`onAuth`,`onHostsUpdated`,`onSessionState`,`onConsentState`,`onVideoConfig`,`onVideoAu`,`onAudioOpus`,`onCursor`,`onClipboard`,`onFeatureState`,`onFileTransfer`,`onStats`,`onError`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceTelekinListener(`onSignalingState`,`onSessionState`,`onHostInfo`,`onConsentState`,`onVideoConfig`,`onVideoAu`,`onAudioOpus`,`onCursor`,`onClipboard`,`onFeatureState`,`onFileTransfer`,`onControlOwnership`,`onAgentTaskUpdate`,`onAgentReportSnapshot`,`onStats`,`onError`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceTelekinListener) {
         `onSignalingState` = other.`onSignalingState`
-        `onAuth` = other.`onAuth`
-        `onHostsUpdated` = other.`onHostsUpdated`
         `onSessionState` = other.`onSessionState`
+        `onHostInfo` = other.`onHostInfo`
         `onConsentState` = other.`onConsentState`
         `onVideoConfig` = other.`onVideoConfig`
         `onVideoAu` = other.`onVideoAu`
@@ -745,16 +754,15 @@ internal open class UniffiVTableCallbackInterfaceTelekinListener(
         `onClipboard` = other.`onClipboard`
         `onFeatureState` = other.`onFeatureState`
         `onFileTransfer` = other.`onFileTransfer`
+        `onControlOwnership` = other.`onControlOwnership`
+        `onAgentTaskUpdate` = other.`onAgentTaskUpdate`
+        `onAgentReportSnapshot` = other.`onAgentReportSnapshot`
         `onStats` = other.`onStats`
         `onError` = other.`onError`
         `uniffiFree` = other.`uniffiFree`
     }
 
 }
-
-
-
-
 
 
 
@@ -934,13 +942,13 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_telekin_core_fn_constructor_telekinclient_new(`listener`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
-    fun uniffi_telekin_core_fn_method_telekinclient_cancel_control(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_cancel_builtin_agent(`ptr`: Pointer,`taskId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_cancel_file_transfer(`ptr`: Pointer,`transferId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_configure(`ptr`: Pointer,`baseUrl`: RustBuffer.ByValue,`tokenDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_configure(`ptr`: Pointer,`baseUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_confirm_password_reset(`ptr`: Pointer,`email`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`newPassword`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_connect_bound_host(`ptr`: Pointer,`hostId`: RustBuffer.ByValue,`hostName`: RustBuffer.ByValue,`signalingUrl`: RustBuffer.ByValue,`hostPublicKey`: RustBuffer.ByValue,`opts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_default_mobile_stream_options(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -948,36 +956,20 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_effective_stream_options(`ptr`: Pointer,`opts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    fun uniffi_telekin_core_fn_method_telekinclient_list_devices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_telekin_core_fn_method_telekinclient_login(`ptr`: Pointer,`email`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_telekin_core_fn_method_telekinclient_logout(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_notify_network_changed(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_refresh_hosts(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_register(`ptr`: Pointer,`email`: RustBuffer.ByValue,`password`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_pair_with_qr(`ptr`: Pointer,`qrUri`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_telekin_core_fn_method_telekinclient_release_all_keys(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_report_codec_caps(`ptr`: Pointer,`caps`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_request_control(`ptr`: Pointer,`hostId`: RustBuffer.ByValue,`opts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_request_agent_snapshot(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_request_control_force(`ptr`: Pointer,`hostId`: RustBuffer.ByValue,`opts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_request_human_takeover(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_request_keyframe(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_request_password_reset(`ptr`: Pointer,`email`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_telekin_core_fn_method_telekinclient_request_register_code(`ptr`: Pointer,`email`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_telekin_core_fn_method_telekinclient_restore_session(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_telekin_core_fn_method_telekinclient_restore_session_with_token(`ptr`: Pointer,`accessToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
     fun uniffi_telekin_core_fn_method_telekinclient_select_monitor(`ptr`: Pointer,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_send_clipboard_text(`ptr`: Pointer,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1000,7 +992,11 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_send_text(`ptr`: Pointer,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_set_device_info(`ptr`: Pointer,`deviceId`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,`isTablet`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_send_touch_event(`ptr`: Pointer,`phase`: RustBuffer.ByValue,`points`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_telekin_core_fn_method_telekinclient_set_external_agent_allowed(`ptr`: Pointer,`allowed`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_telekin_core_fn_method_telekinclient_set_identity(`ptr`: Pointer,`controllerId`: RustBuffer.ByValue,`controllerName`: RustBuffer.ByValue,`controllerPublicKey`: RustBuffer.ByValue,`controllerPrivateKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_set_privacy_screen(`ptr`: Pointer,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1008,12 +1004,18 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_shutdown(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    fun uniffi_telekin_core_fn_method_telekinclient_unbind_host(`ptr`: Pointer,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_telekin_core_fn_method_telekinclient_start_builtin_agent(`ptr`: Pointer,`request`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_telekin_core_fn_method_telekinclient_unbind_remote(`ptr`: Pointer,`hostId`: RustBuffer.ByValue,`signalingUrl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_init_callback_vtable_telekinlistener(`vtable`: UniffiVTableCallbackInterfaceTelekinListener,
     ): Unit
     fun uniffi_telekin_core_fn_func_compute_effective_bitrate_kbps(`tier`: RustBuffer.ByValue,`fps`: Int,`customBitrateKbps`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    fun uniffi_telekin_core_fn_func_device_key_fingerprint(`publicKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_telekin_core_fn_func_generate_device_keypair(uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_telekin_core_fn_func_normalize_touch_mode(`raw`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun ffi_telekin_core_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1130,15 +1132,19 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_telekin_core_checksum_func_compute_effective_bitrate_kbps(
     ): Short
+    fun uniffi_telekin_core_checksum_func_device_key_fingerprint(
+    ): Short
+    fun uniffi_telekin_core_checksum_func_generate_device_keypair(
+    ): Short
     fun uniffi_telekin_core_checksum_func_normalize_touch_mode(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_cancel_control(
+    fun uniffi_telekin_core_checksum_method_telekinclient_cancel_builtin_agent(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_cancel_file_transfer(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_configure(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_confirm_password_reset(
+    fun uniffi_telekin_core_checksum_method_telekinclient_connect_bound_host(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_default_mobile_stream_options(
     ): Short
@@ -1146,35 +1152,19 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_effective_stream_options(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_list_devices(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_login(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_logout(
-    ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_notify_network_changed(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_refresh_hosts(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_register(
+    fun uniffi_telekin_core_checksum_method_telekinclient_pair_with_qr(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_release_all_keys(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_report_codec_caps(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_request_control(
+    fun uniffi_telekin_core_checksum_method_telekinclient_request_agent_snapshot(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_request_control_force(
+    fun uniffi_telekin_core_checksum_method_telekinclient_request_human_takeover(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_request_keyframe(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_request_password_reset(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_request_register_code(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_restore_session(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_restore_session_with_token(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_select_monitor(
     ): Short
@@ -1198,7 +1188,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_send_text(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_set_device_info(
+    fun uniffi_telekin_core_checksum_method_telekinclient_send_touch_event(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinclient_set_external_agent_allowed(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinclient_set_identity(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_set_privacy_screen(
     ): Short
@@ -1206,17 +1200,17 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_shutdown(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinclient_unbind_host(
+    fun uniffi_telekin_core_checksum_method_telekinclient_start_builtin_agent(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinclient_unbind_remote(
     ): Short
     fun uniffi_telekin_core_checksum_constructor_telekinclient_new(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_signaling_state(
     ): Short
-    fun uniffi_telekin_core_checksum_method_telekinlistener_on_auth(
-    ): Short
-    fun uniffi_telekin_core_checksum_method_telekinlistener_on_hosts_updated(
-    ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_session_state(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinlistener_on_host_info(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_consent_state(
     ): Short
@@ -1233,6 +1227,12 @@ internal interface UniffiLib : Library {
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_feature_state(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_file_transfer(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinlistener_on_control_ownership(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinlistener_on_agent_task_update(
+    ): Short
+    fun uniffi_telekin_core_checksum_method_telekinlistener_on_agent_report_snapshot(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_stats(
     ): Short
@@ -1255,169 +1255,166 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
-    if (lib.uniffi_telekin_core_checksum_func_compute_effective_bitrate_kbps() != 12885.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_func_compute_effective_bitrate_kbps() != 51836.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_func_normalize_touch_mode() != 15271.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_func_device_key_fingerprint() != 22869.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_cancel_control() != 10573.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_func_generate_device_keypair() != 5577.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_cancel_file_transfer() != 7030.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_func_normalize_touch_mode() != 46423.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_configure() != 15310.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_cancel_builtin_agent() != 63250.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_confirm_password_reset() != 60588.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_cancel_file_transfer() != 61584.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_default_mobile_stream_options() != 54984.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_configure() != 24399.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_disconnect() != 38513.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_connect_bound_host() != 7088.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_effective_stream_options() != 2204.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_default_mobile_stream_options() != 21573.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_list_devices() != 53748.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_disconnect() != 56618.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_login() != 63318.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_effective_stream_options() != 8270.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_logout() != 5582.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_notify_network_changed() != 18119.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_notify_network_changed() != 14117.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_pair_with_qr() != 51558.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_refresh_hosts() != 4737.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_release_all_keys() != 36201.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_register() != 38703.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_report_codec_caps() != 57598.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_release_all_keys() != 11067.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_agent_snapshot() != 33524.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_report_codec_caps() != 45368.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_human_takeover() != 42738.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_control() != 17981.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_keyframe() != 41573.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_control_force() != 39215.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_select_monitor() != 56970.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_keyframe() != 14588.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_clipboard_text() != 64077.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_password_reset() != 6123.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_file() != 41034.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_request_register_code() != 6186.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_key() != 37194.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_restore_session() != 21839.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_mouse_button() != 3504.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_restore_session_with_token() != 65126.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_mouse_wheel() != 21896.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_select_monitor() != 35411.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_pointer_move() != 47355.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_clipboard_text() != 6854.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_pointer_relative() != 22647.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_file() != 64964.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_sas() != 2482.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_key() != 6365.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_shortcut() != 31511.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_mouse_button() != 42287.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_text() != 15550.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_mouse_wheel() != 19801.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_touch_event() != 42511.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_pointer_move() != 15198.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_external_agent_allowed() != 55424.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_pointer_relative() != 50276.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_identity() != 52421.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_sas() != 9706.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_privacy_screen() != 30629.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_shortcut() != 28171.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_stream_config() != 10594.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_text() != 37748.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_shutdown() != 48014.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_device_info() != 4996.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_start_builtin_agent() != 38386.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_privacy_screen() != 62575.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_unbind_remote() != 61871.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_set_stream_config() != 25629.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_shutdown() != 20687.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_telekin_core_checksum_method_telekinclient_unbind_host() != 28270.toShort()) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if (lib.uniffi_telekin_core_checksum_constructor_telekinclient_new() != 58023.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_constructor_telekinclient_new() != 11493.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_signaling_state() != 7425.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_auth() != 6499.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_session_state() != 19773.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_hosts_updated() != 12865.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_host_info() != 51178.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_session_state() != 5874.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_consent_state() != 45886.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_consent_state() != 42709.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_video_config() != 16007.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_video_config() != 58489.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_video_au() != 54672.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_video_au() != 57154.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_audio_opus() != 27839.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_audio_opus() != 27617.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_cursor() != 60893.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_cursor() != 33358.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_clipboard() != 45909.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_clipboard() != 57974.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_feature_state() != 35094.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_feature_state() != 16767.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_file_transfer() != 24952.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_file_transfer() != 52574.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_control_ownership() != 15312.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_stats() != 25020.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_agent_task_update() != 41428.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_error() != 56507.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_agent_report_snapshot() != 55725.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_stats() != 2301.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_error() != 56784.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1871,195 +1868,71 @@ private class JavaLangRefCleanable(
  */
 public interface TelekinClientInterface {
     
-    /**
-     * 取消正在协商/等待接入确认中的控制申请。
-     */
-    fun `cancelControl`()
+    fun `cancelBuiltinAgent`(`taskId`: kotlin.String?)
     
-    /**
-     * 取消正在进行的文件传输任务。
-     */
     fun `cancelFileTransfer`(`transferId`: kotlin.String)
     
-    /**
-     * 配置信令服务端地址（支持 `http(s)://` 或 `ws(s)://`）及本地令牌缓存目录。
-     */
-    fun `configure`(`baseUrl`: kotlin.String, `tokenDir`: kotlin.String)
+    fun `configure`(`baseUrl`: kotlin.String)
     
-    /**
-     * 提交 6 位邮箱验证码与新密码重置账号密码。
-     */
-    fun `confirmPasswordReset`(`email`: kotlin.String, `code`: kotlin.String, `newPassword`: kotlin.String)
+    fun `connectBoundHost`(`hostId`: kotlin.String, `hostName`: kotlin.String, `signalingUrl`: kotlin.String, `hostPublicKey`: kotlin.String, `opts`: FfiStreamOptions)
     
-    /**
-     * 返回移动端默认串流参数（HD 1080p / 60fps / 7300kbps / H.264 / 4:2:0 / 8-bit / RawStereo）。
-     */
     fun `defaultMobileStreamOptions`(): FfiStreamOptions
     
-    /**
-     * 主动断开当前远程控制会话（保持登录态与信令在线）。
-     */
     fun `disconnect`()
     
-    /**
-     * 根据已上报的解码器能力计算裁剪后的有效串流参数（供 UI 回显 clamp 提示）。
-     */
     fun `effectiveStreamOptions`(`opts`: FfiStreamOptions): FfiStreamOptions
     
-    /**
-     * 通过 HTTP 拉取当前账号名下的主机与控制端列表。
-     */
-    fun `listDevices`(): FfiDevicesList
-    
-    /**
-     * 使用邮箱密码登录、持久化令牌并自动连接信令 WebSocket。
-     */
-    fun `login`(`email`: kotlin.String, `password`: kotlin.String): FfiAuthSession
-    
-    /**
-     * 登出当前账号并清理本地与远端会话状态。
-     */
-    fun `logout`()
-    
-    /**
-     * 网络切换（如 Wi-Fi ↔ 5G）时触发当前会话 ICE Restart。
-     */
     fun `notifyNetworkChanged`()
     
-    /**
-     * 经 WebSocket 主动请求服务端刷新主机列表。
-     */
-    fun `refreshHosts`()
+    fun `pairWithQr`(`qrUri`: kotlin.String): FfiPairingResult
     
-    /**
-     * 注册新账号、持久化令牌并自动连接信令 WebSocket。
-     */
-    fun `register`(`email`: kotlin.String, `password`: kotlin.String, `displayName`: kotlin.String?, `code`: kotlin.String?): FfiAuthSession
-    
-    /**
-     * 释放全部按住按键（防切后台或失焦卡键）。
-     */
     fun `releaseAllKeys`()
     
-    /**
-     * 上报 Android `MediaCodecList` 探测到的视频硬解能力。
-     */
     fun `reportCodecCaps`(`caps`: List<FfiVideoCodecCap>)
     
-    /**
-     * 发起对指定在线主机的远程控制请求（不强制踢掉其他设备会话）。
-     */
-    fun `requestControl`(`hostId`: kotlin.String, `opts`: FfiStreamOptions)
+    fun `requestAgentSnapshot`()
     
-    /**
-     * 强制切换并控制指定在线主机（关闭同账号下旧活跃会话后接入目标主机）。
-     */
-    fun `requestControlForce`(`hostId`: kotlin.String, `opts`: FfiStreamOptions)
+    fun `requestHumanTakeover`()
     
-    /**
-     * 主动请求被控端立即发送关键帧（Control 指令 + RTCP PLI）。
-     */
     fun `requestKeyframe`()
     
-    /**
-     * 申请发送 6 位密码重置邮箱验证码。
-     */
-    fun `requestPasswordReset`(`email`: kotlin.String): FfiEmailCodeResult
-    
-    /**
-     * 申请发送 6 位注册邮箱验证码。
-     */
-    fun `requestRegisterCode`(`email`: kotlin.String): FfiEmailCodeResult
-    
-    /**
-     * 尝试从 `<token_dir>/session.json` 恢复登录态并校验令牌，有效时自动连接信令 WebSocket。
-     */
-    fun `restoreSession`(): FfiUserProfile?
-    
-    /**
-     * 使用调用方安全托管的访问令牌校验登录态（`/api/auth/me`）并启动 WebSocket 信令，不读写本地 `session.json`。
-     */
-    fun `restoreSessionWithToken`(`accessToken`: kotlin.String): FfiUserProfile?
-    
-    /**
-     * 切换被控端目标显示器索引。
-     */
     fun `selectMonitor`(`index`: kotlin.UInt)
     
-    /**
-     * 向被控端同步纯文本剪贴板。
-     */
     fun `sendClipboardText`(`text`: kotlin.String)
     
-    /**
-     * 发送本地文件到被控端，返回传输 ID（默认同名自动重命名策略）。
-     */
     fun `sendFile`(`path`: kotlin.String): kotlin.String
     
-    /**
-     * 非阻塞发送单个物理按键事件（Web `KeyboardEvent.code` 键名）。
-     */
     fun `sendKey`(`code`: kotlin.String, `pressed`: kotlin.Boolean)
     
-    /**
-     * 非阻塞发送鼠标按键按下/抬起事件。
-     */
     fun `sendMouseButton`(`button`: FfiMouseButton, `pressed`: kotlin.Boolean, `x`: kotlin.Double?, `y`: kotlin.Double?)
     
-    /**
-     * 非阻塞发送鼠标二维滚轮增量。
-     */
     fun `sendMouseWheel`(`deltaX`: kotlin.Double, `deltaY`: kotlin.Double)
     
-    /**
-     * 非阻塞发送归一化绝对光标移动 (`0.0..=1.0`)。
-     */
     fun `sendPointerMove`(`x`: kotlin.Double, `y`: kotlin.Double)
     
-    /**
-     * 非阻塞发送相对光标位移增量。
-     */
     fun `sendPointerRelative`(`dx`: kotlin.Double, `dy`: kotlin.Double)
     
-    /**
-     * 向被控端发送 `Ctrl+Alt+Del` 安全注意序列（SAS）。
-     */
     fun `sendSas`()
     
-    /**
-     * 非阻塞发送组合快捷键（如 `["ControlLeft", "KeyC"]`）。
-     */
     fun `sendShortcut`(`codes`: List<kotlin.String>)
     
-    /**
-     * 非阻塞发送 Unicode 文本直输（不覆盖远端剪贴板）。
-     */
     fun `sendText`(`text`: kotlin.String)
     
-    /**
-     * 上报当前 Android 设备标识、展示名称及平板形态（用于登录与 WebSocket 鉴权）。
-     */
-    fun `setDeviceInfo`(`deviceId`: kotlin.String, `displayName`: kotlin.String, `isTablet`: kotlin.Boolean)
+    fun `sendTouchEvent`(`phase`: kotlin.String, `points`: List<FfiTouchPoint>)
     
-    /**
-     * 启停被控端本地物理屏幕隐私黑屏。
-     */
+    fun `setExternalAgentAllowed`(`allowed`: kotlin.Boolean)
+    
+    fun `setIdentity`(`controllerId`: kotlin.String, `controllerName`: kotlin.String, `controllerPublicKey`: kotlin.String, `controllerPrivateKey`: kotlin.String)
+    
     fun `setPrivacyScreen`(`enabled`: kotlin.Boolean)
     
-    /**
-     * 运行时动态更新串流画质与音频参数。
-     */
     fun `setStreamConfig`(`opts`: FfiStreamOptions)
     
-    /**
-     * 幂等关闭会话与信令后台循环，释放全部网络与运行时资源。
-     */
     fun `shutdown`()
     
-    /**
-     * 解绑当前账号下指定的被控端主机。
-     */
-    fun `unbindHost`(`hostId`: kotlin.String)
+    fun `startBuiltinAgent`(`request`: FfiBuiltinAgentRequest)
+    
+    fun `unbindRemote`(`hostId`: kotlin.String, `signalingUrl`: kotlin.String)
     
     companion object
 }
@@ -2084,9 +1957,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
         this.pointer = null
         this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
     }
-    /**
-     * 创建 `TelekinClient` 实例，初始化内部 Tokio 运行时并绑定 Kotlin 事件监听器。
-     */
     constructor(`listener`: TelekinListener) :
         this(
     uniffiRustCallWithError(FfiException) { _status ->
@@ -2159,24 +2029,18 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     }
 
     
-    /**
-     * 取消正在协商/等待接入确认中的控制申请。
-     */
-    @Throws(FfiException::class)override fun `cancelControl`()
+    @Throws(FfiException::class)override fun `cancelBuiltinAgent`(`taskId`: kotlin.String?)
         = 
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_cancel_control(
-        it, _status)
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_cancel_builtin_agent(
+        it, FfiConverterOptionalString.lower(`taskId`),_status)
 }
     }
     
     
 
     
-    /**
-     * 取消正在进行的文件传输任务。
-     */
     @Throws(FfiException::class)override fun `cancelFileTransfer`(`transferId`: kotlin.String)
         = 
     callWithPointer {
@@ -2189,39 +2053,30 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 配置信令服务端地址（支持 `http(s)://` 或 `ws(s)://`）及本地令牌缓存目录。
-     */
-    @Throws(FfiException::class)override fun `configure`(`baseUrl`: kotlin.String, `tokenDir`: kotlin.String)
+    @Throws(FfiException::class)override fun `configure`(`baseUrl`: kotlin.String)
         = 
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_configure(
-        it, FfiConverterString.lower(`baseUrl`),FfiConverterString.lower(`tokenDir`),_status)
+        it, FfiConverterString.lower(`baseUrl`),_status)
 }
     }
     
     
 
     
-    /**
-     * 提交 6 位邮箱验证码与新密码重置账号密码。
-     */
-    @Throws(FfiException::class)override fun `confirmPasswordReset`(`email`: kotlin.String, `code`: kotlin.String, `newPassword`: kotlin.String)
+    @Throws(FfiException::class)override fun `connectBoundHost`(`hostId`: kotlin.String, `hostName`: kotlin.String, `signalingUrl`: kotlin.String, `hostPublicKey`: kotlin.String, `opts`: FfiStreamOptions)
         = 
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_confirm_password_reset(
-        it, FfiConverterString.lower(`email`),FfiConverterString.lower(`code`),FfiConverterString.lower(`newPassword`),_status)
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_connect_bound_host(
+        it, FfiConverterString.lower(`hostId`),FfiConverterString.lower(`hostName`),FfiConverterString.lower(`signalingUrl`),FfiConverterString.lower(`hostPublicKey`),FfiConverterTypeFfiStreamOptions.lower(`opts`),_status)
 }
     }
     
     
 
-    
-    /**
-     * 返回移动端默认串流参数（HD 1080p / 60fps / 7300kbps / H.264 / 4:2:0 / 8-bit / RawStereo）。
-     */override fun `defaultMobileStreamOptions`(): FfiStreamOptions {
+    override fun `defaultMobileStreamOptions`(): FfiStreamOptions {
             return FfiConverterTypeFfiStreamOptions.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2234,9 +2089,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 主动断开当前远程控制会话（保持登录态与信令在线）。
-     */
     @Throws(FfiException::class)override fun `disconnect`()
         = 
     callWithPointer {
@@ -2248,10 +2100,7 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
     
 
-    
-    /**
-     * 根据已上报的解码器能力计算裁剪后的有效串流参数（供 UI 回显 clamp 提示）。
-     */override fun `effectiveStreamOptions`(`opts`: FfiStreamOptions): FfiStreamOptions {
+    override fun `effectiveStreamOptions`(`opts`: FfiStreamOptions): FfiStreamOptions {
             return FfiConverterTypeFfiStreamOptions.lift(
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2264,56 +2113,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 通过 HTTP 拉取当前账号名下的主机与控制端列表。
-     */
-    @Throws(FfiException::class)override fun `listDevices`(): FfiDevicesList {
-            return FfiConverterTypeFfiDevicesList.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_list_devices(
-        it, _status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * 使用邮箱密码登录、持久化令牌并自动连接信令 WebSocket。
-     */
-    @Throws(FfiException::class)override fun `login`(`email`: kotlin.String, `password`: kotlin.String): FfiAuthSession {
-            return FfiConverterTypeFfiAuthSession.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_login(
-        it, FfiConverterString.lower(`email`),FfiConverterString.lower(`password`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * 登出当前账号并清理本地与远端会话状态。
-     */
-    @Throws(FfiException::class)override fun `logout`()
-        = 
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_logout(
-        it, _status)
-}
-    }
-    
-    
-
-    
-    /**
-     * 网络切换（如 Wi-Fi ↔ 5G）时触发当前会话 ICE Restart。
-     */
     @Throws(FfiException::class)override fun `notifyNetworkChanged`()
         = 
     callWithPointer {
@@ -2326,30 +2125,12 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 经 WebSocket 主动请求服务端刷新主机列表。
-     */
-    @Throws(FfiException::class)override fun `refreshHosts`()
-        = 
+    @Throws(FfiException::class)override fun `pairWithQr`(`qrUri`: kotlin.String): FfiPairingResult {
+            return FfiConverterTypeFfiPairingResult.lift(
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_refresh_hosts(
-        it, _status)
-}
-    }
-    
-    
-
-    
-    /**
-     * 注册新账号、持久化令牌并自动连接信令 WebSocket。
-     */
-    @Throws(FfiException::class)override fun `register`(`email`: kotlin.String, `password`: kotlin.String, `displayName`: kotlin.String?, `code`: kotlin.String?): FfiAuthSession {
-            return FfiConverterTypeFfiAuthSession.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_register(
-        it, FfiConverterString.lower(`email`),FfiConverterString.lower(`password`),FfiConverterOptionalString.lower(`displayName`),FfiConverterOptionalString.lower(`code`),_status)
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_pair_with_qr(
+        it, FfiConverterString.lower(`qrUri`),_status)
 }
     }
     )
@@ -2357,9 +2138,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 释放全部按住按键（防切后台或失焦卡键）。
-     */
     @Throws(FfiException::class)override fun `releaseAllKeys`()
         = 
     callWithPointer {
@@ -2371,10 +2149,7 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
     
 
-    
-    /**
-     * 上报 Android `MediaCodecList` 探测到的视频硬解能力。
-     */override fun `reportCodecCaps`(`caps`: List<FfiVideoCodecCap>)
+    override fun `reportCodecCaps`(`caps`: List<FfiVideoCodecCap>)
         = 
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2386,39 +2161,30 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 发起对指定在线主机的远程控制请求（不强制踢掉其他设备会话）。
-     */
-    @Throws(FfiException::class)override fun `requestControl`(`hostId`: kotlin.String, `opts`: FfiStreamOptions)
+    @Throws(FfiException::class)override fun `requestAgentSnapshot`()
         = 
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_request_control(
-        it, FfiConverterString.lower(`hostId`),FfiConverterTypeFfiStreamOptions.lower(`opts`),_status)
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_request_agent_snapshot(
+        it, _status)
 }
     }
     
     
 
     
-    /**
-     * 强制切换并控制指定在线主机（关闭同账号下旧活跃会话后接入目标主机）。
-     */
-    @Throws(FfiException::class)override fun `requestControlForce`(`hostId`: kotlin.String, `opts`: FfiStreamOptions)
+    @Throws(FfiException::class)override fun `requestHumanTakeover`()
         = 
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_request_control_force(
-        it, FfiConverterString.lower(`hostId`),FfiConverterTypeFfiStreamOptions.lower(`opts`),_status)
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_request_human_takeover(
+        it, _status)
 }
     }
     
     
 
     
-    /**
-     * 主动请求被控端立即发送关键帧（Control 指令 + RTCP PLI）。
-     */
     @Throws(FfiException::class)override fun `requestKeyframe`()
         = 
     callWithPointer {
@@ -2431,73 +2197,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 申请发送 6 位密码重置邮箱验证码。
-     */
-    @Throws(FfiException::class)override fun `requestPasswordReset`(`email`: kotlin.String): FfiEmailCodeResult {
-            return FfiConverterTypeFfiEmailCodeResult.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_request_password_reset(
-        it, FfiConverterString.lower(`email`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * 申请发送 6 位注册邮箱验证码。
-     */
-    @Throws(FfiException::class)override fun `requestRegisterCode`(`email`: kotlin.String): FfiEmailCodeResult {
-            return FfiConverterTypeFfiEmailCodeResult.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_request_register_code(
-        it, FfiConverterString.lower(`email`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * 尝试从 `<token_dir>/session.json` 恢复登录态并校验令牌，有效时自动连接信令 WebSocket。
-     */
-    @Throws(FfiException::class)override fun `restoreSession`(): FfiUserProfile? {
-            return FfiConverterOptionalTypeFfiUserProfile.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_restore_session(
-        it, _status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * 使用调用方安全托管的访问令牌校验登录态（`/api/auth/me`）并启动 WebSocket 信令，不读写本地 `session.json`。
-     */
-    @Throws(FfiException::class)override fun `restoreSessionWithToken`(`accessToken`: kotlin.String): FfiUserProfile? {
-            return FfiConverterOptionalTypeFfiUserProfile.lift(
-    callWithPointer {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_restore_session_with_token(
-        it, FfiConverterString.lower(`accessToken`),_status)
-}
-    }
-    )
-    }
-    
-
-    
-    /**
-     * 切换被控端目标显示器索引。
-     */
     @Throws(FfiException::class)override fun `selectMonitor`(`index`: kotlin.UInt)
         = 
     callWithPointer {
@@ -2510,9 +2209,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 向被控端同步纯文本剪贴板。
-     */
     @Throws(FfiException::class)override fun `sendClipboardText`(`text`: kotlin.String)
         = 
     callWithPointer {
@@ -2525,9 +2221,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 发送本地文件到被控端，返回传输 ID（默认同名自动重命名策略）。
-     */
     @Throws(FfiException::class)override fun `sendFile`(`path`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
@@ -2541,9 +2234,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送单个物理按键事件（Web `KeyboardEvent.code` 键名）。
-     */
     @Throws(FfiException::class)override fun `sendKey`(`code`: kotlin.String, `pressed`: kotlin.Boolean)
         = 
     callWithPointer {
@@ -2556,9 +2246,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送鼠标按键按下/抬起事件。
-     */
     @Throws(FfiException::class)override fun `sendMouseButton`(`button`: FfiMouseButton, `pressed`: kotlin.Boolean, `x`: kotlin.Double?, `y`: kotlin.Double?)
         = 
     callWithPointer {
@@ -2571,9 +2258,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送鼠标二维滚轮增量。
-     */
     @Throws(FfiException::class)override fun `sendMouseWheel`(`deltaX`: kotlin.Double, `deltaY`: kotlin.Double)
         = 
     callWithPointer {
@@ -2586,9 +2270,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送归一化绝对光标移动 (`0.0..=1.0`)。
-     */
     @Throws(FfiException::class)override fun `sendPointerMove`(`x`: kotlin.Double, `y`: kotlin.Double)
         = 
     callWithPointer {
@@ -2601,9 +2282,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送相对光标位移增量。
-     */
     @Throws(FfiException::class)override fun `sendPointerRelative`(`dx`: kotlin.Double, `dy`: kotlin.Double)
         = 
     callWithPointer {
@@ -2616,9 +2294,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 向被控端发送 `Ctrl+Alt+Del` 安全注意序列（SAS）。
-     */
     @Throws(FfiException::class)override fun `sendSas`()
         = 
     callWithPointer {
@@ -2631,9 +2306,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送组合快捷键（如 `["ControlLeft", "KeyC"]`）。
-     */
     @Throws(FfiException::class)override fun `sendShortcut`(`codes`: List<kotlin.String>)
         = 
     callWithPointer {
@@ -2646,9 +2318,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 非阻塞发送 Unicode 文本直输（不覆盖远端剪贴板）。
-     */
     @Throws(FfiException::class)override fun `sendText`(`text`: kotlin.String)
         = 
     callWithPointer {
@@ -2661,23 +2330,42 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 上报当前 Android 设备标识、展示名称及平板形态（用于登录与 WebSocket 鉴权）。
-     */override fun `setDeviceInfo`(`deviceId`: kotlin.String, `displayName`: kotlin.String, `isTablet`: kotlin.Boolean)
+    @Throws(FfiException::class)override fun `sendTouchEvent`(`phase`: kotlin.String, `points`: List<FfiTouchPoint>)
         = 
     callWithPointer {
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_set_device_info(
-        it, FfiConverterString.lower(`deviceId`),FfiConverterString.lower(`displayName`),FfiConverterBoolean.lower(`isTablet`),_status)
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_send_touch_event(
+        it, FfiConverterString.lower(`phase`),FfiConverterSequenceTypeFfiTouchPoint.lower(`points`),_status)
 }
     }
     
     
 
     
-    /**
-     * 启停被控端本地物理屏幕隐私黑屏。
-     */
+    @Throws(FfiException::class)override fun `setExternalAgentAllowed`(`allowed`: kotlin.Boolean)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_set_external_agent_allowed(
+        it, FfiConverterBoolean.lower(`allowed`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `setIdentity`(`controllerId`: kotlin.String, `controllerName`: kotlin.String, `controllerPublicKey`: kotlin.String, `controllerPrivateKey`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_set_identity(
+        it, FfiConverterString.lower(`controllerId`),FfiConverterString.lower(`controllerName`),FfiConverterString.lower(`controllerPublicKey`),FfiConverterString.lower(`controllerPrivateKey`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `setPrivacyScreen`(`enabled`: kotlin.Boolean)
         = 
     callWithPointer {
@@ -2690,9 +2378,6 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 运行时动态更新串流画质与音频参数。
-     */
     @Throws(FfiException::class)override fun `setStreamConfig`(`opts`: FfiStreamOptions)
         = 
     callWithPointer {
@@ -2704,10 +2389,7 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
     
 
-    
-    /**
-     * 幂等关闭会话与信令后台循环，释放全部网络与运行时资源。
-     */override fun `shutdown`()
+    override fun `shutdown`()
         = 
     callWithPointer {
     uniffiRustCall() { _status ->
@@ -2719,15 +2401,24 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     
 
     
-    /**
-     * 解绑当前账号下指定的被控端主机。
-     */
-    @Throws(FfiException::class)override fun `unbindHost`(`hostId`: kotlin.String)
+    @Throws(FfiException::class)override fun `startBuiltinAgent`(`request`: FfiBuiltinAgentRequest)
         = 
     callWithPointer {
     uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_unbind_host(
-        it, FfiConverterString.lower(`hostId`),_status)
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_start_builtin_agent(
+        it, FfiConverterTypeFfiBuiltinAgentRequest.lower(`request`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `unbindRemote`(`hostId`: kotlin.String, `signalingUrl`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_unbind_remote(
+        it, FfiConverterString.lower(`hostId`),FfiConverterString.lower(`signalingUrl`),_status)
 }
     }
     
@@ -2771,9 +2462,186 @@ public object FfiConverterTypeTelekinClient: FfiConverter<TelekinClient, Pointer
 
 
 
+data class FfiAgentReportSnapshot (
+    var `ownership`: FfiControlOwnershipState, 
+    var `activeTask`: FfiAgentTaskReport?, 
+    var `recentTasks`: List<FfiAgentTaskReport>
+) {
+    
+    companion object
+}
+
 /**
- * 从 RTP 音轨提取的单个原始 Opus 音频包。
+ * @suppress
  */
+public object FfiConverterTypeFfiAgentReportSnapshot: FfiConverterRustBuffer<FfiAgentReportSnapshot> {
+    override fun read(buf: ByteBuffer): FfiAgentReportSnapshot {
+        return FfiAgentReportSnapshot(
+            FfiConverterTypeFfiControlOwnershipState.read(buf),
+            FfiConverterOptionalTypeFfiAgentTaskReport.read(buf),
+            FfiConverterSequenceTypeFfiAgentTaskReport.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAgentReportSnapshot) = (
+            FfiConverterTypeFfiControlOwnershipState.allocationSize(value.`ownership`) +
+            FfiConverterOptionalTypeFfiAgentTaskReport.allocationSize(value.`activeTask`) +
+            FfiConverterSequenceTypeFfiAgentTaskReport.allocationSize(value.`recentTasks`)
+    )
+
+    override fun write(value: FfiAgentReportSnapshot, buf: ByteBuffer) {
+            FfiConverterTypeFfiControlOwnershipState.write(value.`ownership`, buf)
+            FfiConverterOptionalTypeFfiAgentTaskReport.write(value.`activeTask`, buf)
+            FfiConverterSequenceTypeFfiAgentTaskReport.write(value.`recentTasks`, buf)
+    }
+}
+
+
+
+data class FfiAgentStepRecord (
+    var `stepIndex`: kotlin.UInt, 
+    var `timestampMs`: kotlin.ULong, 
+    var `channel`: kotlin.String, 
+    var `actionKind`: kotlin.String, 
+    var `actionSummary`: kotlin.String, 
+    var `status`: kotlin.String, 
+    var `detail`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAgentStepRecord: FfiConverterRustBuffer<FfiAgentStepRecord> {
+    override fun read(buf: ByteBuffer): FfiAgentStepRecord {
+        return FfiAgentStepRecord(
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAgentStepRecord) = (
+            FfiConverterUInt.allocationSize(value.`stepIndex`) +
+            FfiConverterULong.allocationSize(value.`timestampMs`) +
+            FfiConverterString.allocationSize(value.`channel`) +
+            FfiConverterString.allocationSize(value.`actionKind`) +
+            FfiConverterString.allocationSize(value.`actionSummary`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterString.allocationSize(value.`detail`)
+    )
+
+    override fun write(value: FfiAgentStepRecord, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`stepIndex`, buf)
+            FfiConverterULong.write(value.`timestampMs`, buf)
+            FfiConverterString.write(value.`channel`, buf)
+            FfiConverterString.write(value.`actionKind`, buf)
+            FfiConverterString.write(value.`actionSummary`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterString.write(value.`detail`, buf)
+    }
+}
+
+
+
+data class FfiAgentTaskReport (
+    var `taskId`: kotlin.String, 
+    var `source`: kotlin.String, 
+    var `actor`: kotlin.String, 
+    var `goal`: kotlin.String, 
+    var `status`: kotlin.String, 
+    var `startedAtMs`: kotlin.ULong, 
+    var `updatedAtMs`: kotlin.ULong, 
+    var `finishedAtMs`: kotlin.ULong?, 
+    var `currentStep`: kotlin.UInt, 
+    var `maxSteps`: kotlin.UInt, 
+    var `progressPercent`: kotlin.UByte, 
+    var `currentPhase`: kotlin.String, 
+    var `uiTreeActions`: kotlin.UInt, 
+    var `visionActions`: kotlin.UInt, 
+    var `steps`: List<FfiAgentStepRecord>, 
+    var `summary`: kotlin.String?, 
+    var `lastError`: kotlin.String?
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAgentTaskReport: FfiConverterRustBuffer<FfiAgentTaskReport> {
+    override fun read(buf: ByteBuffer): FfiAgentTaskReport {
+        return FfiAgentTaskReport(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiAgentStepRecord.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAgentTaskReport) = (
+            FfiConverterString.allocationSize(value.`taskId`) +
+            FfiConverterString.allocationSize(value.`source`) +
+            FfiConverterString.allocationSize(value.`actor`) +
+            FfiConverterString.allocationSize(value.`goal`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterULong.allocationSize(value.`startedAtMs`) +
+            FfiConverterULong.allocationSize(value.`updatedAtMs`) +
+            FfiConverterOptionalULong.allocationSize(value.`finishedAtMs`) +
+            FfiConverterUInt.allocationSize(value.`currentStep`) +
+            FfiConverterUInt.allocationSize(value.`maxSteps`) +
+            FfiConverterUByte.allocationSize(value.`progressPercent`) +
+            FfiConverterString.allocationSize(value.`currentPhase`) +
+            FfiConverterUInt.allocationSize(value.`uiTreeActions`) +
+            FfiConverterUInt.allocationSize(value.`visionActions`) +
+            FfiConverterSequenceTypeFfiAgentStepRecord.allocationSize(value.`steps`) +
+            FfiConverterOptionalString.allocationSize(value.`summary`) +
+            FfiConverterOptionalString.allocationSize(value.`lastError`)
+    )
+
+    override fun write(value: FfiAgentTaskReport, buf: ByteBuffer) {
+            FfiConverterString.write(value.`taskId`, buf)
+            FfiConverterString.write(value.`source`, buf)
+            FfiConverterString.write(value.`actor`, buf)
+            FfiConverterString.write(value.`goal`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterULong.write(value.`startedAtMs`, buf)
+            FfiConverterULong.write(value.`updatedAtMs`, buf)
+            FfiConverterOptionalULong.write(value.`finishedAtMs`, buf)
+            FfiConverterUInt.write(value.`currentStep`, buf)
+            FfiConverterUInt.write(value.`maxSteps`, buf)
+            FfiConverterUByte.write(value.`progressPercent`, buf)
+            FfiConverterString.write(value.`currentPhase`, buf)
+            FfiConverterUInt.write(value.`uiTreeActions`, buf)
+            FfiConverterUInt.write(value.`visionActions`, buf)
+            FfiConverterSequenceTypeFfiAgentStepRecord.write(value.`steps`, buf)
+            FfiConverterOptionalString.write(value.`summary`, buf)
+            FfiConverterOptionalString.write(value.`lastError`, buf)
+    }
+}
+
+
+
 data class FfiAudioOpus (
     var `data`: kotlin.ByteArray, 
     var `ptsUs`: kotlin.ULong, 
@@ -2814,12 +2682,15 @@ public object FfiConverterTypeFfiAudioOpus: FfiConverterRustBuffer<FfiAudioOpus>
 
 
 
-/**
- * 登录或注册成功后的认证会话快照。
- */
-data class FfiAuthSession (
-    var `accessToken`: kotlin.String, 
-    var `user`: FfiUserProfile
+data class FfiBuiltinAgentRequest (
+    var `goal`: kotlin.String, 
+    var `monitorIndex`: kotlin.UInt, 
+    var `observeMode`: kotlin.String, 
+    var `maxSteps`: kotlin.UInt, 
+    var `dryRun`: kotlin.Boolean, 
+    var `apiBaseUrl`: kotlin.String?, 
+    var `model`: kotlin.String?, 
+    var `apiKey`: kotlin.String?
 ) {
     
     companion object
@@ -2828,89 +2699,45 @@ data class FfiAuthSession (
 /**
  * @suppress
  */
-public object FfiConverterTypeFfiAuthSession: FfiConverterRustBuffer<FfiAuthSession> {
-    override fun read(buf: ByteBuffer): FfiAuthSession {
-        return FfiAuthSession(
+public object FfiConverterTypeFfiBuiltinAgentRequest: FfiConverterRustBuffer<FfiBuiltinAgentRequest> {
+    override fun read(buf: ByteBuffer): FfiBuiltinAgentRequest {
+        return FfiBuiltinAgentRequest(
             FfiConverterString.read(buf),
-            FfiConverterTypeFfiUserProfile.read(buf),
-        )
-    }
-
-    override fun allocationSize(value: FfiAuthSession) = (
-            FfiConverterString.allocationSize(value.`accessToken`) +
-            FfiConverterTypeFfiUserProfile.allocationSize(value.`user`)
-    )
-
-    override fun write(value: FfiAuthSession, buf: ByteBuffer) {
-            FfiConverterString.write(value.`accessToken`, buf)
-            FfiConverterTypeFfiUserProfile.write(value.`user`, buf)
-    }
-}
-
-
-
-/**
- * 绑定在当前账号下的控制端设备摘要。
- */
-data class FfiClientDeviceInfo (
-    var `deviceId`: kotlin.String, 
-    var `displayName`: kotlin.String, 
-    var `deviceKind`: kotlin.String, 
-    var `os`: kotlin.String, 
-    var `online`: kotlin.Boolean, 
-    var `boundAtMs`: kotlin.ULong, 
-    var `lastSeenMs`: kotlin.ULong, 
-    var `linkedHostId`: kotlin.String?
-) {
-    
-    companion object
-}
-
-/**
- * @suppress
- */
-public object FfiConverterTypeFfiClientDeviceInfo: FfiConverterRustBuffer<FfiClientDeviceInfo> {
-    override fun read(buf: ByteBuffer): FfiClientDeviceInfo {
-        return FfiClientDeviceInfo(
+            FfiConverterUInt.read(buf),
             FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
-            FfiConverterULong.read(buf),
-            FfiConverterULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
         )
     }
 
-    override fun allocationSize(value: FfiClientDeviceInfo) = (
-            FfiConverterString.allocationSize(value.`deviceId`) +
-            FfiConverterString.allocationSize(value.`displayName`) +
-            FfiConverterString.allocationSize(value.`deviceKind`) +
-            FfiConverterString.allocationSize(value.`os`) +
-            FfiConverterBoolean.allocationSize(value.`online`) +
-            FfiConverterULong.allocationSize(value.`boundAtMs`) +
-            FfiConverterULong.allocationSize(value.`lastSeenMs`) +
-            FfiConverterOptionalString.allocationSize(value.`linkedHostId`)
+    override fun allocationSize(value: FfiBuiltinAgentRequest) = (
+            FfiConverterString.allocationSize(value.`goal`) +
+            FfiConverterUInt.allocationSize(value.`monitorIndex`) +
+            FfiConverterString.allocationSize(value.`observeMode`) +
+            FfiConverterUInt.allocationSize(value.`maxSteps`) +
+            FfiConverterBoolean.allocationSize(value.`dryRun`) +
+            FfiConverterOptionalString.allocationSize(value.`apiBaseUrl`) +
+            FfiConverterOptionalString.allocationSize(value.`model`) +
+            FfiConverterOptionalString.allocationSize(value.`apiKey`)
     )
 
-    override fun write(value: FfiClientDeviceInfo, buf: ByteBuffer) {
-            FfiConverterString.write(value.`deviceId`, buf)
-            FfiConverterString.write(value.`displayName`, buf)
-            FfiConverterString.write(value.`deviceKind`, buf)
-            FfiConverterString.write(value.`os`, buf)
-            FfiConverterBoolean.write(value.`online`, buf)
-            FfiConverterULong.write(value.`boundAtMs`, buf)
-            FfiConverterULong.write(value.`lastSeenMs`, buf)
-            FfiConverterOptionalString.write(value.`linkedHostId`, buf)
+    override fun write(value: FfiBuiltinAgentRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`goal`, buf)
+            FfiConverterUInt.write(value.`monitorIndex`, buf)
+            FfiConverterString.write(value.`observeMode`, buf)
+            FfiConverterUInt.write(value.`maxSteps`, buf)
+            FfiConverterBoolean.write(value.`dryRun`, buf)
+            FfiConverterOptionalString.write(value.`apiBaseUrl`, buf)
+            FfiConverterOptionalString.write(value.`model`, buf)
+            FfiConverterOptionalString.write(value.`apiKey`, buf)
     }
 }
 
 
 
-/**
- * 被控端发来的剪贴板同步内容。
- */
 data class FfiClipboardPayload (
     var `text`: kotlin.String, 
     var `html`: kotlin.String?, 
@@ -2947,9 +2774,6 @@ public object FfiConverterTypeFfiClipboardPayload: FfiConverterRustBuffer<FfiCli
 
 
 
-/**
- * 被控端本机接入同意状态快照。
- */
 data class FfiConsentState (
     var `status`: FfiConsentStatus, 
     var `hostName`: kotlin.String, 
@@ -2990,9 +2814,54 @@ public object FfiConverterTypeFfiConsentState: FfiConverterRustBuffer<FfiConsent
 
 
 
+data class FfiControlOwnershipState (
+    var `mode`: kotlin.String, 
+    var `epoch`: kotlin.ULong, 
+    var `agentPaused`: kotlin.Boolean, 
+    var `externalAgentAllowed`: kotlin.Boolean, 
+    var `activeActor`: kotlin.String?, 
+    var `activeTaskId`: kotlin.String?
+) {
+    
+    companion object
+}
+
 /**
- * 远端系统光标归一化位置、形态与可见性快照。
+ * @suppress
  */
+public object FfiConverterTypeFfiControlOwnershipState: FfiConverterRustBuffer<FfiControlOwnershipState> {
+    override fun read(buf: ByteBuffer): FfiControlOwnershipState {
+        return FfiControlOwnershipState(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiControlOwnershipState) = (
+            FfiConverterString.allocationSize(value.`mode`) +
+            FfiConverterULong.allocationSize(value.`epoch`) +
+            FfiConverterBoolean.allocationSize(value.`agentPaused`) +
+            FfiConverterBoolean.allocationSize(value.`externalAgentAllowed`) +
+            FfiConverterOptionalString.allocationSize(value.`activeActor`) +
+            FfiConverterOptionalString.allocationSize(value.`activeTaskId`)
+    )
+
+    override fun write(value: FfiControlOwnershipState, buf: ByteBuffer) {
+            FfiConverterString.write(value.`mode`, buf)
+            FfiConverterULong.write(value.`epoch`, buf)
+            FfiConverterBoolean.write(value.`agentPaused`, buf)
+            FfiConverterBoolean.write(value.`externalAgentAllowed`, buf)
+            FfiConverterOptionalString.write(value.`activeActor`, buf)
+            FfiConverterOptionalString.write(value.`activeTaskId`, buf)
+    }
+}
+
+
+
 data class FfiCursorState (
     var `x`: kotlin.Double, 
     var `y`: kotlin.Double, 
@@ -3034,12 +2903,11 @@ public object FfiConverterTypeFfiCursorState: FfiConverterRustBuffer<FfiCursorSt
 
 
 /**
- * 当前账号下绑定的主机与控制端列表快照。
+ * Ed25519 设备密钥对（Base64URL 无填充）。
  */
-data class FfiDevicesList (
-    var `hosts`: List<FfiHostSummary>, 
-    var `clientDevices`: List<FfiClientDeviceInfo>, 
-    var `activeHostId`: kotlin.String?
+data class FfiDeviceKeypair (
+    var `publicKey`: kotlin.String, 
+    var `privateKey`: kotlin.String
 ) {
     
     companion object
@@ -3048,68 +2916,27 @@ data class FfiDevicesList (
 /**
  * @suppress
  */
-public object FfiConverterTypeFfiDevicesList: FfiConverterRustBuffer<FfiDevicesList> {
-    override fun read(buf: ByteBuffer): FfiDevicesList {
-        return FfiDevicesList(
-            FfiConverterSequenceTypeFfiHostSummary.read(buf),
-            FfiConverterSequenceTypeFfiClientDeviceInfo.read(buf),
-            FfiConverterOptionalString.read(buf),
+public object FfiConverterTypeFfiDeviceKeypair: FfiConverterRustBuffer<FfiDeviceKeypair> {
+    override fun read(buf: ByteBuffer): FfiDeviceKeypair {
+        return FfiDeviceKeypair(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
-    override fun allocationSize(value: FfiDevicesList) = (
-            FfiConverterSequenceTypeFfiHostSummary.allocationSize(value.`hosts`) +
-            FfiConverterSequenceTypeFfiClientDeviceInfo.allocationSize(value.`clientDevices`) +
-            FfiConverterOptionalString.allocationSize(value.`activeHostId`)
+    override fun allocationSize(value: FfiDeviceKeypair) = (
+            FfiConverterString.allocationSize(value.`publicKey`) +
+            FfiConverterString.allocationSize(value.`privateKey`)
     )
 
-    override fun write(value: FfiDevicesList, buf: ByteBuffer) {
-            FfiConverterSequenceTypeFfiHostSummary.write(value.`hosts`, buf)
-            FfiConverterSequenceTypeFfiClientDeviceInfo.write(value.`clientDevices`, buf)
-            FfiConverterOptionalString.write(value.`activeHostId`, buf)
+    override fun write(value: FfiDeviceKeypair, buf: ByteBuffer) {
+            FfiConverterString.write(value.`publicKey`, buf)
+            FfiConverterString.write(value.`privateKey`, buf)
     }
 }
 
 
 
-/**
- * 邮箱验证码申请响应。
- */
-data class FfiEmailCodeResult (
-    var `cooldownSecs`: kotlin.ULong, 
-    var `expiresInSecs`: kotlin.ULong
-) {
-    
-    companion object
-}
-
-/**
- * @suppress
- */
-public object FfiConverterTypeFfiEmailCodeResult: FfiConverterRustBuffer<FfiEmailCodeResult> {
-    override fun read(buf: ByteBuffer): FfiEmailCodeResult {
-        return FfiEmailCodeResult(
-            FfiConverterULong.read(buf),
-            FfiConverterULong.read(buf),
-        )
-    }
-
-    override fun allocationSize(value: FfiEmailCodeResult) = (
-            FfiConverterULong.allocationSize(value.`cooldownSecs`) +
-            FfiConverterULong.allocationSize(value.`expiresInSecs`)
-    )
-
-    override fun write(value: FfiEmailCodeResult, buf: ByteBuffer) {
-            FfiConverterULong.write(value.`cooldownSecs`, buf)
-            FfiConverterULong.write(value.`expiresInSecs`, buf)
-    }
-}
-
-
-
-/**
- * 单个文件传输任务进度快照。
- */
 data class FfiFileTransferSnapshot (
     var `transferId`: kotlin.String, 
     var `fileName`: kotlin.String, 
@@ -3158,9 +2985,6 @@ public object FfiConverterTypeFfiFileTransferSnapshot: FfiConverterRustBuffer<Ff
 
 
 
-/**
- * 被控端高级能力与实时运行状态快照。
- */
 data class FfiHostFeatureState (
     var `privacyScreen`: kotlin.String, 
     var `privacySupported`: kotlin.Boolean, 
@@ -3213,9 +3037,6 @@ public object FfiConverterTypeFfiHostFeatureState: FfiConverterRustBuffer<FfiHos
 
 
 
-/**
- * 绑定在当前账号下的被控端主机摘要。
- */
 data class FfiHostSummary (
     var `hostId`: kotlin.String, 
     var `displayName`: kotlin.String, 
@@ -3288,9 +3109,6 @@ public object FfiConverterTypeFfiHostSummary: FfiConverterRustBuffer<FfiHostSumm
 
 
 
-/**
- * 被控端单个物理或虚拟显示器信息。
- */
 data class FfiMonitorInfo (
     var `index`: kotlin.UInt, 
     var `name`: kotlin.String, 
@@ -3343,9 +3161,70 @@ public object FfiConverterTypeFfiMonitorInfo: FfiConverterRustBuffer<FfiMonitorI
 
 
 
+data class FfiPairingResult (
+    var `hostId`: kotlin.String, 
+    var `hostName`: kotlin.String, 
+    var `signalingUrl`: kotlin.String, 
+    var `hostPublicKey`: kotlin.String, 
+    var `hostPublicKeyFingerprint`: kotlin.String, 
+    var `monitors`: List<FfiMonitorInfo>, 
+    var `videoCodecs`: List<kotlin.String>, 
+    var `audioSupported`: kotlin.Boolean, 
+    var `clipboardSupported`: kotlin.Boolean, 
+    var `maxFps`: kotlin.UInt
+) {
+    
+    companion object
+}
+
 /**
- * 实时连接与媒体质量统计快照。
+ * @suppress
  */
+public object FfiConverterTypeFfiPairingResult: FfiConverterRustBuffer<FfiPairingResult> {
+    override fun read(buf: ByteBuffer): FfiPairingResult {
+        return FfiPairingResult(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeFfiMonitorInfo.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPairingResult) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`signalingUrl`) +
+            FfiConverterString.allocationSize(value.`hostPublicKey`) +
+            FfiConverterString.allocationSize(value.`hostPublicKeyFingerprint`) +
+            FfiConverterSequenceTypeFfiMonitorInfo.allocationSize(value.`monitors`) +
+            FfiConverterSequenceString.allocationSize(value.`videoCodecs`) +
+            FfiConverterBoolean.allocationSize(value.`audioSupported`) +
+            FfiConverterBoolean.allocationSize(value.`clipboardSupported`) +
+            FfiConverterUInt.allocationSize(value.`maxFps`)
+    )
+
+    override fun write(value: FfiPairingResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`signalingUrl`, buf)
+            FfiConverterString.write(value.`hostPublicKey`, buf)
+            FfiConverterString.write(value.`hostPublicKeyFingerprint`, buf)
+            FfiConverterSequenceTypeFfiMonitorInfo.write(value.`monitors`, buf)
+            FfiConverterSequenceString.write(value.`videoCodecs`, buf)
+            FfiConverterBoolean.write(value.`audioSupported`, buf)
+            FfiConverterBoolean.write(value.`clipboardSupported`, buf)
+            FfiConverterUInt.write(value.`maxFps`, buf)
+    }
+}
+
+
+
 data class FfiSessionStats (
     var `rttMs`: kotlin.UInt?, 
     var `videoFps`: kotlin.UInt, 
@@ -3414,9 +3293,6 @@ public object FfiConverterTypeFfiSessionStats: FfiConverterRustBuffer<FfiSession
 
 
 
-/**
- * 移动端低延迟串流参数配置。
- */
 data class FfiStreamOptions (
     var `fps`: kotlin.UInt, 
     var `bitrateKbps`: kotlin.UInt, 
@@ -3489,14 +3365,13 @@ public object FfiConverterTypeFfiStreamOptions: FfiConverterRustBuffer<FfiStream
 
 
 
-/**
- * 对外展示的用户账号资料。
- */
-data class FfiUserProfile (
-    var `userId`: kotlin.String, 
-    var `email`: kotlin.String, 
-    var `displayName`: kotlin.String, 
-    var `createdAtMs`: kotlin.ULong
+data class FfiTouchPoint (
+    var `id`: kotlin.UInt, 
+    var `x`: kotlin.Double, 
+    var `y`: kotlin.Double, 
+    var `pressure`: kotlin.Float?, 
+    var `radiusX`: kotlin.Float?, 
+    var `radiusY`: kotlin.Float?
 ) {
     
     companion object
@@ -3505,36 +3380,39 @@ data class FfiUserProfile (
 /**
  * @suppress
  */
-public object FfiConverterTypeFfiUserProfile: FfiConverterRustBuffer<FfiUserProfile> {
-    override fun read(buf: ByteBuffer): FfiUserProfile {
-        return FfiUserProfile(
-            FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
-            FfiConverterULong.read(buf),
+public object FfiConverterTypeFfiTouchPoint: FfiConverterRustBuffer<FfiTouchPoint> {
+    override fun read(buf: ByteBuffer): FfiTouchPoint {
+        return FfiTouchPoint(
+            FfiConverterUInt.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterOptionalFloat.read(buf),
+            FfiConverterOptionalFloat.read(buf),
+            FfiConverterOptionalFloat.read(buf),
         )
     }
 
-    override fun allocationSize(value: FfiUserProfile) = (
-            FfiConverterString.allocationSize(value.`userId`) +
-            FfiConverterString.allocationSize(value.`email`) +
-            FfiConverterString.allocationSize(value.`displayName`) +
-            FfiConverterULong.allocationSize(value.`createdAtMs`)
+    override fun allocationSize(value: FfiTouchPoint) = (
+            FfiConverterUInt.allocationSize(value.`id`) +
+            FfiConverterDouble.allocationSize(value.`x`) +
+            FfiConverterDouble.allocationSize(value.`y`) +
+            FfiConverterOptionalFloat.allocationSize(value.`pressure`) +
+            FfiConverterOptionalFloat.allocationSize(value.`radiusX`) +
+            FfiConverterOptionalFloat.allocationSize(value.`radiusY`)
     )
 
-    override fun write(value: FfiUserProfile, buf: ByteBuffer) {
-            FfiConverterString.write(value.`userId`, buf)
-            FfiConverterString.write(value.`email`, buf)
-            FfiConverterString.write(value.`displayName`, buf)
-            FfiConverterULong.write(value.`createdAtMs`, buf)
+    override fun write(value: FfiTouchPoint, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`id`, buf)
+            FfiConverterDouble.write(value.`x`, buf)
+            FfiConverterDouble.write(value.`y`, buf)
+            FfiConverterOptionalFloat.write(value.`pressure`, buf)
+            FfiConverterOptionalFloat.write(value.`radiusX`, buf)
+            FfiConverterOptionalFloat.write(value.`radiusY`, buf)
     }
 }
 
 
 
-/**
- * 完整的 Annex-B 视频访问单元（Access Unit）。
- */
 data class FfiVideoAu (
     var `data`: kotlin.ByteArray, 
     var `ptsUs`: kotlin.ULong, 
@@ -3583,9 +3461,6 @@ public object FfiConverterTypeFfiVideoAu: FfiConverterRustBuffer<FfiVideoAu> {
 
 
 
-/**
- * Android `MediaCodecList` 探测上报的本地视频解码器能力描述。
- */
 data class FfiVideoCodecCap (
     var `mimeType`: kotlin.String, 
     var `decoderName`: kotlin.String, 
@@ -3654,9 +3529,6 @@ public object FfiConverterTypeFfiVideoCodecCap: FfiConverterRustBuffer<FfiVideoC
 
 
 
-/**
- * 视频硬解初始化参数快照（含最新原始 SPS/PPS NALU 字节）。
- */
 data class FfiVideoConfig (
     var `codec`: FfiVideoCodec, 
     var `width`: kotlin.UInt, 
@@ -3709,9 +3581,6 @@ public object FfiConverterTypeFfiVideoConfig: FfiConverterRustBuffer<FfiVideoCon
 
 
 
-/**
- * 远端音频回采与回声/响度处理模式枚举。
- */
 
 enum class FfiAudioProcessingMode {
     
@@ -3743,9 +3612,6 @@ public object FfiConverterTypeFfiAudioProcessingMode: FfiConverterRustBuffer<Ffi
 
 
 
-/**
- * 视频色度采样格式枚举。
- */
 
 enum class FfiChromaSubsampling {
     
@@ -3776,9 +3642,6 @@ public object FfiConverterTypeFfiChromaSubsampling: FfiConverterRustBuffer<FfiCh
 
 
 
-/**
- * 视频色彩位深与 HDR 模式枚举。
- */
 
 enum class FfiColorDepth {
     
@@ -3809,9 +3672,6 @@ public object FfiConverterTypeFfiColorDepth: FfiConverterRustBuffer<FfiColorDept
 
 
 
-/**
- * 被控端本机接入同意状态枚举。
- */
 
 enum class FfiConsentStatus {
     
@@ -3844,9 +3704,6 @@ public object FfiConverterTypeFfiConsentStatus: FfiConverterRustBuffer<FfiConsen
 
 
 
-/**
- * 远端系统光标形态枚举。
- */
 
 enum class FfiCursorShape {
     
@@ -3888,10 +3745,7 @@ public object FfiConverterTypeFfiCursorShape: FfiConverterRustBuffer<FfiCursorSh
 
 
 /**
- * 跨 FFI 边界统一错误枚举，始终携带稳定机器可读 `code` 与可读描述 `detail`。
- *
- * 注：字段命名为 `detail` 而非 `message`，以规避 UniFFI 0.28 Kotlin 绑定生成
- * `override val message` 时与构造器字段同名冲突的问题。
+ * 跨 FFI 边界统一错误枚举。
  */
 sealed class FfiException: kotlin.Exception() {
     
@@ -3955,9 +3809,6 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 
 
-/**
- * 文件传输任务状态枚举。
- */
 
 enum class FfiFileTransferStatus {
     
@@ -3993,9 +3844,6 @@ public object FfiConverterTypeFfiFileTransferStatus: FfiConverterRustBuffer<FfiF
 
 
 
-/**
- * 远端鼠标按键枚举。
- */
 
 enum class FfiMouseButton {
     
@@ -4029,9 +3877,6 @@ public object FfiConverterTypeFfiMouseButton: FfiConverterRustBuffer<FfiMouseBut
 
 
 
-/**
- * 视频画质档位枚举（仅决定分辨率上限、基准码率与主机编码质量分级）。
- */
 
 enum class FfiQualityTier {
     
@@ -4064,15 +3909,12 @@ public object FfiConverterTypeFfiQualityTier: FfiConverterRustBuffer<FfiQualityT
 
 
 
-/**
- * 远程控制会话状态机枚举。
- */
 
 enum class FfiSessionState {
     
     IDLE,
-    AUTHENTICATING,
     CONNECTING,
+    AUTHENTICATING,
     PENDING_CONSENT,
     NEGOTIATING,
     CONNECTED,
@@ -4103,9 +3945,6 @@ public object FfiConverterTypeFfiSessionState: FfiConverterRustBuffer<FfiSession
 
 
 
-/**
- * WebSocket 信令连接状态枚举。
- */
 
 enum class FfiSignalingState {
     
@@ -4139,9 +3978,6 @@ public object FfiConverterTypeFfiSignalingState: FfiConverterRustBuffer<FfiSigna
 
 
 
-/**
- * 移动端触控交互模式（严格仅保留沉浸直点与触控板两种模式）。
- */
 
 enum class FfiTouchMode {
     
@@ -4172,9 +4008,6 @@ public object FfiConverterTypeFfiTouchMode: FfiConverterRustBuffer<FfiTouchMode>
 
 
 
-/**
- * 视频编解码器枚举。
- */
 
 enum class FfiVideoCodec {
     
@@ -4209,21 +4042,19 @@ public object FfiConverterTypeFfiVideoCodec: FfiConverterRustBuffer<FfiVideoCode
 
 
 /**
- * Kotlin/Android 侧实现的事件回调监听器接口。
+ * Kotlin 事件回调接口。
  */
 public interface TelekinListener {
     
     fun `onSignalingState`(`state`: FfiSignalingState, `detail`: kotlin.String?)
     
-    fun `onAuth`(`user`: FfiUserProfile?, `hosts`: List<FfiHostSummary>, `error`: kotlin.String?)
-    
-    fun `onHostsUpdated`(`hosts`: List<FfiHostSummary>, `activeHostId`: kotlin.String?)
-    
     fun `onSessionState`(`state`: FfiSessionState, `hostId`: kotlin.String?, `detail`: kotlin.String?)
+    
+    fun `onHostInfo`(`host`: FfiHostSummary)
     
     fun `onConsentState`(`state`: FfiConsentState)
     
-    fun `onVideoConfig`(`cfg`: FfiVideoConfig)
+    fun `onVideoConfig`(`config`: FfiVideoConfig)
     
     fun `onVideoAu`(`au`: FfiVideoAu)
     
@@ -4236,6 +4067,12 @@ public interface TelekinListener {
     fun `onFeatureState`(`state`: FfiHostFeatureState)
     
     fun `onFileTransfer`(`snapshot`: FfiFileTransferSnapshot)
+    
+    fun `onControlOwnership`(`state`: FfiControlOwnershipState)
+    
+    fun `onAgentTaskUpdate`(`report`: FfiAgentTaskReport)
+    
+    fun `onAgentReportSnapshot`(`snapshot`: FfiAgentReportSnapshot)
     
     fun `onStats`(`stats`: FfiSessionStats)
     
@@ -4292,34 +4129,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onAuth`: UniffiCallbackInterfaceTelekinListenerMethod1 {
-        override fun callback(`uniffiHandle`: Long,`user`: RustBuffer.ByValue,`hosts`: RustBuffer.ByValue,`error`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
-            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
-            val makeCall = { ->
-                uniffiObj.`onAuth`(
-                    FfiConverterOptionalTypeFfiUserProfile.lift(`user`),
-                    FfiConverterSequenceTypeFfiHostSummary.lift(`hosts`),
-                    FfiConverterOptionalString.lift(`error`),
-                )
-            }
-            val writeReturn = { _: Unit -> Unit }
-            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
-        }
-    }
-    internal object `onHostsUpdated`: UniffiCallbackInterfaceTelekinListenerMethod2 {
-        override fun callback(`uniffiHandle`: Long,`hosts`: RustBuffer.ByValue,`activeHostId`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
-            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
-            val makeCall = { ->
-                uniffiObj.`onHostsUpdated`(
-                    FfiConverterSequenceTypeFfiHostSummary.lift(`hosts`),
-                    FfiConverterOptionalString.lift(`activeHostId`),
-                )
-            }
-            val writeReturn = { _: Unit -> Unit }
-            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
-        }
-    }
-    internal object `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod3 {
+    internal object `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod1 {
         override fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`hostId`: RustBuffer.ByValue,`detail`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4333,7 +4143,19 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onConsentState`: UniffiCallbackInterfaceTelekinListenerMethod4 {
+    internal object `onHostInfo`: UniffiCallbackInterfaceTelekinListenerMethod2 {
+        override fun callback(`uniffiHandle`: Long,`host`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onHostInfo`(
+                    FfiConverterTypeFfiHostSummary.lift(`host`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onConsentState`: UniffiCallbackInterfaceTelekinListenerMethod3 {
         override fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4345,19 +4167,19 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onVideoConfig`: UniffiCallbackInterfaceTelekinListenerMethod5 {
-        override fun callback(`uniffiHandle`: Long,`cfg`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+    internal object `onVideoConfig`: UniffiCallbackInterfaceTelekinListenerMethod4 {
+        override fun callback(`uniffiHandle`: Long,`config`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`onVideoConfig`(
-                    FfiConverterTypeFfiVideoConfig.lift(`cfg`),
+                    FfiConverterTypeFfiVideoConfig.lift(`config`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onVideoAu`: UniffiCallbackInterfaceTelekinListenerMethod6 {
+    internal object `onVideoAu`: UniffiCallbackInterfaceTelekinListenerMethod5 {
         override fun callback(`uniffiHandle`: Long,`au`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4369,7 +4191,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onAudioOpus`: UniffiCallbackInterfaceTelekinListenerMethod7 {
+    internal object `onAudioOpus`: UniffiCallbackInterfaceTelekinListenerMethod6 {
         override fun callback(`uniffiHandle`: Long,`packet`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4381,7 +4203,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onCursor`: UniffiCallbackInterfaceTelekinListenerMethod8 {
+    internal object `onCursor`: UniffiCallbackInterfaceTelekinListenerMethod7 {
         override fun callback(`uniffiHandle`: Long,`cursor`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4393,7 +4215,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod9 {
+    internal object `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod8 {
         override fun callback(`uniffiHandle`: Long,`payload`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4405,7 +4227,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod10 {
+    internal object `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod9 {
         override fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4417,7 +4239,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod11 {
+    internal object `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod10 {
         override fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4429,7 +4251,43 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onStats`: UniffiCallbackInterfaceTelekinListenerMethod12 {
+    internal object `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod11 {
+        override fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onControlOwnership`(
+                    FfiConverterTypeFfiControlOwnershipState.lift(`state`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod12 {
+        override fun callback(`uniffiHandle`: Long,`report`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAgentTaskUpdate`(
+                    FfiConverterTypeFfiAgentTaskReport.lift(`report`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod13 {
+        override fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onAgentReportSnapshot`(
+                    FfiConverterTypeFfiAgentReportSnapshot.lift(`snapshot`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onStats`: UniffiCallbackInterfaceTelekinListenerMethod14 {
         override fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4441,7 +4299,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onError`: UniffiCallbackInterfaceTelekinListenerMethod13 {
+    internal object `onError`: UniffiCallbackInterfaceTelekinListenerMethod15 {
         override fun callback(`uniffiHandle`: Long,`code`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4463,9 +4321,8 @@ internal object uniffiCallbackInterfaceTelekinListener {
 
     internal var vtable = UniffiVTableCallbackInterfaceTelekinListener.UniffiByValue(
         `onSignalingState`,
-        `onAuth`,
-        `onHostsUpdated`,
         `onSessionState`,
+        `onHostInfo`,
         `onConsentState`,
         `onVideoConfig`,
         `onVideoAu`,
@@ -4474,6 +4331,9 @@ internal object uniffiCallbackInterfaceTelekinListener {
         `onClipboard`,
         `onFeatureState`,
         `onFileTransfer`,
+        `onControlOwnership`,
+        `onAgentTaskUpdate`,
+        `onAgentReportSnapshot`,
         `onStats`,
         `onError`,
         uniffiFree,
@@ -4521,6 +4381,70 @@ public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
         } else {
             buf.put(1)
             FfiConverterUInt.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalFloat: FfiConverterRustBuffer<kotlin.Float?> {
+    override fun read(buf: ByteBuffer): kotlin.Float? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterFloat.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Float?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterFloat.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Float?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterFloat.write(value, buf)
         }
     }
 }
@@ -4595,28 +4519,28 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
 /**
  * @suppress
  */
-public object FfiConverterOptionalTypeFfiUserProfile: FfiConverterRustBuffer<FfiUserProfile?> {
-    override fun read(buf: ByteBuffer): FfiUserProfile? {
+public object FfiConverterOptionalTypeFfiAgentTaskReport: FfiConverterRustBuffer<FfiAgentTaskReport?> {
+    override fun read(buf: ByteBuffer): FfiAgentTaskReport? {
         if (buf.get().toInt() == 0) {
             return null
         }
-        return FfiConverterTypeFfiUserProfile.read(buf)
+        return FfiConverterTypeFfiAgentTaskReport.read(buf)
     }
 
-    override fun allocationSize(value: FfiUserProfile?): ULong {
+    override fun allocationSize(value: FfiAgentTaskReport?): ULong {
         if (value == null) {
             return 1UL
         } else {
-            return 1UL + FfiConverterTypeFfiUserProfile.allocationSize(value)
+            return 1UL + FfiConverterTypeFfiAgentTaskReport.allocationSize(value)
         }
     }
 
-    override fun write(value: FfiUserProfile?, buf: ByteBuffer) {
+    override fun write(value: FfiAgentTaskReport?, buf: ByteBuffer) {
         if (value == null) {
             buf.put(0)
         } else {
             buf.put(1)
-            FfiConverterTypeFfiUserProfile.write(value, buf)
+            FfiConverterTypeFfiAgentTaskReport.write(value, buf)
         }
     }
 }
@@ -4687,24 +4611,24 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
 /**
  * @suppress
  */
-public object FfiConverterSequenceTypeFfiClientDeviceInfo: FfiConverterRustBuffer<List<FfiClientDeviceInfo>> {
-    override fun read(buf: ByteBuffer): List<FfiClientDeviceInfo> {
+public object FfiConverterSequenceTypeFfiAgentStepRecord: FfiConverterRustBuffer<List<FfiAgentStepRecord>> {
+    override fun read(buf: ByteBuffer): List<FfiAgentStepRecord> {
         val len = buf.getInt()
-        return List<FfiClientDeviceInfo>(len) {
-            FfiConverterTypeFfiClientDeviceInfo.read(buf)
+        return List<FfiAgentStepRecord>(len) {
+            FfiConverterTypeFfiAgentStepRecord.read(buf)
         }
     }
 
-    override fun allocationSize(value: List<FfiClientDeviceInfo>): ULong {
+    override fun allocationSize(value: List<FfiAgentStepRecord>): ULong {
         val sizeForLength = 4UL
-        val sizeForItems = value.map { FfiConverterTypeFfiClientDeviceInfo.allocationSize(it) }.sum()
+        val sizeForItems = value.map { FfiConverterTypeFfiAgentStepRecord.allocationSize(it) }.sum()
         return sizeForLength + sizeForItems
     }
 
-    override fun write(value: List<FfiClientDeviceInfo>, buf: ByteBuffer) {
+    override fun write(value: List<FfiAgentStepRecord>, buf: ByteBuffer) {
         buf.putInt(value.size)
         value.iterator().forEach {
-            FfiConverterTypeFfiClientDeviceInfo.write(it, buf)
+            FfiConverterTypeFfiAgentStepRecord.write(it, buf)
         }
     }
 }
@@ -4715,24 +4639,24 @@ public object FfiConverterSequenceTypeFfiClientDeviceInfo: FfiConverterRustBuffe
 /**
  * @suppress
  */
-public object FfiConverterSequenceTypeFfiHostSummary: FfiConverterRustBuffer<List<FfiHostSummary>> {
-    override fun read(buf: ByteBuffer): List<FfiHostSummary> {
+public object FfiConverterSequenceTypeFfiAgentTaskReport: FfiConverterRustBuffer<List<FfiAgentTaskReport>> {
+    override fun read(buf: ByteBuffer): List<FfiAgentTaskReport> {
         val len = buf.getInt()
-        return List<FfiHostSummary>(len) {
-            FfiConverterTypeFfiHostSummary.read(buf)
+        return List<FfiAgentTaskReport>(len) {
+            FfiConverterTypeFfiAgentTaskReport.read(buf)
         }
     }
 
-    override fun allocationSize(value: List<FfiHostSummary>): ULong {
+    override fun allocationSize(value: List<FfiAgentTaskReport>): ULong {
         val sizeForLength = 4UL
-        val sizeForItems = value.map { FfiConverterTypeFfiHostSummary.allocationSize(it) }.sum()
+        val sizeForItems = value.map { FfiConverterTypeFfiAgentTaskReport.allocationSize(it) }.sum()
         return sizeForLength + sizeForItems
     }
 
-    override fun write(value: List<FfiHostSummary>, buf: ByteBuffer) {
+    override fun write(value: List<FfiAgentTaskReport>, buf: ByteBuffer) {
         buf.putInt(value.size)
         value.iterator().forEach {
-            FfiConverterTypeFfiHostSummary.write(it, buf)
+            FfiConverterTypeFfiAgentTaskReport.write(it, buf)
         }
     }
 }
@@ -4771,6 +4695,34 @@ public object FfiConverterSequenceTypeFfiMonitorInfo: FfiConverterRustBuffer<Lis
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiTouchPoint: FfiConverterRustBuffer<List<FfiTouchPoint>> {
+    override fun read(buf: ByteBuffer): List<FfiTouchPoint> {
+        val len = buf.getInt()
+        return List<FfiTouchPoint>(len) {
+            FfiConverterTypeFfiTouchPoint.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiTouchPoint>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiTouchPoint.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiTouchPoint>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiTouchPoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiVideoCodecCap: FfiConverterRustBuffer<List<FfiVideoCodecCap>> {
     override fun read(buf: ByteBuffer): List<FfiVideoCodecCap> {
         val len = buf.getInt()
@@ -4791,10 +4743,7 @@ public object FfiConverterSequenceTypeFfiVideoCodecCap: FfiConverterRustBuffer<L
             FfiConverterTypeFfiVideoCodecCap.write(it, buf)
         }
     }
-}
-        /**
-         * 根据跨端统一公式计算画质档位、帧率与可选手动码率覆盖下的有效目标码率（kbps）。
-         */ fun `computeEffectiveBitrateKbps`(`tier`: FfiQualityTier, `fps`: kotlin.UInt, `customBitrateKbps`: kotlin.UInt?): kotlin.UInt {
+} fun `computeEffectiveBitrateKbps`(`tier`: FfiQualityTier, `fps`: kotlin.UInt, `customBitrateKbps`: kotlin.UInt?): kotlin.UInt {
             return FfiConverterUInt.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_telekin_core_fn_func_compute_effective_bitrate_kbps(
@@ -4805,8 +4754,29 @@ public object FfiConverterSequenceTypeFfiVideoCodecCap: FfiConverterRustBuffer<L
     
 
         /**
-         * 规范化持久化触控模式字符串，严格仅返回 `Immersive` 或 `Trackpad`。
-         */ fun `normalizeTouchMode`(`raw`: kotlin.String): FfiTouchMode {
+         * 计算设备公钥指纹（末尾 8 位十六进制）。
+         */ fun `deviceKeyFingerprint`(`publicKey`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_func_device_key_fingerprint(
+        FfiConverterString.lower(`publicKey`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * 生成新的 Ed25519 设备密钥对（用于 Android 本机控制端身份）。
+         */ fun `generateDeviceKeypair`(): FfiDeviceKeypair {
+            return FfiConverterTypeFfiDeviceKeypair.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_func_generate_device_keypair(
+        _status)
+}
+    )
+    }
+    
+ fun `normalizeTouchMode`(`raw`: kotlin.String): FfiTouchMode {
             return FfiConverterTypeFfiTouchMode.lift(
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_telekin_core_fn_func_normalize_touch_mode(

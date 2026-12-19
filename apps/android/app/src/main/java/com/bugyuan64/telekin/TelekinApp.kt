@@ -7,8 +7,8 @@ import com.bugyuan64.telekin.core.CoreBridge
  * Application entry point holding the process-wide [CoreBridge] singleton.
  *
  * Startup keeps the main thread free of Android Keystore IPC, MediaCodec probing, and Rust FFI
- * calls: [CoreBridge] initializes lazily and [CoreBridge.restoreSession] warms up encrypted
- * storage, probes video decoder capabilities, and restores the bound server token on `Dispatchers.IO`.
+ * calls: [CoreBridge] initializes lazily and [CoreBridge.restoreSession] loads the local device
+ * identity and bound-host list (stored in Keystore-encrypted preferences) on `Dispatchers.IO`.
  */
 class TelekinApp : Application() {
 

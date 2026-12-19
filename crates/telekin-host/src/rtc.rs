@@ -2577,6 +2577,11 @@ impl HostRtcSession {
         })
     }
 
+    /// 返回会话关闭信号（Failed/Closed 或 shutdown 后为 true）。
+    pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     /// 等待 RTC 失败以通知信令循环清理当前会话。
     pub(crate) async fn wait_for_failure(&mut self) {
         // `wait_for` 可在 select! 分支取消后安全重试。

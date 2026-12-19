@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, VideoCodec, validate_email, validate_host_id};
 
 /// 启动配置、运行期画质调整和信令能力通告共用的视频帧率上限。
-pub(crate) const MAX_STREAM_FPS: u32 = 120;
+pub const MAX_STREAM_FPS: u32 = 120;
 
 /// 启动配置与运行期画质调整共用的视频码率上限，单位为 kbps。
-pub(crate) const MAX_STREAM_BITRATE_KBPS: u32 = 50_000;
+pub const MAX_STREAM_BITRATE_KBPS: u32 = 50_000;
 
 /// 视频硬件/软件编码器偏好。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, ValueEnum, PartialEq, Eq, Default)]
@@ -213,6 +213,13 @@ pub struct HostConfig {
     /// 默认捕获的 WASAPI 音频播放设备 ID。
     #[serde(default)]
     pub audio_device_id: Option<String>,
+    /// 二维码一次性配对码有效期（秒，30~900）。
+    #[serde(default = "default_pair_ttl_secs")]
+    pub pair_ttl_secs: u64,
+}
+
+fn default_pair_ttl_secs() -> u64 {
+    180
 }
 
 /// 持久化到 JSON 的登录会话缓存，通过信令服务地址和账号邮箱约束令牌复用范围。
@@ -274,8 +281,8 @@ pub fn default_host_id_for_machine() -> String {
     }
 }
 
-/// 提供 CLI 和 TOML 配置的默认展示名称。
-fn default_display_name() -> String {
+/// 提供 CLI、TOML 配置与前端默认展示名称。
+pub fn default_display_name() -> String {
     default_display_name_for_machine()
 }
 
@@ -360,6 +367,7 @@ impl Default for HostConfig {
             disabled_encoders: Vec::new(),
             disabled_codecs: Vec::new(),
             audio_device_id: None,
+            pair_ttl_secs: default_pair_ttl_secs(),
         }
     }
 }
@@ -477,23 +485,6 @@ impl HostConfig {
             }
         }
 
-        let has_token = cfg
-            .access_token
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty());
-        let has_email_pass = cfg.email.is_some()
-            && cfg
-                .password
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty());
-
-        if !has_token && !has_email_pass {
-            return Err(
-                "缺少账号登录凭据：请提供 --email 与 --password（或设置 TELEKIN_EMAIL / TELEKIN_PASSWORD），首次登录成功后会自动缓存令牌免密重连"
-                    .to_string(),
-            );
-        }
-
         validate_host_id(&cfg.host_id).map_err(|e| e.to_string())?;
         cfg.fps = cfg.fps.clamp(5, MAX_STREAM_FPS);
         cfg.bitrate_kbps = cfg.bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS);
@@ -584,6 +575,33 @@ pub fn new_hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process:
     }
     cmd
 }
+
+
+/// 默认状态目录：`%APPDATA%\Telekin`（Windows）或 `~/.config/telekin`。
+pub fn state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("TELEKIN_STATE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        return PathBuf::from(appdata).join("Telekin");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".config").join("telekin");
+    }
+    PathBuf::from(".telekin")
+}
+
+/// 从命令行构建配对/被控配置（用于新前端与测试）。
+pub fn default_pair_ttl_secs_value() -> u64 {
+    default_pair_ttl_secs()
+}
+
 
 #[cfg(test)]
 mod tests {

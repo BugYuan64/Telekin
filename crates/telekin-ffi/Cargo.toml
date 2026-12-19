@@ -16,6 +16,7 @@ path = "src/bin/uniffi-bindgen.rs"
 [dependencies]
 telekin_core_impl = { package = "telekin-core", path = "../telekin-core" }
 telekin-protocol = { path = "../telekin-protocol" }
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uniffi = { version = "0.28", features = ["cli"] }

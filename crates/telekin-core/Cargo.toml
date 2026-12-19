@@ -21,4 +21,6 @@ uuid.workspace = true
 webrtc = "0.12"
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
 telekin-host = { path = "../telekin-host" }
+telekin-signaling = { path = "../telekin-signaling" }

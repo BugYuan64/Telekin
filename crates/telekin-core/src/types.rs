@@ -7,9 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 use telekin_protocol::{
-    AudioProcessingMode, ChromaSubsampling, ClientDeviceSummary, ColorDepth, ConsentStatus,
-    CursorShapeKind, HostFeatureState, HostSummary, MediaTransportMode, QualityTier, StreamConfig,
-    UserProfile, VideoCodec, effective_bitrate_kbps,
+    AgentReportSnapshot, AgentTaskReport, AudioProcessingMode, ChromaSubsampling,
+    ClientDeviceSummary, ColorDepth, ConsentStatus, ControlOwnershipState, CursorShapeKind,
+    HostCapabilities, HostFeatureState, HostSummary, MediaTransportMode, MonitorInfo, QualityTier,
+    StreamConfig, UserProfile, VideoCodec, effective_bitrate_kbps,
 };
 
 /// WebSocket 信令连接状态。
@@ -310,6 +311,36 @@ pub struct DevicesList {
     pub active_host_id: Option<String>,
 }
 
+/// 本机控制端设备身份（Ed25519，由 Android Keystore 加密保存后传入内核）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerIdentity {
+    pub controller_id: String,
+    pub controller_name: String,
+    pub controller_public_key: String,
+    pub controller_private_key: String,
+}
+
+/// Android 本地保存的一台已绑定电脑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundHost {
+    pub host_id: String,
+    pub host_name: String,
+    pub signaling_url: String,
+    pub host_public_key: String,
+}
+
+/// 首次扫码配对成功后返回的主机信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingResult {
+    pub host_id: String,
+    pub host_name: String,
+    pub signaling_url: String,
+    pub host_public_key: String,
+    pub host_public_key_fingerprint: String,
+    pub monitors: Vec<MonitorInfo>,
+    pub capabilities: HostCapabilities,
+}
+
 /// `telekin-core` 向上层（FFI / UI / 测试）推送异步事件的统一监听器接口。
 pub trait CoreListener: Send + Sync + 'static {
     fn on_signaling_state(&self, _state: SignalingState) {}
@@ -348,6 +379,14 @@ pub trait CoreListener: Send + Sync + 'static {
     fn on_feature_state(&self, _state: HostFeatureState) {}
 
     fn on_file_transfer(&self, _transfer: FileTransferSnapshot) {}
+
+    fn on_host_info(&self, _host: HostSummary) {}
+
+    fn on_control_ownership(&self, _state: ControlOwnershipState) {}
+
+    fn on_agent_task_update(&self, _report: AgentTaskReport) {}
+
+    fn on_agent_report_snapshot(&self, _snapshot: AgentReportSnapshot) {}
 
     fn on_stats(&self, _stats: SessionStats) {}
 

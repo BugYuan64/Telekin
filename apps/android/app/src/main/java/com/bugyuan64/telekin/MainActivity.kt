@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -50,24 +51,23 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.bugyuan64.telekin.core.CoreBridge
 import com.bugyuan64.telekin.input.KeyActionListener
 import com.bugyuan64.telekin.input.KeyController
-import com.bugyuan64.telekin.ui.auth.AuthScreen
-import com.bugyuan64.telekin.ui.devices.DevicesScreen
+import com.bugyuan64.telekin.ui.home.HomeScreen
+import com.bugyuan64.telekin.ui.pairing.PairingScreen
+import com.bugyuan64.telekin.ui.session.MainScreen
 import com.bugyuan64.telekin.ui.session.SessionScreen
 import com.bugyuan64.telekin.ui.settings.SettingsScreen
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
 import uniffi.telekin_core.FfiSessionState
 
 private enum class MainTab(val label: String) {
-    DEVICES("设备"),
+    HOME("首页"),
     SETTINGS("设置"),
 }
 
 /**
- * Single-activity Jetpack Compose host managing orientation, immersive fullscreen,
- * runtime notification permissions, hardware keyboard forwarding, and top-level navigation.
+ * 单 Activity 入口：首页（扫码绑定 / 已绑定电脑）→ 主页面（顶部电脑窗口）→ 全屏横屏控制。
  */
 class MainActivity : ComponentActivity() {
-
     private val coreBridge: CoreBridge by lazy { (application as TelekinApp).coreBridge }
 
     private val keyController: KeyController by lazy {
@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // Foreground service continues running regardless of user grant; notification visibility follows OS policy.
+            // 前台服务通知权限是否授予由系统策略决定，会话保活仍会继续运行。
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,16 +110,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             TelekinRoot(
                 coreBridge = coreBridge,
-                onSessionModeChanged = { inSession, isDark ->
-                    applyWindowMode(inSession = inSession, isDarkTheme = isDark)
+                onWindowModeChanged = { fullscreen, keepScreenOn, isDark ->
+                    applyWindowMode(fullscreen, keepScreenOn, isDark)
                 },
                 onHardwareKeyboardStateChanged = { active, suppressed ->
                     hardwareKeyboardActive = active
                     suppressHardwareKeyboard = suppressed
                 },
-                onRequestSessionNotificationPermission = {
-                    maybeRequestPostNotificationsPermission()
-                },
+                onRequestSessionNotificationPermission = { maybeRequestPostNotificationsPermission() },
             )
         }
     }
@@ -135,17 +133,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) {
-            coreBridge.stopRunningMacro()
-            if (hardwareKeyboardActive) {
-                keyController.releaseAll()
-                coreBridge.releaseAllKeys()
-            }
+        if (!hasFocus && hardwareKeyboardActive) {
+            keyController.releaseAll()
+            coreBridge.releaseAllKeys()
         }
     }
 
     override fun onStop() {
-        coreBridge.stopRunningMacro()
         if (hardwareKeyboardActive) {
             keyController.releaseAll()
             coreBridge.releaseAllKeys()
@@ -156,19 +150,17 @@ class MainActivity : ComponentActivity() {
     private fun maybeRequestPostNotificationsPermission() {
         if (notificationPermissionRequested) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        val granted = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
+        val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
         if (!granted) {
             notificationPermissionRequested = true
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
-    private fun applyWindowMode(inSession: Boolean, isDarkTheme: Boolean) {
+    private fun applyWindowMode(inFullscreen: Boolean, keepScreenOn: Boolean, isDarkTheme: Boolean) {
         val insetsController = WindowInsetsControllerCompat(window, window.decorView)
-        if (inSession) {
+        if (inFullscreen) {
             if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
@@ -182,7 +174,11 @@ class MainActivity : ComponentActivity() {
             if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (keepScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
             insetsController.show(WindowInsetsCompat.Type.systemBars())
             insetsController.isAppearanceLightStatusBars = !isDarkTheme
             insetsController.isAppearanceLightNavigationBars = !isDarkTheme
@@ -193,37 +189,43 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun TelekinRoot(
     coreBridge: CoreBridge,
-    onSessionModeChanged: (inSession: Boolean, isDark: Boolean) -> Unit,
+    onWindowModeChanged: (fullscreen: Boolean, keepScreenOn: Boolean, isDark: Boolean) -> Unit,
     onHardwareKeyboardStateChanged: (active: Boolean, suppressed: Boolean) -> Unit,
     onRequestSessionNotificationPermission: () -> Unit,
 ) {
     val prefs by coreBridge.prefsStore.state.collectAsState()
     val initializing by coreBridge.initializing.collectAsState()
-    val user by coreBridge.user.collectAsState()
+    val activeBinding by coreBridge.activeBinding.collectAsState()
     val sessionState by coreBridge.sessionState.collectAsState()
 
-    var selectedTab by rememberSaveable { mutableStateOf(MainTab.DEVICES) }
+    var showPairing by rememberSaveable { mutableStateOf(false) }
+    var fullscreenSession by rememberSaveable { mutableStateOf(false) }
+    var selectedTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var suppressHardwareKeys by rememberSaveable { mutableStateOf(false) }
 
-    val inSessionRoute = user != null && (
+    val sessionRoute = activeBinding != null && (
         CoreBridge.isSessionActive(sessionState) || sessionState == FfiSessionState.FAILED
         )
+    val inFullscreen = sessionRoute && fullscreenSession && sessionState == FfiSessionState.CONNECTED
 
-    LaunchedEffect(inSessionRoute, prefs.darkTheme) {
-        onSessionModeChanged(inSessionRoute, prefs.darkTheme)
+    LaunchedEffect(activeBinding) {
+        if (activeBinding == null) {
+            fullscreenSession = false
+        }
     }
-
     LaunchedEffect(sessionState) {
+        if (sessionState != FfiSessionState.CONNECTED) {
+            fullscreenSession = false
+        }
         if (CoreBridge.isSessionActive(sessionState)) {
             onRequestSessionNotificationPermission()
         }
     }
-
+    LaunchedEffect(inFullscreen, sessionRoute, prefs.darkTheme) {
+        onWindowModeChanged(inFullscreen, sessionRoute, prefs.darkTheme)
+    }
     LaunchedEffect(sessionState, suppressHardwareKeys) {
-        onHardwareKeyboardStateChanged(
-            sessionState == FfiSessionState.CONNECTED,
-            suppressHardwareKeys,
-        )
+        onHardwareKeyboardStateChanged(sessionState == FfiSessionState.CONNECTED, suppressHardwareKeys)
     }
 
     TelekinTheme(darkTheme = prefs.darkTheme) {
@@ -234,20 +236,36 @@ private fun TelekinRoot(
             contentColor = tokens.textPrimary,
         ) {
             when {
-                initializing && user == null -> {
-                    SplashRestoreView()
+                initializing -> SplashView()
+
+                showPairing -> {
+                    BackHandler { showPairing = false }
+                    PairingScreen(
+                        coreBridge = coreBridge,
+                        onPaired = { showPairing = false },
+                        onCancel = { showPairing = false },
+                    )
                 }
 
-                user == null -> {
-                    AuthScreen(coreBridge = coreBridge)
-                }
-
-                inSessionRoute -> {
+                inFullscreen -> {
                     SessionScreen(
                         coreBridge = coreBridge,
+                        onExitFullscreen = { fullscreenSession = false },
                         onSuppressHardwareKeyboardChanged = { suppressed ->
                             suppressHardwareKeys = suppressed
                         },
+                    )
+                }
+
+                sessionRoute -> {
+                    MainScreen(
+                        coreBridge = coreBridge,
+                        onEnterFullscreen = {
+                            if (sessionState == FfiSessionState.CONNECTED) {
+                                fullscreenSession = true
+                            }
+                        },
+                        onBackHome = { fullscreenSession = false },
                     )
                 }
 
@@ -260,15 +278,12 @@ private fun TelekinRoot(
                                 contentColor = tokens.textPrimary,
                             ) {
                                 NavigationBarItem(
-                                    selected = selectedTab == MainTab.DEVICES,
-                                    onClick = { selectedTab = MainTab.DEVICES },
+                                    selected = selectedTab == MainTab.HOME,
+                                    onClick = { selectedTab = MainTab.HOME },
                                     icon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Computer,
-                                            contentDescription = MainTab.DEVICES.label,
-                                        )
+                                        Icon(Icons.Rounded.Computer, contentDescription = MainTab.HOME.label)
                                     },
-                                    label = { Text(MainTab.DEVICES.label) },
+                                    label = { Text(MainTab.HOME.label) },
                                     colors = NavigationBarItemDefaults.colors(
                                         selectedIconColor = tokens.accentPrimary,
                                         selectedTextColor = tokens.accentPrimary,
@@ -281,10 +296,7 @@ private fun TelekinRoot(
                                     selected = selectedTab == MainTab.SETTINGS,
                                     onClick = { selectedTab = MainTab.SETTINGS },
                                     icon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Settings,
-                                            contentDescription = MainTab.SETTINGS.label,
-                                        )
+                                        Icon(Icons.Rounded.Settings, contentDescription = MainTab.SETTINGS.label)
                                     },
                                     label = { Text(MainTab.SETTINGS.label) },
                                     colors = NavigationBarItemDefaults.colors(
@@ -304,7 +316,11 @@ private fun TelekinRoot(
                                 .padding(innerPadding),
                         ) {
                             when (selectedTab) {
-                                MainTab.DEVICES -> DevicesScreen(coreBridge = coreBridge)
+                                MainTab.HOME -> HomeScreen(
+                                    coreBridge = coreBridge,
+                                    onScanQr = { showPairing = true },
+                                    onEnterBinding = { binding -> coreBridge.connectToBinding(binding) },
+                                )
                                 MainTab.SETTINGS -> SettingsScreen(coreBridge = coreBridge)
                             }
                         }
@@ -316,7 +332,7 @@ private fun TelekinRoot(
 }
 
 @Composable
-private fun SplashRestoreView() {
+private fun SplashView() {
     val tokens = TelekinTheme.tokens
     Box(
         modifier = Modifier
@@ -356,7 +372,7 @@ private fun SplashRestoreView() {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "正在恢复会话...",
+                text = "正在加载...",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.textSecondary,
             )

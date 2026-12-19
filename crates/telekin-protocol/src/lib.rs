@@ -1,15 +1,13 @@
 //! Telekin 共享协议层 (`telekin-protocol`)。
 //!
-//! 本 crate 统一定义信令服务、Windows 被控端、外部 MCP 适配层与网页/跨端控制端共享的数据契约，
-//! 涵盖：
-//! - `auth`：邮箱、密码与设备标识格式校验，及令牌摘要辅助函数；
-//! - `ice`：ICE (STUN/TURN) 服务器配置与日志脱敏；
-//! - `signaling`：基于账号认证的 WebSocket 信令消息、绑定设备视图与错误码；
-//! - `control`：WebRTC DataChannel 键鼠、触控、剪贴板、画质与 Agent 进度汇报消息；
-//! - `agent`：二合一观测（压缩图像 + Windows UIA 控件树）、三方互斥控制权与任务总结契约；
-//! - `ipc`：`telekin-host` 与 `telekin-mcp` 之间的本机 IPC 通信契约。
-//!
-//! 边界约束：本 crate 仅包含纯数据结构、校验和确定性纯函数，不引入网络 I/O 或平台依赖。
+//! 统一定义信令服务、Windows 被控端、Android 控制端、AI Agent 观测/控制共享的数据契约：
+//! - `pairing`：设备身份、二维码载荷、Ed25519 签名与公钥指纹（v3 无账号配对）；
+//! - `signaling`：v3 二维码配对与设备签名信令消息；
+//! - `control`：WebRTC DataChannel 键鼠/触控/剪贴板/画质/文件/手柄/Agent 汇报消息；
+//! - `agent`：二合一观测、三方控制权与任务总结契约；
+//! - `ipc`：`telekin-host` 与 `telekin-mcp` 之间的本机 IPC 通信契约；
+//! - `media_frame`：4:4:4 / HDR10 / HEVC / AV1 二进制分片帧格式；
+//! - `quality` / `ice` / `auth`：画质策略、ICE 配置与通用校验。
 
 pub mod agent;
 pub mod auth;
@@ -17,11 +15,12 @@ pub mod control;
 pub mod ice;
 pub mod ipc;
 pub mod media_frame;
+pub mod pairing;
 pub mod quality;
 pub mod signaling;
 
-/// 当前协议主版本号（v2：邮箱账号登录、自动绑定设备、同账号单会话控制）。
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 当前协议主版本号（v3：二维码配对、设备签名鉴权、无账号）。
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub use agent::{
     AgentAction, AgentActionOutcome, AgentActionRequest, AgentActionStatus, AgentErrorCode,
@@ -56,6 +55,14 @@ pub use media_frame::{
     DEFAULT_MEDIA_CHUNK_PAYLOAD, MEDIA_FLAG_HDR10, MEDIA_FLAG_KEYFRAME, MEDIA_FLAG_YUV444,
     MEDIA_FRAME_HEADER_LEN, MEDIA_FRAME_MAGIC, MediaChunkHeader, decode_media_chunk,
     encode_media_frame_chunks,
+};
+pub use pairing::{
+    AUTHORIZED_SIG_PREFIX, AUTH_SIG_PREFIX, HOST_HELLO_SIG_PREFIX, PAIR_SIG_PREFIX,
+    PAIR_URI_PREFIX, PairingQrPayload, PairingValidationError, QR_PAYLOAD_VERSION,
+    auth_proof_sig_message, ed25519_public_key_from_private, ed25519_sign, ed25519_verify,
+    generate_ed25519_keypair, host_authorized_sig_message, host_hello_sig_message, now_unix_ms,
+    pair_accepted_sig_message, public_key_fingerprint, random_token_b64, sha256_hex,
+    validate_device_id, validate_public_key_b64, validate_signaling_url,
 };
 pub use quality::{
     QUALITY_BITRATE_MAX_KBPS, QUALITY_BITRATE_MIN_KBPS, QUALITY_BITRATE_ROUND_STEP_KBPS,

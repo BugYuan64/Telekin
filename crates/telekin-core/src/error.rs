@@ -15,18 +15,17 @@ pub fn error_code_str(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::InvalidPayload => "invalid_payload",
         ErrorCode::InvalidHostId => "invalid_host_id",
-        ErrorCode::InvalidEmail => "invalid_email",
-        ErrorCode::InvalidPassword => "invalid_password",
-        ErrorCode::EmailAlreadyExists => "email_already_exists",
+        ErrorCode::InvalidDeviceId => "invalid_device_id",
+        ErrorCode::InvalidSignature => "invalid_signature",
+        ErrorCode::InvalidPairing => "invalid_pairing",
+        ErrorCode::PairingExpired => "pairing_expired",
         ErrorCode::AuthRequired => "auth_required",
-        ErrorCode::AuthFailed => "auth_failed",
-        ErrorCode::HostNotFound => "host_not_found",
-        ErrorCode::HostIdTaken => "host_id_taken",
-        ErrorCode::AlreadyControlling => "already_controlling",
-        ErrorCode::HostBusy => "host_busy",
-        ErrorCode::RateLimited => "rate_limited",
-        ErrorCode::SessionNotFound => "session_not_found",
         ErrorCode::Unauthorized => "unauthorized",
+        ErrorCode::HostNotFound => "host_not_found",
+        ErrorCode::HostBusy => "host_busy",
+        ErrorCode::SessionNotFound => "session_not_found",
+        ErrorCode::RateLimited => "rate_limited",
+        ErrorCode::UnsupportedVersion => "unsupported_version",
         ErrorCode::InternalError => "internal_error",
     }
 }
@@ -125,13 +124,13 @@ mod tests {
 
     #[test]
     fn maps_protocol_and_core_error_codes() {
-        let auth_err = CoreError::auth(Some(ErrorCode::AuthFailed), "邮箱或密码错误");
-        assert_eq!(auth_err.code(), "auth_failed");
-        assert_eq!(auth_err.protocol_code(), Some(ErrorCode::AuthFailed));
-        assert!(auth_err.to_string().contains("邮箱或密码错误"));
+        let auth_err = CoreError::auth(Some(ErrorCode::PairingExpired), "二维码已过期");
+        assert_eq!(auth_err.code(), "pairing_expired");
+        assert_eq!(auth_err.protocol_code(), Some(ErrorCode::PairingExpired));
+        assert!(auth_err.to_string().contains("二维码已过期"));
 
-        let sig_err = CoreError::signaling(Some(ErrorCode::AlreadyControlling), "已在控制其他设备");
-        assert_eq!(sig_err.code(), "already_controlling");
+        let sig_err = CoreError::signaling(Some(ErrorCode::HostBusy), "电脑正被其他设备控制");
+        assert_eq!(sig_err.code(), "host_busy");
 
         assert_eq!(CoreError::Network("timeout".into()).code(), "network_error");
         assert_eq!(CoreError::WebRtc("ice failed".into()).code(), "webrtc_error");

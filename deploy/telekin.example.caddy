@@ -1,5 +1,5 @@
-# Telekin 共享 Caddy 站点配置模板
-# 复制至 /etc/caddy/Caddyfile.d/telekin.caddy 并替换 <DOMAIN> 与回环端口后平滑 reload
+# Telekin 共享 Caddy 站点配置模板（仅为信令服务提供 HTTPS/WSS 终止，无网页控制端）
+# 复制至 /etc/caddy/Caddyfile.d/telekin.caddy 并替换 <DOMAIN> 后平滑 reload
 
 <DOMAIN> {
 	encode zstd gzip

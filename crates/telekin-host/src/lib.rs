@@ -16,6 +16,7 @@ pub mod encoder;
 pub mod file_transfer;
 pub mod gamepad;
 pub mod gpu_policy;
+pub mod identity;
 pub mod input;
 pub mod ipc_server;
 pub mod media_transport;

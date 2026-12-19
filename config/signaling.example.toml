@@ -1,25 +1,12 @@
-# Telekin 信令服务端非秘密配置模板
-# 复制为 signaling.local.toml 并替换占位符后使用（*.local.toml 已在 .gitignore 中排除）
+# Telekin 零持久化配对/信令服务配置模板
+# 复制为 signaling.local.toml 并替换占位符（*.local.toml 已在 .gitignore 排除）
 
 listen_addr = "0.0.0.0:9000"
 
-# 账号、令牌摘要与绑定设备持久化目录（未配置 database_url 时落盘 accounts.json；配置 database_url 时首次空库自动迁移）
-data_dir = "/app/data"
+# 服务端不保存任何账号、设备、配对或会话数据：仅内存路由，重启后主机与手机自动重连。
+# 无需 data_dir / database_url / mail / static_dir 等配置。
 
-# 可选：PostgreSQL 持久化连接串（配置后优先使用 PostgreSQL，也可通过环境变量 TELEKIN_DATABASE_URL 注入）
-# database_url = "postgres://<DB_USER>:<DB_PASSWORD>@<DB_HOST>:5432/telekin"
-
-# 可选：若将编译后的前端一并由信令服务托管，请取消注释并指向构建目录
-# static_dir = "apps/web/dist"
-
-# 单个邮箱在滑动窗口内允许的最大连续登录失败次数
-auth_max_failures = 5
-auth_window_secs = 60
-
-# 登录令牌有效期（天）
-token_ttl_days = 30
-
-# ICE (STUN / TURN) 服务器列表（仅向已登录账号下发，不对外公开）
+# ICE (STUN / TURN) 服务器列表
 [[ice_servers]]
 urls = [
     "stun:stun.l.google.com:19302",
@@ -34,20 +21,3 @@ urls = [
 # ]
 # username = "<TURN_USERNAME>"
 # credential = "<TURN_CREDENTIAL>"
-
-# 可选：邮件发送配置（启用登录页「找回密码」6 位邮箱验证码）
-# 方式 A：标准 SMTP（QQ 邮箱 / 163 / Gmail / 企业邮箱等）
-# [mail]
-# from_email = "<FROM_EMAIL>"
-# from_name = "Telekin"
-# smtp_host = "<SMTP_HOST>"        # 例如 smtp.qq.com / smtp.163.com / smtp.gmail.com
-# smtp_port = 465                  # 465 配合 tls，587 配合 starttls
-# smtp_security = "tls"            # tls / starttls / none
-# smtp_username = "<SMTP_USERNAME>" # 留空默认使用 from_email
-# smtp_password = "<SMTP_AUTH_CODE>"
-#
-# 方式 B：Resend HTTPS API（与上方 SMTP 二选一）
-# [mail]
-# from_email = "<VERIFIED_FROM_EMAIL>"
-# from_name = "Telekin"
-# resend_api_key = "<RESEND_API_KEY>"

@@ -19,10 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use telekin_protocol::{
-    CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth, ControlMessage,
-    CursorShapeKind, FILE_CHANNEL_LABEL, FileConflictPolicy, IceServerConfig, MEDIA_CHANNEL_LABEL,
-    MEDIA_KEYFRAME_CHANNEL_LABEL, MouseButtonKind, POINTER_CHANNEL_LABEL, PointerMessage,
-    TouchEventPhase, TouchPoint, VideoCodec, clamp_normalized_coord, sanitize_touch_points,
+    BuiltinAgentTaskRequest, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource,
+    ColorDepth, ControlMessage, CursorShapeKind, FILE_CHANNEL_LABEL,
+    FileConflictPolicy, IceServerConfig, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL,
+    MouseButtonKind, POINTER_CHANNEL_LABEL, PointerMessage, StreamConfig, TouchEventPhase,
+    TouchPoint, VideoCodec, clamp_normalized_coord, sanitize_touch_points,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -1131,6 +1132,15 @@ impl ControllerPeer {
                         ControlMessage::HostFeatureState(state) => {
                             listener_ref.on_feature_state(state);
                         }
+                        ControlMessage::ControlOwnershipChanged(state) => {
+                            listener_ref.on_control_ownership(state);
+                        }
+                        ControlMessage::AgentTaskUpdate(report) => {
+                            listener_ref.on_agent_task_update(report);
+                        }
+                        ControlMessage::AgentReportSnapshot(snapshot) => {
+                            listener_ref.on_agent_report_snapshot(snapshot);
+                        }
                         ControlMessage::SessionConsentState {
                             status,
                             host_name,
@@ -1504,6 +1514,55 @@ impl ControllerPeer {
     /// 同步非阻塞入队安全注意序列 (`Ctrl+Alt+Del`) 指令（严格 FIFO）。
     pub fn enqueue_sas(&self) -> CoreResult<()> {
         self.enqueue_control_with(|input| Some(input.encode_send_sas()))
+    }
+
+    /// 同步非阻塞入队完整画质/编码/帧率/显示器流配置。
+    pub fn enqueue_stream_config(&self, opts: &StreamOptions) -> CoreResult<()> {
+        let config = StreamConfig::from(opts);
+        self.enqueue_control_with(|_| serde_json::to_string(&ControlMessage::StreamConfig(config)).ok())
+    }
+
+    fn enqueue_control_message(&self, message: ControlMessage) -> CoreResult<()> {
+        self.enqueue_control_with(|_| serde_json::to_string(&message).ok())
+    }
+
+    /// 同步锁定键状态。
+    pub fn enqueue_lock_keys_sync(
+        &self,
+        caps_lock: bool,
+        num_lock: bool,
+        scroll_lock: bool,
+    ) -> CoreResult<()> {
+        self.enqueue_control_message(ControlMessage::LockKeysSync {
+            caps_lock,
+            num_lock,
+            scroll_lock,
+        })
+    }
+
+    /// 人工请求立即夺回桌面控制权，中断正在执行的 Agent 动作。
+    pub fn enqueue_human_takeover(&self) -> CoreResult<()> {
+        self.enqueue_control_message(ControlMessage::RequestHumanTakeover)
+    }
+
+    /// 人工允许或禁止外部 MCP Agent 申请桌面控制权。
+    pub fn enqueue_external_agent_allowed(&self, allowed: bool) -> CoreResult<()> {
+        self.enqueue_control_message(ControlMessage::SetExternalAgentAllowed { allowed })
+    }
+
+    /// 发起主机内置 Agent 任务。
+    pub fn enqueue_builtin_agent_start(&self, request: BuiltinAgentTaskRequest) -> CoreResult<()> {
+        self.enqueue_control_message(ControlMessage::BuiltinAgentStart { request })
+    }
+
+    /// 取消正在执行的主机内置 Agent 任务。
+    pub fn enqueue_builtin_agent_cancel(&self, task_id: Option<String>) -> CoreResult<()> {
+        self.enqueue_control_message(ControlMessage::BuiltinAgentCancel { task_id })
+    }
+
+    /// 请求主机推送最新的控制权与 Agent 任务汇报快照。
+    pub fn enqueue_agent_snapshot_request(&self) -> CoreResult<()> {
+        self.enqueue_control_message(ControlMessage::RequestAgentSnapshot)
     }
 
     fn enqueue_control_with<F>(&self, encode: F) -> CoreResult<()>

@@ -172,7 +172,6 @@ class TelekinSessionService : LifecycleService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.i(TAG, "Task removed; releasing keys and disconnecting active session")
-        coreBridge.stopRunningMacro()
         coreBridge.releaseAllKeys()
         if (CoreBridge.isSessionActive(coreBridge.sessionState.value)) {
             coreBridge.disconnect()
@@ -260,11 +259,11 @@ class TelekinSessionService : LifecycleService() {
             combine(
                 coreBridge.sessionState,
                 coreBridge.sessionHostId,
-                coreBridge.hosts,
+                coreBridge.bindings,
                 coreBridge.stats,
                 coreBridge.renderedFps,
-            ) { state, hostId, hosts, stats, renderedFps ->
-                val hostName = hosts.firstOrNull { it.hostId == hostId }?.displayName
+            ) { state, hostId, bindings, stats, renderedFps ->
+                val hostName = bindings.firstOrNull { it.hostId == hostId }?.hostName
                     ?: hostId
                     ?: "远程主机"
                 TelemetrySnapshot(
@@ -340,7 +339,8 @@ class TelekinSessionService : LifecycleService() {
                 "已连接 · RTT $rttText · $fps FPS"
             }
 
-            FfiSessionState.PENDING_CONSENT -> "等待被控端确认接入..."
+            FfiSessionState.AUTHENTICATING -> "正在验证设备身份..."
+            FfiSessionState.PENDING_CONSENT -> "等待电脑端确认接入..."
             FfiSessionState.NEGOTIATING -> "正在协商媒体通道..."
             FfiSessionState.CONNECTING -> "正在连接 $hostName..."
             else -> "远程会话活跃中"
@@ -366,7 +366,8 @@ class TelekinSessionService : LifecycleService() {
 
     private fun resolveCurrentHostName(): String {
         val hostId = coreBridge.sessionHostId.value
-        return coreBridge.hosts.value.firstOrNull { it.hostId == hostId }?.displayName
+        return coreBridge.activeBinding.value?.hostName
+            ?: coreBridge.bindings.value.firstOrNull { it.hostId == hostId }?.hostName
             ?: hostId
             ?: "远程主机"
     }

@@ -4,21 +4,16 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
 import com.bugyuan64.telekin.BuildConfig
-import com.bugyuan64.telekin.R
+import com.bugyuan64.telekin.data.BoundHostInfo
+import com.bugyuan64.telekin.data.ControllerIdentity
+import com.bugyuan64.telekin.data.PairingStore
 import com.bugyuan64.telekin.data.PrefsStore
-import com.bugyuan64.telekin.data.SignalingUrlValidator
-import com.bugyuan64.telekin.data.TokenStore
-import com.bugyuan64.telekin.input.MacroCallbacks
-import com.bugyuan64.telekin.input.MacroEngine
-import com.bugyuan64.telekin.input.NamedRemoteShortcut
-import com.bugyuan64.telekin.input.NamedShortcutKind
 import com.bugyuan64.telekin.media.AudioPlayer
 import com.bugyuan64.telekin.media.DeviceCodecSupportSummary
 import com.bugyuan64.telekin.media.EncodedAu
@@ -29,8 +24,8 @@ import com.bugyuan64.telekin.media.MIME_VIDEO_HEVC
 import com.bugyuan64.telekin.media.MobileNetworkKind
 import com.bugyuan64.telekin.media.QualityMath
 import com.bugyuan64.telekin.media.QualityProfileInput
-import com.bugyuan64.telekin.media.QualityTier
 import com.bugyuan64.telekin.media.QualitySemantics
+import com.bugyuan64.telekin.media.QualityTier
 import com.bugyuan64.telekin.media.StreamChromaPreference
 import com.bugyuan64.telekin.media.StreamCodecPreference
 import com.bugyuan64.telekin.media.StreamColorDepthPreference
@@ -40,9 +35,8 @@ import com.bugyuan64.telekin.media.probeDisplaySupportsHdr10
 import com.bugyuan64.telekin.media.probeHardwareVideoDecoders
 import com.bugyuan64.telekin.media.summarizeSupportedCodecs
 import com.bugyuan64.telekin.service.TelekinSessionService
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -57,28 +51,30 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.telekin_core.FfiAgentReportSnapshot
+import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiAudioOpus
 import uniffi.telekin_core.FfiAudioProcessingMode
-import uniffi.telekin_core.FfiAuthSession
+import uniffi.telekin_core.FfiBuiltinAgentRequest
 import uniffi.telekin_core.FfiChromaSubsampling
 import uniffi.telekin_core.FfiClipboardPayload
 import uniffi.telekin_core.FfiColorDepth
 import uniffi.telekin_core.FfiConsentState
+import uniffi.telekin_core.FfiControlOwnershipState
 import uniffi.telekin_core.FfiCursorShape
 import uniffi.telekin_core.FfiCursorState
-import uniffi.telekin_core.FfiEmailCodeResult
 import uniffi.telekin_core.FfiException
 import uniffi.telekin_core.FfiFileTransferSnapshot
 import uniffi.telekin_core.FfiFileTransferStatus
 import uniffi.telekin_core.FfiHostFeatureState
 import uniffi.telekin_core.FfiHostSummary
 import uniffi.telekin_core.FfiMouseButton
+import uniffi.telekin_core.FfiPairingResult
+import uniffi.telekin_core.FfiQualityTier
 import uniffi.telekin_core.FfiSessionState
 import uniffi.telekin_core.FfiSessionStats
 import uniffi.telekin_core.FfiSignalingState
-import uniffi.telekin_core.FfiQualityTier
 import uniffi.telekin_core.FfiStreamOptions
-import uniffi.telekin_core.FfiUserProfile
 import uniffi.telekin_core.FfiVideoAu
 import uniffi.telekin_core.FfiVideoCodec
 import uniffi.telekin_core.FfiVideoCodecCap
@@ -89,7 +85,6 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 fun StreamCodecPreference.toFfi(): FfiVideoCodec = when (this) {
     StreamCodecPreference.H264 -> FfiVideoCodec.H264
@@ -101,6 +96,12 @@ fun FfiVideoCodec.toPref(): StreamCodecPreference = when (this) {
     FfiVideoCodec.H264 -> StreamCodecPreference.H264
     FfiVideoCodec.H265 -> StreamCodecPreference.H265
     FfiVideoCodec.AV1 -> StreamCodecPreference.AV1
+}
+
+fun FfiVideoCodec.toMimeType(): String = when (this) {
+    FfiVideoCodec.H264 -> MIME_VIDEO_AVC
+    FfiVideoCodec.H265 -> MIME_VIDEO_HEVC
+    FfiVideoCodec.AV1 -> MIME_VIDEO_AV1
 }
 
 fun StreamChromaPreference.toFfi(): FfiChromaSubsampling = when (this) {
@@ -138,83 +139,25 @@ fun FfiQualityTier.toPref(): QualityTier = when (this) {
 }
 
 /**
- * Pure JVM-testable decision result for switching the signaling server URL.
- */
-data class SignalingServerSwitchPlan(
-    val valid: Boolean,
-    val normalizedUrl: String? = null,
-    val serverChanged: Boolean = false,
-    val mustClearCredentialsAndForceRelogin: Boolean = false,
-    val error: String? = null,
-)
-
-/**
- * Pure JVM-testable policy evaluating server URL changes to guarantee credentials and in-memory
- * sessions are always invalidated when pointing the client at a different server.
- */
-object SignalingServerSwitchPolicy {
-    fun evaluate(
-        previousRawUrl: String,
-        requestedRawUrl: String,
-        allowCleartextLocalDev: Boolean,
-    ): SignalingServerSwitchPlan {
-        val validation = SignalingUrlValidator.validate(
-            raw = requestedRawUrl,
-            allowCleartextLocalDev = allowCleartextLocalDev,
-        )
-        val normalizedNewUrl = validation.normalizedUrl
-        if (!validation.valid || normalizedNewUrl == null) {
-            return SignalingServerSwitchPlan(
-                valid = false,
-                error = validation.error,
-            )
-        }
-        val previousNormalized = SignalingUrlValidator.validate(
-            raw = previousRawUrl,
-            allowCleartextLocalDev = allowCleartextLocalDev,
-        ).normalizedUrl ?: previousRawUrl.trim()
-        val serverChanged = normalizedNewUrl != previousNormalized
-        return SignalingServerSwitchPlan(
-            valid = true,
-            normalizedUrl = normalizedNewUrl,
-            serverChanged = serverChanged,
-            mustClearCredentialsAndForceRelogin = serverChanged,
-        )
-    }
-}
-
-/**
- * Application-wide thread-safe bridge between Kotlin/Compose UI, Android media pipelines,
- * and the Rust `telekin-core` UniFFI client.
- *
- * Hot-path media callbacks ([TelekinListener.onVideoConfig], [TelekinListener.onVideoAu],
- * [TelekinListener.onAudioOpus]) feed directly into [VideoDecoderController] and [AudioPlayer]
- * without allocating Compose state. All blocking FFI calls run off the UI thread.
+ * Android 控制端核心桥接：二维码配对（本机 Keystore 保存绑定）、设备签名连接、
+ * 完整画质/编解码/帧率设置、媒体解码/音频回调、文件/剪贴板/隐私屏/SAS、Agent 交互与前台保活。
  */
 class CoreBridge(context: Context) {
-
     private val appContext: Context = context.applicationContext
 
-    val tokenStore: TokenStore = TokenStore(appContext)
     val prefsStore: PrefsStore = PrefsStore(appContext)
+    val pairingStore: PairingStore = PairingStore(appContext)
 
     private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Dedicated single-threaded FIFO executor for input events so pointer moves, clicks,
-    // scrolls, and key events never block the UI thread and strictly preserve ordering.
     private val inputExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "TelekinInputDispatch").apply { isDaemon = true }
     }
-    private val inputDispatcher = inputExecutor.asCoroutineDispatcher()
+    private val inputDispatcher: CoroutineDispatcher = inputExecutor.asCoroutineDispatcher()
     private val inputScope = CoroutineScope(SupervisorJob() + inputDispatcher)
 
     private val clientInitMutex = Mutex()
     private val localWarmUpMutex = Mutex()
-    private val shutdownCalled = AtomicBoolean(false)
-
-    private val macroLock = Any()
-    private var activeMacroJob: Job? = null
-
     private val disconnectLock = Any()
     private var activeDisconnectJob: Job? = null
 
@@ -227,68 +170,35 @@ class CoreBridge(context: Context) {
     @Volatile
     private var displaySupportsHdr10: Boolean = false
 
-    private val decoderFallbackLock = Any()
-    private val attemptedDecoderFallbackKeys = HashSet<String>()
-
     @Volatile
     private var lastActiveServiceState: Boolean = false
 
     @Volatile
-    private var lastConnectHostId: String? = null
+    private var shutdownCalled = false
 
-    /**
-     * Optional low-overhead direct callback for remote cursor updates so the session stage
-     * can synchronize virtual cursor state without driving extra Compose recompositions.
-     */
+    private val decoderFallbackLock = Any()
+    private val attemptedDecoderFallbackKeys = HashSet<String>()
+
     @Volatile
     var onRemoteCursorCallback: ((FfiCursorState) -> Unit)? = null
 
     private val _initializing = MutableStateFlow(true)
     val initializing: StateFlow<Boolean> = _initializing.asStateFlow()
 
-    private val _cachedEmail = MutableStateFlow("")
-    val cachedEmail: StateFlow<String> = _cachedEmail.asStateFlow()
+    private val _identity = MutableStateFlow<ControllerIdentity?>(null)
+    val identity: StateFlow<ControllerIdentity?> = _identity.asStateFlow()
 
-    private val _deviceIdDisplay = MutableStateFlow("")
-    val deviceIdDisplay: StateFlow<String> = _deviceIdDisplay.asStateFlow()
+    private val _bindings = MutableStateFlow<List<BoundHostInfo>>(emptyList())
+    val bindings: StateFlow<List<BoundHostInfo>> = _bindings.asStateFlow()
 
-    private val _secureStorageAvailable = MutableStateFlow(true)
-    val secureStorageAvailable: StateFlow<Boolean> = _secureStorageAvailable.asStateFlow()
-
-    private val _deviceCodecSummary = MutableStateFlow(summarizeSupportedCodecs(emptyList()))
-    val deviceCodecSummary: StateFlow<SupportedCodecsSummary> = _deviceCodecSummary.asStateFlow()
-
-    private val _streamClampNotice = MutableStateFlow<String?>(null)
-    val streamClampNotice: StateFlow<String?> = _streamClampNotice.asStateFlow()
-
-    private val _currentNetworkKind = MutableStateFlow(MobileNetworkKind.UNKNOWN)
-    val currentNetworkKind: StateFlow<MobileNetworkKind> = _currentNetworkKind.asStateFlow()
-
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
-
-    private val _deviceCodecSupport = MutableStateFlow(DeviceCodecSupportSummary())
-    val deviceCodecSupport: StateFlow<DeviceCodecSupportSummary> = _deviceCodecSupport.asStateFlow()
-
-    private val _runningMacroName = MutableStateFlow<String?>(null)
-    val runningMacroName: StateFlow<String?> = _runningMacroName.asStateFlow()
-
-    private val _cursorHidden = MutableStateFlow(false)
-    val cursorHidden: StateFlow<Boolean> = _cursorHidden.asStateFlow()
+    private val _activeBinding = MutableStateFlow<BoundHostInfo?>(null)
+    val activeBinding: StateFlow<BoundHostInfo?> = _activeBinding.asStateFlow()
 
     private val _signalingState = MutableStateFlow(FfiSignalingState.DISCONNECTED)
     val signalingState: StateFlow<FfiSignalingState> = _signalingState.asStateFlow()
 
     private val _signalingDetail = MutableStateFlow<String?>(null)
     val signalingDetail: StateFlow<String?> = _signalingDetail.asStateFlow()
-
-    private val _user = MutableStateFlow<FfiUserProfile?>(null)
-    val user: StateFlow<FfiUserProfile?> = _user.asStateFlow()
-
-    private val _hosts = MutableStateFlow<List<FfiHostSummary>>(emptyList())
-    val hosts: StateFlow<List<FfiHostSummary>> = _hosts.asStateFlow()
-
-    private val _activeHostId = MutableStateFlow<String?>(null)
-    val activeHostId: StateFlow<String?> = _activeHostId.asStateFlow()
 
     private val _sessionState = MutableStateFlow(FfiSessionState.IDLE)
     val sessionState: StateFlow<FfiSessionState> = _sessionState.asStateFlow()
@@ -299,14 +209,17 @@ class CoreBridge(context: Context) {
     private val _sessionDetail = MutableStateFlow<String?>(null)
     val sessionDetail: StateFlow<String?> = _sessionDetail.asStateFlow()
 
-    private val _consentState = MutableStateFlow<FfiConsentState?>(null)
-    val consentState: StateFlow<FfiConsentState?> = _consentState.asStateFlow()
-
-    private val _featureState = MutableStateFlow<FfiHostFeatureState?>(null)
-    val featureState: StateFlow<FfiHostFeatureState?> = _featureState.asStateFlow()
+    private val _hostInfo = MutableStateFlow<FfiHostSummary?>(null)
+    val hostInfo: StateFlow<FfiHostSummary?> = _hostInfo.asStateFlow()
 
     private val _stats = MutableStateFlow<FfiSessionStats?>(null)
     val stats: StateFlow<FfiSessionStats?> = _stats.asStateFlow()
+
+    private val _remoteClipboard = MutableStateFlow("")
+    val remoteClipboard: StateFlow<String> = _remoteClipboard.asStateFlow()
+
+    private val _cursorHidden = MutableStateFlow(false)
+    val cursorHidden: StateFlow<Boolean> = _cursorHidden.asStateFlow()
 
     private val _renderedFps = MutableStateFlow(0)
     val renderedFps: StateFlow<Int> = _renderedFps.asStateFlow()
@@ -314,42 +227,49 @@ class CoreBridge(context: Context) {
     private val _videoSize = MutableStateFlow(0 to 0)
     val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
 
-    private val _cursorState = MutableStateFlow(
-        FfiCursorState(
-            x = 0.5,
-            y = 0.5,
-            shape = FfiCursorShape.DEFAULT,
-            visible = true,
-        ),
-    )
-    val cursorState: StateFlow<FfiCursorState> = _cursorState.asStateFlow()
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
-    private val _remoteClipboard = MutableStateFlow("")
-    val remoteClipboard: StateFlow<String> = _remoteClipboard.asStateFlow()
+    private val _consentState = MutableStateFlow<FfiConsentState?>(null)
+    val consentState: StateFlow<FfiConsentState?> = _consentState.asStateFlow()
+
+    private val _featureState = MutableStateFlow<FfiHostFeatureState?>(null)
+    val featureState: StateFlow<FfiHostFeatureState?> = _featureState.asStateFlow()
 
     private val _fileTransfers = MutableStateFlow<List<FfiFileTransferSnapshot>>(emptyList())
     val fileTransfers: StateFlow<List<FfiFileTransferSnapshot>> = _fileTransfers.asStateFlow()
 
-    private val _errorMessage = MutableStateFlow<String?>(null)
-    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    private val _ownershipState = MutableStateFlow<FfiControlOwnershipState?>(null)
+    val ownershipState: StateFlow<FfiControlOwnershipState?> = _ownershipState.asStateFlow()
 
-    private val _authBusy = MutableStateFlow(false)
-    val authBusy: StateFlow<Boolean> = _authBusy.asStateFlow()
+    private val _agentTask = MutableStateFlow<FfiAgentTaskReport?>(null)
+    val agentTask: StateFlow<FfiAgentTaskReport?> = _agentTask.asStateFlow()
+
+    private val _agentRecentTasks = MutableStateFlow<List<FfiAgentTaskReport>>(emptyList())
+    val agentRecentTasks: StateFlow<List<FfiAgentTaskReport>> = _agentRecentTasks.asStateFlow()
+
+    private val _currentNetworkKind = MutableStateFlow(MobileNetworkKind.UNKNOWN)
+    val currentNetworkKind: StateFlow<MobileNetworkKind> = _currentNetworkKind.asStateFlow()
+
+    private val _deviceCodecSummary = MutableStateFlow<SupportedCodecsSummary?>(null)
+    val deviceCodecSummary: StateFlow<SupportedCodecsSummary?> = _deviceCodecSummary.asStateFlow()
+
+    private val _deviceCodecSupport = MutableStateFlow<DeviceCodecSupportSummary?>(null)
+    val deviceCodecSupport: StateFlow<DeviceCodecSupportSummary?> = _deviceCodecSupport.asStateFlow()
+
+    private val _streamClampNotice = MutableStateFlow<String?>(null)
+    val streamClampNotice: StateFlow<String?> = _streamClampNotice.asStateFlow()
+
+    private val _muteHostAudio = MutableStateFlow(false)
 
     private val _currentStreamOptions = MutableStateFlow(buildStreamOptionsFromPrefs())
     val currentStreamOptions: StateFlow<FfiStreamOptions> = _currentStreamOptions.asStateFlow()
 
     val videoDecoder: VideoDecoderController = VideoDecoderController(
         onRequestKeyframe = { requestKeyframe() },
-        onVideoSizeChanged = { width, height ->
-            _videoSize.value = width to height
-        },
-        onRenderedFps = { fps ->
-            _renderedFps.value = fps
-        },
-        onError = { message ->
-            Log.w(TAG, "VideoDecoder warning: $message")
-        },
+        onVideoSizeChanged = { width, height -> _videoSize.value = width to height },
+        onRenderedFps = { fps -> _renderedFps.value = fps },
+        onError = { message -> Log.w(TAG, "VideoDecoder 警告: $message") },
         onDecoderConfigFallback = { codecMime, hdr10, yuv444, reason ->
             handleDecoderConfigFallback(codecMime, hdr10, yuv444, reason)
         },
@@ -371,81 +291,55 @@ class CoreBridge(context: Context) {
             _signalingDetail.value = detail
         }
 
-        override fun onAuth(user: FfiUserProfile?, hosts: List<FfiHostSummary>, error: String?) {
-            _user.value = user
-            if (user != null) {
-                _hosts.value = hosts
-            } else {
-                _hosts.value = emptyList()
-                _activeHostId.value = null
-            }
-            if (!error.isNullOrBlank()) {
-                _errorMessage.value = error
-            }
-        }
-
-        override fun onHostsUpdated(hosts: List<FfiHostSummary>, activeHostId: String?) {
-            _hosts.value = hosts
-            _activeHostId.value = activeHostId
-        }
-
         override fun onSessionState(state: FfiSessionState, hostId: String?, detail: String?) {
             _sessionState.value = state
             _sessionDetail.value = detail
-            if (hostId != null) {
+            if (!hostId.isNullOrBlank()) {
                 _sessionHostId.value = hostId
-                lastConnectHostId = hostId
+                if (_activeBinding.value == null) {
+                    _activeBinding.value = bindingFromHostId(hostId)
+                }
             }
-
             when (state) {
                 FfiSessionState.CONNECTED -> {
-                    val connectedHost = hostId ?: _sessionHostId.value
-                    if (!connectedHost.isNullOrBlank()) {
-                        prefsStore.recordRecentHost(connectedHost)
-                    }
                     audioPlayer.setMuted(!prefsStore.audioEnabled)
-                    if (prefsStore.voiceAec) {
-                        audioPlayer.setVoiceAec(true, appContext)
-                    }
+                    audioPlayer.setVoiceAec(prefsStore.voiceAec, appContext)
+                    bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
                 }
-
-                FfiSessionState.IDLE,
-                FfiSessionState.CLOSED -> {
-                    resetSessionEphemeralState(clearHostId = true)
-                }
-
                 FfiSessionState.FAILED -> {
-                    stopRunningMacro()
                     videoDecoder.auQueue.clear()
                     audioPlayer.setVoiceAec(false, appContext)
                     _renderedFps.value = 0
                 }
-
+                FfiSessionState.IDLE, FfiSessionState.CLOSED -> {
+                    resetSessionEphemeralState(clearHostId = false)
+                }
                 else -> Unit
             }
-
             syncSessionForegroundService(state)
+        }
+
+        override fun onHostInfo(host: FfiHostSummary) {
+            _hostInfo.value = host
         }
 
         override fun onConsentState(state: FfiConsentState) {
             _consentState.value = state
         }
 
-        override fun onVideoConfig(cfg: FfiVideoConfig) {
-            // Hot path: push directly to MediaCodec worker thread, zero Compose allocations.
+        override fun onVideoConfig(config: FfiVideoConfig) {
             videoDecoder.onVideoConfig(
-                codecMime = cfg.codec.toMimeType(),
-                width = cfg.width.toInt(),
-                height = cfg.height.toInt(),
-                sps = cfg.sps,
-                pps = cfg.pps,
-                hdr10 = cfg.hdr10,
-                yuv444 = cfg.yuv444,
+                codecMime = config.codec.toMimeType(),
+                width = config.width.toInt(),
+                height = config.height.toInt(),
+                sps = config.sps,
+                pps = config.pps,
+                hdr10 = config.hdr10,
+                yuv444 = config.yuv444,
             )
         }
 
         override fun onVideoAu(au: FfiVideoAu) {
-            // Hot path: O(1) bounded queue offer directly to MediaCodec worker thread.
             videoDecoder.enqueueAu(
                 EncodedAu(
                     data = au.data,
@@ -460,11 +354,7 @@ class CoreBridge(context: Context) {
         }
 
         override fun onAudioOpus(packet: FfiAudioOpus) {
-            // Hot path: direct non-blocking enqueue into low-latency AudioPlayer thread.
-            audioPlayer.enqueueOpus(
-                opusFrame = packet.data,
-                ptsUs = packet.ptsUs.toLong(),
-            )
+            audioPlayer.enqueueOpus(opusFrame = packet.data, ptsUs = packet.ptsUs.toLong())
         }
 
         override fun onCursor(cursor: FfiCursorState) {
@@ -494,6 +384,21 @@ class CoreBridge(context: Context) {
             }
         }
 
+        override fun onControlOwnership(state: FfiControlOwnershipState) {
+            _ownershipState.value = state
+        }
+
+        override fun onAgentTaskUpdate(report: FfiAgentTaskReport) {
+            _agentTask.value = report
+            bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
+        }
+
+        override fun onAgentReportSnapshot(snapshot: FfiAgentReportSnapshot) {
+            _ownershipState.value = snapshot.ownership
+            _agentTask.value = snapshot.activeTask
+            _agentRecentTasks.value = snapshot.recentTasks
+        }
+
         override fun onStats(stats: FfiSessionStats) {
             _stats.value = stats
         }
@@ -503,98 +408,82 @@ class CoreBridge(context: Context) {
         }
     }
 
-    private val macroCallbacks = object : MacroCallbacks {
-        override fun sendKey(code: String, pressed: Boolean) {
-            this@CoreBridge.sendKey(code, pressed)
-        }
-
-        override fun sendShortcut(codes: List<String>) {
-            this@CoreBridge.sendShortcut(codes)
-        }
-
-        override fun sendText(text: String) {
-            this@CoreBridge.sendText(text)
-        }
-
-        override fun releaseAllKeys() {
-            this@CoreBridge.releaseAllKeys()
-        }
-    }
-
-    private fun validateSignalingUrl(raw: String): SignalingUrlValidator.ValidationResult =
-        SignalingUrlValidator.validate(
-            raw = raw,
-            allowCleartextLocalDev = BuildConfig.DEBUG,
-        )
-
-    private fun observeNetworkKind() {
-        val kind = detectNetworkKind()
-        _currentNetworkKind.value = kind
-        applyNetworkDefaultIfUncustomized(kind)
-        val cm = runCatching { appContext.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = refreshNetworkKind()
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refreshNetworkKind()
-            override fun onLost(network: Network) = refreshNetworkKind()
-        }
-        runCatching {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(request, callback)
-            networkCallback = callback
-        }
-    }
-
-    private fun refreshNetworkKind() {
-        val kind = detectNetworkKind()
-        if (_currentNetworkKind.value != kind) _currentNetworkKind.value = kind
-        applyNetworkDefaultIfUncustomized(kind)
-    }
-
-    private fun applyNetworkDefaultIfUncustomized(kind: MobileNetworkKind) {
-        val snap = prefsStore.state.value
-        if (snap.streamConfigCustomized) return
-        val previous = snap.defaultFps
-        prefsStore.applyNetworkDefaultFpsIfUncustomized(kind)
-        if (prefsStore.state.value.defaultFps != previous && isSessionActive(_sessionState.value)) {
-            applyStreamOptions(buildStreamOptionsFromPrefs())
-        }
-    }
-
-    fun notifyNetworkChanged() {
-        refreshNetworkKind()
-        if (!isSessionActive(_sessionState.value)) return
+    fun restoreSession() {
         bridgeScope.launch {
-            runCatching { clientRef?.notifyNetworkChanged() }
-                .onFailure { Log.w(TAG, "notifyNetworkChanged failed", it) }
+            _initializing.value = true
+            try {
+                warmUpLocalState()
+                val id = pairingStore.ensureIdentity(buildDeviceDisplayName())
+                _identity.value = id
+                _bindings.value = pairingStore.loadBindings()
+                ensureClient()
+            } catch (t: Throwable) {
+                Log.w(TAG, "初始化本地配对状态失败", t)
+                _errorMessage.value = formatThrowable(t, "初始化本地状态失败")
+            } finally {
+                _initializing.value = false
+            }
         }
     }
 
-    private fun detectNetworkKind(): MobileNetworkKind = runCatching {
-        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return@runCatching MobileNetworkKind.UNKNOWN
-        val network = cm.activeNetwork ?: return@runCatching MobileNetworkKind.UNKNOWN
-        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching MobileNetworkKind.UNKNOWN
-        when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> MobileNetworkKind.WIFI
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> MobileNetworkKind.CELLULAR
-            else -> MobileNetworkKind.UNKNOWN
+    private suspend fun ensureClient(): TelekinClient {
+        return clientInitMutex.withLock {
+            clientRef?.let { return@withLock it }
+            val caps = warmUpLocalState()
+            val created = TelekinClient(nativeListener)
+            try {
+                created.configure(BuildConfig.DEFAULT_SIGNALING_WS_URL)
+                val id = pairingStore.ensureIdentity(buildDeviceDisplayName())
+                _identity.value = id
+                created.setIdentity(
+                    controllerId = id.controllerId,
+                    controllerName = id.controllerName,
+                    controllerPublicKey = id.publicKey,
+                    controllerPrivateKey = id.privateKey,
+                )
+                created.reportCodecCaps(
+                    caps.map { cap ->
+                        FfiVideoCodecCap(
+                            mimeType = cap.mimeType,
+                            decoderName = cap.decoderName,
+                            maxWidth = cap.maxWidth.coerceAtLeast(0).toUInt(),
+                            maxHeight = cap.maxHeight.coerceAtLeast(0).toUInt(),
+                            maxFps = cap.maxFps.coerceAtLeast(0).toUInt(),
+                            maxFps1080p = cap.maxFps1080p.coerceAtLeast(0).toUInt(),
+                            maxFps2k = cap.maxFps2k.coerceAtLeast(0).toUInt(),
+                            maxFps4k = cap.maxFps4k.coerceAtLeast(0).toUInt(),
+                            hardwareAccelerated = cap.hardwareAccelerated,
+                            supportsLowLatency = cap.supportsLowLatency,
+                            supports10bit = cap.supports10Bit && displaySupportsHdr10,
+                        )
+                    },
+                )
+            } catch (t: Throwable) {
+                runCatching { created.shutdown() }
+                throw t
+            }
+            clientRef = created
+            created
         }
-    }.getOrDefault(MobileNetworkKind.UNKNOWN)
+    }
+
+    private fun applyIdentity(client: TelekinClient): ControllerIdentity {
+        val id = pairingStore.ensureIdentity(buildDeviceDisplayName())
+        _identity.value = id
+        client.setIdentity(
+            controllerId = id.controllerId,
+            controllerName = id.controllerName,
+            controllerPublicKey = id.publicKey,
+            controllerPrivateKey = id.privateKey,
+        )
+        return id
+    }
 
     private suspend fun warmUpLocalState(): List<LocalVideoCodecCap> = localWarmUpMutex.withLock {
-        tokenStore.warmUp()
+        pairingStore.warmUp()
         refreshNetworkKind()
-        _cachedEmail.value = tokenStore.email.orEmpty()
-        _deviceIdDisplay.value = tokenStore.deviceId
-        _secureStorageAvailable.value = tokenStore.isEncrypted
-
-        val existingCaps = probedCodecCaps
-        if (existingCaps != null) {
-            return@withLock existingCaps
-        }
-
+        val existing = probedCodecCaps
+        if (existing != null) return@withLock existing
         val caps = probeHardwareVideoDecoders(includeSoftwareFallback = true)
         val hdr10Display = probeDisplaySupportsHdr10(appContext)
         displaySupportsHdr10 = hdr10Display
@@ -616,469 +505,129 @@ class CoreBridge(context: Context) {
         caps
     }
 
-    fun warmUp() {
-        bridgeScope.launch {
-            runCatching { warmUpLocalState() }
-                .onFailure { Log.w(TAG, "warmUp failed", it) }
-        }
-    }
-
-    private suspend fun ensureClient(): TelekinClient {
-        return clientInitMutex.withLock {
-            clientRef?.let { return@withLock it }
-            val localCaps = warmUpLocalState()
-            val validation = validateSignalingUrl(prefsStore.signalingWsUrl)
-            val normalizedUrl = validation.normalizedUrl
-                ?: throw IllegalArgumentException(
-                    validation.error ?: appContext.getString(R.string.error_cleartext_not_permitted),
-                )
-
-            val created = TelekinClient(nativeListener)
-            try {
-                // Pass empty tokenDir so telekin-core never writes plaintext session.json on Android.
-                created.configure(normalizedUrl, "")
-                created.setDeviceInfo(
-                    deviceId = tokenStore.deviceId,
-                    displayName = buildDeviceDisplayName(),
-                    isTablet = isTabletDevice(appContext),
-                )
-                val hdr10Display = displaySupportsHdr10
-                val codecCaps = localCaps.map { cap ->
-                    FfiVideoCodecCap(
-                        mimeType = cap.mimeType,
-                        decoderName = cap.decoderName,
-                        maxWidth = cap.maxWidth.coerceAtLeast(0).toUInt(),
-                        maxHeight = cap.maxHeight.coerceAtLeast(0).toUInt(),
-                        maxFps = cap.maxFps.coerceAtLeast(0).toUInt(),
-                        maxFps1080p = cap.maxFps1080p.coerceAtLeast(0).toUInt(),
-                        maxFps2k = cap.maxFps2k.coerceAtLeast(0).toUInt(),
-                        maxFps4k = cap.maxFps4k.coerceAtLeast(0).toUInt(),
-                        hardwareAccelerated = cap.hardwareAccelerated,
-                        supportsLowLatency = cap.supportsLowLatency,
-                        // Only advertise 10-bit/HDR10 end-to-end when both decoder and display support HDR10.
-                        supports10bit = cap.supports10Bit && hdr10Display,
-                    )
-                }
-                created.reportCodecCaps(codecCaps)
-            } catch (t: Throwable) {
-                runCatching { created.close() }
-                throw t
-            }
-            clientRef = created
-            created
-        }
-    }
-
-    fun restoreSession() {
-        bridgeScope.launch {
-            _initializing.value = true
-            _authBusy.value = true
-            try {
-                warmUpLocalState()
-                val validation = validateSignalingUrl(prefsStore.signalingWsUrl)
-                val normalizedUrl = validation.normalizedUrl
-                if (!validation.valid || normalizedUrl == null) {
-                    _errorMessage.value =
-                        validation.error ?: appContext.getString(R.string.error_cleartext_not_permitted)
-                    _user.value = null
-                    return@launch
-                }
-
-                val stored = tokenStore.loadSessionForServer(normalizedUrl)
-                if (stored == null) {
-                    _user.value = null
-                    return@launch
-                }
-
-                val client = ensureClient()
-                val restored = client.restoreSessionWithToken(stored.accessToken)
-                _user.value = restored
-                if (restored != null) {
-                    _cachedEmail.value = restored.email
-                    runCatching { client.listDevices() }.onSuccess { list ->
-                        _hosts.value = list.hosts
-                        _activeHostId.value = list.activeHostId
-                    }
-                } else {
-                    tokenStore.clearSession()
-                }
-            } catch (t: Throwable) {
-                Log.w(TAG, "restoreSession failed", t)
-                _user.value = null
-            } finally {
-                _authBusy.value = false
-                _initializing.value = false
-            }
-        }
-    }
-
-    fun login(email: String, password: String) {
-        val cleanEmail = email.trim()
-        if (cleanEmail.isEmpty() || password.isEmpty()) {
-            _errorMessage.value = "请输入邮箱和密码"
-            return
-        }
-        bridgeScope.launch {
-            _authBusy.value = true
-            _errorMessage.value = null
-            try {
-                val validation = validateSignalingUrl(prefsStore.signalingWsUrl)
-                val normalizedUrl = validation.normalizedUrl
-                    ?: throw IllegalArgumentException(
-                        validation.error ?: appContext.getString(R.string.error_cleartext_not_permitted),
-                    )
-                val client = ensureClient()
-                val session: FfiAuthSession = client.login(cleanEmail, password)
-                tokenStore.saveSession(
-                    accessToken = session.accessToken,
-                    email = session.user.email,
-                    userId = session.user.userId,
-                    displayName = session.user.displayName,
-                    serverUrl = normalizedUrl,
-                )
-                _cachedEmail.value = session.user.email
-                _deviceIdDisplay.value = tokenStore.deviceId
-                _secureStorageAvailable.value = tokenStore.isEncrypted
-                _user.value = session.user
-                runCatching { client.listDevices() }.onSuccess { list ->
-                    _hosts.value = list.hosts
-                    _activeHostId.value = list.activeHostId
-                }
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "登录失败")
-            } finally {
-                _authBusy.value = false
-            }
-        }
-    }
-
-    fun register(
-        email: String,
-        password: String,
-        displayName: String?,
-        code: String?,
-    ) {
-        val cleanEmail = email.trim()
-        if (cleanEmail.isEmpty() || password.isEmpty()) {
-            _errorMessage.value = "请输入邮箱和密码"
-            return
-        }
-        bridgeScope.launch {
-            _authBusy.value = true
-            _errorMessage.value = null
-            try {
-                val validation = validateSignalingUrl(prefsStore.signalingWsUrl)
-                val normalizedUrl = validation.normalizedUrl
-                    ?: throw IllegalArgumentException(
-                        validation.error ?: appContext.getString(R.string.error_cleartext_not_permitted),
-                    )
-                val client = ensureClient()
-                val session = client.register(
-                    email = cleanEmail,
-                    password = password,
-                    displayName = displayName?.trim()?.takeIf { it.isNotEmpty() },
-                    code = code?.trim()?.takeIf { it.isNotEmpty() },
-                )
-                tokenStore.saveSession(
-                    accessToken = session.accessToken,
-                    email = session.user.email,
-                    userId = session.user.userId,
-                    displayName = session.user.displayName,
-                    serverUrl = normalizedUrl,
-                )
-                _cachedEmail.value = session.user.email
-                _deviceIdDisplay.value = tokenStore.deviceId
-                _secureStorageAvailable.value = tokenStore.isEncrypted
-                _user.value = session.user
-                runCatching { client.listDevices() }.onSuccess { list ->
-                    _hosts.value = list.hosts
-                    _activeHostId.value = list.activeHostId
-                }
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "注册失败")
-            } finally {
-                _authBusy.value = false
-            }
-        }
-    }
-
-    suspend fun requestRegisterCode(email: String): Result<FfiEmailCodeResult> {
-        val cleanEmail = email.trim()
-        if (cleanEmail.isEmpty()) {
-            val msg = "请输入邮箱地址"
+    suspend fun pairWithQr(qrUri: String): Result<BoundHostInfo> = withContext(Dispatchers.IO) {
+        _errorMessage.value = null
+        _signalingState.value = FfiSignalingState.CONNECTING
+        try {
+            val client = ensureClient()
+            applyIdentity(client)
+            val result: FfiPairingResult = client.pairWithQr(qrUri)
+            _signalingState.value = FfiSignalingState.DISCONNECTED
+            val binding = pairingStore.addBinding(result)
+            _bindings.value = pairingStore.loadBindings()
+            Result.success(binding)
+        } catch (t: Throwable) {
+            _signalingState.value = FfiSignalingState.ERROR
+            val msg = formatThrowable(t, "扫码配对失败")
             _errorMessage.value = msg
-            return Result.failure(IllegalArgumentException(msg))
-        }
-        return withContext(Dispatchers.IO) {
-            _errorMessage.value = null
-            try {
-                val res = ensureClient().requestRegisterCode(cleanEmail)
-                Result.success(res)
-            } catch (t: Throwable) {
-                val msg = formatThrowable(t, "发送验证码失败")
-                _errorMessage.value = msg
-                Result.failure(RuntimeException(msg, t))
-            }
+            Result.failure(RuntimeException(msg, t))
         }
     }
 
-    suspend fun requestPasswordReset(email: String): Result<FfiEmailCodeResult> {
-        val cleanEmail = email.trim()
-        if (cleanEmail.isEmpty()) {
-            val msg = "请输入邮箱地址"
-            _errorMessage.value = msg
-            return Result.failure(IllegalArgumentException(msg))
-        }
-        return withContext(Dispatchers.IO) {
-            _errorMessage.value = null
-            try {
-                val res = ensureClient().requestPasswordReset(cleanEmail)
-                Result.success(res)
-            } catch (t: Throwable) {
-                val msg = formatThrowable(t, "发送重置验证码失败")
-                _errorMessage.value = msg
-                Result.failure(RuntimeException(msg, t))
-            }
-        }
-    }
-
-    suspend fun confirmPasswordReset(
-        email: String,
-        code: String,
-        newPassword: String,
-    ): Result<Unit> {
-        val cleanEmail = email.trim()
-        val cleanCode = code.trim()
-        if (cleanEmail.isEmpty() || cleanCode.isEmpty() || newPassword.isEmpty()) {
-            val msg = "请完整填写邮箱、验证码与新密码"
-            _errorMessage.value = msg
-            return Result.failure(IllegalArgumentException(msg))
-        }
-        return withContext(Dispatchers.IO) {
-            _authBusy.value = true
-            _errorMessage.value = null
-            try {
-                ensureClient().confirmPasswordReset(cleanEmail, cleanCode, newPassword)
-                Result.success(Unit)
-            } catch (t: Throwable) {
-                val msg = formatThrowable(t, "重置密码失败")
-                _errorMessage.value = msg
-                Result.failure(RuntimeException(msg, t))
-            } finally {
-                _authBusy.value = false
-            }
-        }
-    }
-
-    fun logout() {
-        stopRunningMacro()
-        bridgeScope.launch {
-            _authBusy.value = true
-            try {
-                clientRef?.let { client ->
-                    runCatching { client.logout() }
-                }
-            } finally {
-                tokenStore.clearSession()
-                _cachedEmail.value = ""
-                _user.value = null
-                _hosts.value = emptyList()
-                _activeHostId.value = null
-                _sessionState.value = FfiSessionState.IDLE
-                resetSessionEphemeralState(clearHostId = true)
-                syncSessionForegroundService(FfiSessionState.IDLE)
-                _authBusy.value = false
-            }
-        }
-    }
-
-    fun refreshDevices() {
-        bridgeScope.launch {
-            try {
-                val client = ensureClient()
-                runCatching { client.refreshHosts() }
-                val list = client.listDevices()
-                _hosts.value = list.hosts
-                _activeHostId.value = list.activeHostId
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "刷新设备列表失败")
-            }
-        }
-    }
-
-    fun unbindHost(hostId: String) {
-        bridgeScope.launch {
-            try {
-                val client = ensureClient()
-                client.unbindHost(hostId)
-                val list = client.listDevices()
-                _hosts.value = list.hosts
-                _activeHostId.value = list.activeHostId
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "解绑主机失败")
-            }
-        }
-    }
-
-    fun connectToHost(hostId: String, forceSwitch: Boolean = false) {
+    fun connectToBinding(binding: BoundHostInfo) {
         val opts = buildStreamOptionsFromPrefs()
         _currentStreamOptions.value = opts
-        _sessionHostId.value = hostId
-        lastConnectHostId = hostId
+        _activeBinding.value = binding
+        _sessionHostId.value = binding.hostId
         _sessionDetail.value = null
-        _consentState.value = null
         _errorMessage.value = null
+        _hostInfo.value = null
+        _ownershipState.value = null
+        _agentTask.value = null
+        _agentRecentTasks.value = emptyList()
         _sessionState.value = FfiSessionState.CONNECTING
         syncSessionForegroundService(FfiSessionState.CONNECTING)
 
         bridgeScope.launch {
             try {
                 val client = ensureClient()
+                applyIdentity(client)
                 audioPlayer.setMuted(!opts.audioEnabled)
-                if (forceSwitch) {
-                    client.requestControlForce(hostId, opts)
-                } else {
-                    client.requestControl(hostId, opts)
-                }
+                audioPlayer.setVoiceAec(prefsStore.voiceAec, appContext)
+                client.connectBoundHost(
+                    hostId = binding.hostId,
+                    hostName = binding.hostName,
+                    signalingUrl = binding.signalingUrl,
+                    hostPublicKey = binding.hostPublicKey,
+                    opts = opts,
+                )
             } catch (t: Throwable) {
                 val msg = formatThrowable(t, "发起连接失败")
                 _sessionDetail.value = msg
-                _sessionState.value = FfiSessionState.FAILED
                 _errorMessage.value = msg
+                _sessionState.value = FfiSessionState.FAILED
                 syncSessionForegroundService(FfiSessionState.FAILED)
             }
         }
     }
 
+    private fun bindingFromHostId(hostId: String): BoundHostInfo? =
+        _bindings.value.firstOrNull { it.hostId == hostId } ?: _activeBinding.value
+
     fun retryLastConnection() {
-        val hostId = _sessionHostId.value ?: lastConnectHostId ?: return
-        connectToHost(hostId, forceSwitch = false)
+        val binding = _activeBinding.value ?: return
+        connectToBinding(binding)
     }
 
-    fun dismissSession() {
-        _sessionState.value = FfiSessionState.IDLE
-        resetSessionEphemeralState(clearHostId = true)
-        syncSessionForegroundService(FfiSessionState.IDLE)
+    fun leaveSession() {
+        launchDisconnectJob(clearActiveBinding = true)
     }
 
-    fun cancelConnect() {
-        stopRunningMacro()
+    fun unbindBinding(binding: BoundHostInfo) {
         bridgeScope.launch {
             try {
-                clientRef?.cancelControl()
+                pairingStore.removeBinding(binding.hostId)
+                _bindings.value = pairingStore.loadBindings()
+                if (_activeBinding.value?.hostId == binding.hostId) {
+                    _activeBinding.value = null
+                }
+                runCatching {
+                    val client = ensureClient()
+                    applyIdentity(client)
+                    client.unbindRemote(binding.hostId, binding.signalingUrl)
+                }
             } catch (t: Throwable) {
-                Log.w(TAG, "cancelControl failed", t)
-            } finally {
-                _sessionState.value = FfiSessionState.IDLE
-                resetSessionEphemeralState(clearHostId = true)
-                syncSessionForegroundService(FfiSessionState.IDLE)
+                Log.w(TAG, "解除绑定失败", t)
             }
         }
     }
 
-    private fun launchDisconnectJob(): Job {
-        stopRunningMacro()
-        var jobToStart: Job? = null
-        val job = synchronized(disconnectLock) {
-            activeDisconnectJob?.takeIf { it.isActive }?.let { return it }
-            val created = bridgeScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    clientRef?.releaseAllKeys()
-                    clientRef?.disconnect()
-                } catch (t: Throwable) {
-                    Log.w(TAG, "disconnect failed", t)
-                } finally {
-                    _sessionState.value = FfiSessionState.IDLE
-                    resetSessionEphemeralState(clearHostId = true)
-                    syncSessionForegroundService(FfiSessionState.IDLE)
-                    val self = coroutineContext[Job]
-                    synchronized(disconnectLock) {
-                        if (activeDisconnectJob === self) {
-                            activeDisconnectJob = null
-                        }
-                    }
-                }
-            }
-            activeDisconnectJob = created
-            jobToStart = created
-            created
-        }
-        jobToStart?.start()
-        return job
+    fun clearError() {
+        _errorMessage.value = null
     }
 
-    fun disconnect() {
-        launchDisconnectJob()
+    fun dismissStreamClampNotice() {
+        _streamClampNotice.value = null
     }
 
-    suspend fun disconnectAndAwait(timeoutMs: Long = 2_500L) {
-        val job = launchDisconnectJob()
-        val completed = withTimeoutOrNull(timeoutMs.coerceAtLeast(100L)) {
-            job.join()
-            true
-        }
-        if (completed == null) {
-            Log.w(TAG, "disconnectAndAwait timed out after ${timeoutMs}ms; resetting local state")
-            _sessionState.value = FfiSessionState.IDLE
-            resetSessionEphemeralState(clearHostId = true)
-            syncSessionForegroundService(FfiSessionState.IDLE)
-        }
+    fun dismissStreamMigrationNotice() {
+        prefsStore.dismissStreamMigrationNotice()
     }
 
-    fun onForegroundServiceTimeout(reason: String) {
-        val detail = reason.trim().ifEmpty { appContext.getString(R.string.service_timeout_detail) }
-        Log.w(TAG, "Foreground service timeout: $detail")
-        stopRunningMacro()
-        lastActiveServiceState = false
-        _errorMessage.value = detail
-        _sessionDetail.value = detail
-        if (isSessionActive(_sessionState.value)) {
-            bridgeScope.launch {
-                try {
-                    clientRef?.releaseAllKeys()
-                    clientRef?.disconnect()
-                } catch (t: Throwable) {
-                    Log.w(TAG, "disconnect on FGS timeout failed", t)
-                } finally {
-                    _sessionState.value = FfiSessionState.IDLE
-                    resetSessionEphemeralState(clearHostId = true)
-                    _sessionDetail.value = detail
-                    _errorMessage.value = detail
-                    lastActiveServiceState = false
-                }
-            }
-        }
-    }
-
-    fun onForegroundServiceStartFailed(cause: Throwable) {
-        Log.e(TAG, "Foreground session service failed to start", cause)
-        lastActiveServiceState = false
-        val detail = cause.message?.takeIf { it.isNotBlank() }
-        _errorMessage.value = if (detail != null) {
-            "无法启动后台会话保活服务（$detail），切到后台后连接可能会中断"
-        } else {
-            "无法启动后台会话保活服务，切到后台后连接可能会中断"
+    fun notifyNetworkChanged() {
+        refreshNetworkKind()
+        if (!isSessionActive(_sessionState.value)) return
+        bridgeScope.launch {
+            runCatching { clientRef?.notifyNetworkChanged() }
+                .onFailure { Log.w(TAG, "notifyNetworkChanged 失败", it) }
         }
     }
 
     fun applyStreamOptions(opts: FfiStreamOptions) {
-        val (effectiveOpts, downgradeNotice) = enforceLocalCapabilities(opts)
-        _currentStreamOptions.value = effectiveOpts
-        if (downgradeNotice != null) {
-            _errorMessage.value = downgradeNotice
+        val (effective, notice) = enforceLocalCapabilities(opts)
+        _currentStreamOptions.value = effective
+        if (!notice.isNullOrBlank()) {
+            _streamClampNotice.value = notice
         }
-        audioPlayer.setMuted(!effectiveOpts.audioEnabled)
+        audioPlayer.setMuted(!effective.audioEnabled)
+        audioPlayer.setVoiceAec(
+            enabled = effective.audioProcessingMode == FfiAudioProcessingMode.VOICE_AEC,
+            context = appContext,
+        )
         if (isSessionActive(_sessionState.value)) {
-            audioPlayer.setVoiceAec(
-                enabled = effectiveOpts.audioProcessingMode == FfiAudioProcessingMode.VOICE_AEC,
-                context = appContext,
-            )
-        }
-        bridgeScope.launch {
-            try {
-                clientRef?.setStreamConfig(effectiveOpts)
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "更新串流设置失败")
+            bridgeScope.launch {
+                runCatching { clientRef?.setStreamConfig(effective) }
+                    .onFailure { _errorMessage.value = formatThrowable(it, "更新串流设置失败") }
             }
         }
     }
@@ -1104,7 +653,9 @@ class CoreBridge(context: Context) {
 
     fun setSessionAllowHighFps(enabled: Boolean) {
         prefsStore.setAllowHighFps(enabled)
-        if (!enabled && prefsStore.defaultFps > QualityMath.FPS_MAX) prefsStore.setStreamFps(QualityMath.FPS_MAX)
+        if (!enabled && prefsStore.defaultFps > QualityMath.FPS_MAX) {
+            prefsStore.setStreamFps(QualityMath.FPS_MAX)
+        }
         prefsStore.markStreamConfigCustomized(true)
         refreshStreamOptionsFromPrefs()
     }
@@ -1133,6 +684,25 @@ class CoreBridge(context: Context) {
         refreshStreamOptionsFromPrefs()
     }
 
+    fun setSessionAudioEnabled(enabled: Boolean) {
+        prefsStore.audioEnabled = enabled
+        refreshStreamOptionsFromPrefs()
+    }
+
+    fun setSessionVoiceAec(enabled: Boolean) {
+        prefsStore.voiceAec = enabled
+        val updated = _currentStreamOptions.value.copy(
+            audioProcessingMode = if (enabled) FfiAudioProcessingMode.VOICE_AEC else FfiAudioProcessingMode.RAW_STEREO,
+        )
+        applyStreamOptions(updated)
+    }
+
+    fun setSessionMuteHostAudio(muted: Boolean) {
+        _muteHostAudio.value = muted
+        val updated = _currentStreamOptions.value.copy(muteHostAudio = muted)
+        applyStreamOptions(updated)
+    }
+
     fun resetStreamDefaults() {
         val defaultFps = QualityMath.defaultFpsForNetwork(_currentNetworkKind.value)
         prefsStore.setQualityTier(QualityTier.HD)
@@ -1147,331 +717,20 @@ class CoreBridge(context: Context) {
         refreshStreamOptionsFromPrefs()
     }
 
-    fun dismissStreamClampNotice() {
-        _streamClampNotice.value = null
-    }
-
-    fun dismissStreamMigrationNotice() {
-        prefsStore.dismissStreamMigrationNotice()
-    }
-
     private fun refreshStreamOptionsFromPrefs() {
         val next = buildStreamOptionsFromPrefs()
-        if (_currentStreamOptions.value == next) {
-            audioPlayer.setMuted(!next.audioEnabled)
-            return
-        }
-        applyStreamOptions(next)
-    }
-
-    fun setSessionAudioEnabled(enabled: Boolean) {
-        prefsStore.audioEnabled = enabled
-        val updated = _currentStreamOptions.value.copy(audioEnabled = enabled)
-        applyStreamOptions(updated)
-    }
-
-    fun setSessionVoiceAec(enabled: Boolean) {
-        prefsStore.voiceAec = enabled
-        val mode = if (enabled) {
-            FfiAudioProcessingMode.VOICE_AEC
-        } else {
-            FfiAudioProcessingMode.RAW_STEREO
-        }
-        val updated = _currentStreamOptions.value.copy(audioProcessingMode = mode)
-        applyStreamOptions(updated)
-    }
-
-    fun setSessionMuteHostAudio(muted: Boolean) {
-        val updated = _currentStreamOptions.value.copy(muteHostAudio = muted)
-        applyStreamOptions(updated)
-    }
-
-    fun selectMonitor(index: UInt) {
-        _currentStreamOptions.update { it.copy(monitorIndex = index) }
-        bridgeScope.launch {
-            try {
-                clientRef?.selectMonitor(index)
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "切换显示器失败")
-            }
-        }
-    }
-
-    fun requestKeyframe() {
-        bridgeScope.launch {
-            runCatching { clientRef?.requestKeyframe() }
-        }
-    }
-
-    fun setPrivacyScreen(enabled: Boolean) {
-        bridgeScope.launch {
-            try {
-                clientRef?.setPrivacyScreen(enabled)
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "切换隐私黑屏失败")
-            }
-        }
-    }
-
-    fun sendSas() {
-        bridgeScope.launch {
-            try {
-                clientRef?.sendSas()
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "发送 Ctrl+Alt+Del 失败")
-            }
-        }
-    }
-
-    fun sendClipboard(text: String) {
-        bridgeScope.launch {
-            try {
-                clientRef?.sendClipboardText(text)
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "发送剪贴板失败")
-            }
-        }
-    }
-
-    fun sendPointerMove(x: Double, y: Double) {
-        val client = clientRef ?: return
-        inputScope.launch {
-            runCatching { client.sendPointerMove(x.coerceIn(0.0, 1.0), y.coerceIn(0.0, 1.0)) }
-        }
-    }
-
-    fun sendPointerRelative(dx: Double, dy: Double) {
-        val client = clientRef ?: return
-        if (!dx.isFinite() || !dy.isFinite()) return
-        inputScope.launch {
-            runCatching { client.sendPointerRelative(dx, dy) }
-        }
-    }
-
-    fun sendMouseButton(
-        button: FfiMouseButton,
-        pressed: Boolean,
-        x: Double? = null,
-        y: Double? = null,
-    ) {
-        val client = clientRef ?: return
-        inputScope.launch {
-            runCatching {
-                client.sendMouseButton(
-                    button = button,
-                    pressed = pressed,
-                    x = x?.coerceIn(0.0, 1.0),
-                    y = y?.coerceIn(0.0, 1.0),
-                )
-            }
-        }
-    }
-
-    fun sendMouseButtonImmediate(
-        button: FfiMouseButton,
-        pressed: Boolean,
-        x: Double? = null,
-        y: Double? = null,
-    ) {
-        sendMouseButton(button = button, pressed = pressed, x = x, y = y)
-    }
-
-    fun sendMouseWheel(deltaX: Double, deltaY: Double) {
-        val client = clientRef ?: return
-        inputScope.launch {
-            runCatching { client.sendMouseWheel(deltaX, deltaY) }
-        }
-    }
-
-    fun sendKey(code: String, pressed: Boolean) {
-        val client = clientRef ?: return
-        if (code.isBlank()) return
-        inputScope.launch {
-            runCatching { client.sendKey(code, pressed) }
-        }
-    }
-
-    fun sendShortcut(codes: List<String>) {
-        val client = clientRef ?: return
-        if (codes.isEmpty()) return
-        inputScope.launch {
-            runCatching { client.sendShortcut(codes) }
-        }
-    }
-
-    fun sendText(text: String) {
-        val client = clientRef ?: return
-        if (text.isEmpty()) return
-        inputScope.launch {
-            runCatching { client.sendText(text) }
-        }
-    }
-
-    fun releaseAllKeys() {
-        val client = clientRef ?: return
-        inputScope.launch {
-            runCatching { client.releaseAllKeys() }
-        }
-    }
-
-    fun triggerNamedShortcut(item: NamedRemoteShortcut) {
-        if (clientRef == null || _sessionState.value != FfiSessionState.CONNECTED) return
-        val sanitized = MacroEngine.sanitizeNamedShortcut(item) ?: return
-        if (sanitized.kind == NamedShortcutKind.SHORTCUT) {
-            sendShortcut(sanitized.codes)
-            return
-        }
-
-        var jobToStart: Job? = null
-        synchronized(macroLock) {
-            activeMacroJob?.cancel()
-            _runningMacroName.value = sanitized.name
-            val job = bridgeScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    MacroEngine.executeNamedShortcut(sanitized, macroCallbacks)
-                } catch (_: CancellationException) {
-                    // MacroEngine already invokes releaseAllKeys() before rethrowing.
-                } catch (t: Throwable) {
-                    Log.w(TAG, "Macro '${sanitized.name}' execution failed", t)
-                    releaseAllKeys()
-                } finally {
-                    val self = coroutineContext[Job]
-                    synchronized(macroLock) {
-                        if (activeMacroJob === self) {
-                            activeMacroJob = null
-                            _runningMacroName.value = null
-                        }
-                    }
-                }
-            }
-            activeMacroJob = job
-            jobToStart = job
-        }
-        jobToStart?.start()
-    }
-
-    fun triggerNamedShortcutById(id: String) {
-        val targetId = id.trim()
-        if (targetId.isEmpty()) return
-        val item = prefsStore.state.value.namedShortcuts.firstOrNull { it.id == targetId } ?: return
-        triggerNamedShortcut(item)
-    }
-
-    fun stopRunningMacro() {
-        val jobToCancel: Job?
-        synchronized(macroLock) {
-            jobToCancel = activeMacroJob
-            activeMacroJob = null
-            _runningMacroName.value = null
-        }
-        if (jobToCancel != null) {
-            jobToCancel.cancel()
-            releaseAllKeys()
-        }
-    }
-
-    fun sendFileFromUri(uri: Uri) {
-        bridgeScope.launch {
-            try {
-                val client = ensureClient()
-                val stagedFile = stageContentUriToCache(uri)
-                client.sendFile(stagedFile.absolutePath)
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "发送文件失败")
-            }
-        }
-    }
-
-    fun cancelFileTransfer(id: String) {
-        bridgeScope.launch {
-            try {
-                clientRef?.cancelFileTransfer(id)
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "取消文件传输失败")
-            }
-        }
-    }
-
-    fun updateSignalingUrl(url: String): Result<String> {
-        val plan = SignalingServerSwitchPolicy.evaluate(
-            previousRawUrl = prefsStore.signalingWsUrl,
-            requestedRawUrl = url,
-            allowCleartextLocalDev = BuildConfig.DEBUG,
+        _currentStreamOptions.value = next
+        audioPlayer.setMuted(!next.audioEnabled)
+        audioPlayer.setVoiceAec(
+            enabled = next.audioProcessingMode == FfiAudioProcessingMode.VOICE_AEC,
+            context = appContext,
         )
-        val normalizedNewUrl = plan.normalizedUrl
-        if (!plan.valid || normalizedNewUrl == null) {
-            val err = plan.error ?: appContext.getString(R.string.error_cleartext_not_permitted)
-            _errorMessage.value = err
-            return Result.failure(IllegalArgumentException(err))
-        }
-
-        prefsStore.signalingWsUrl = normalizedNewUrl
-        _errorMessage.value = null
-
-        if (plan.mustClearCredentialsAndForceRelogin) {
-            // Immediately clear UI & active session state synchronously so the app transitions
-            // straight to re-login without waiting for network I/O against the previous server.
-            stopRunningMacro()
-            _cachedEmail.value = ""
-            _user.value = null
-            _hosts.value = emptyList()
-            _activeHostId.value = null
-            _sessionState.value = FfiSessionState.IDLE
-            resetSessionEphemeralState(clearHostId = true)
-            syncSessionForegroundService(FfiSessionState.IDLE)
-        }
-
-        bridgeScope.launch {
-            try {
-                clientInitMutex.withLock {
-                    if (plan.mustClearCredentialsAndForceRelogin) {
-                        tokenStore.clearSession()
-                        val existing = clientRef
-                        if (existing != null) {
-                            runCatching { existing.releaseAllKeys() }
-                            // TelekinCoreClient::configure clears in-memory access_token, tears down
-                            // any active session, and stops the previous signaling WS atomically
-                            // whenever the server base URL changes.
-                            existing.configure(normalizedNewUrl, "")
-                        }
-                    } else {
-                        clientRef?.configure(normalizedNewUrl, "")
-                    }
-                }
-            } catch (t: Throwable) {
-                _errorMessage.value = formatThrowable(t, "更新服务器地址失败")
+        if (isSessionActive(_sessionState.value)) {
+            bridgeScope.launch {
+                runCatching { clientRef?.setStreamConfig(next) }
+                    .onFailure { _errorMessage.value = formatThrowable(it, "更新串流设置失败") }
             }
         }
-        return Result.success(normalizedNewUrl)
-    }
-
-    fun clearError() {
-        _errorMessage.value = null
-    }
-
-    fun currentHostSummary(): FfiHostSummary? {
-        val id = _sessionHostId.value ?: return null
-        return _hosts.value.firstOrNull { it.hostId == id }
-    }
-
-    fun shutdown() {
-        if (!shutdownCalled.compareAndSet(false, true)) return
-        stopRunningMacro()
-        syncSessionForegroundService(FfiSessionState.IDLE)
-        runCatching { videoDecoder.release() }
-        runCatching { audioPlayer.release() }
-        runCatching { clientRef?.shutdown() }
-        runCatching { clientRef?.close() }
-        runCatching {
-            networkCallback?.let { cb ->
-                appContext.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
-            }
-        }
-        networkCallback = null
-        clientRef = null
-        inputScope.cancel()
-        inputExecutor.shutdown()
-        bridgeScope.cancel()
     }
 
     private fun buildStreamOptionsFromPrefs(): FfiStreamOptions {
@@ -1505,7 +764,7 @@ class CoreBridge(context: Context) {
             } else {
                 FfiAudioProcessingMode.RAW_STEREO
             },
-            muteHostAudio = false,
+            muteHostAudio = _muteHostAudio.value,
         )
         return enforceLocalCapabilities(raw).first
     }
@@ -1573,7 +832,6 @@ class CoreBridge(context: Context) {
             attemptedDecoderFallbackKeys.add(fallbackKey)
         }
         if (!shouldAttempt) return
-
         val cur = _currentStreamOptions.value
         val curInput = QualityProfileInput(
             codec = cur.codec.toPref(),
@@ -1595,22 +853,293 @@ class CoreBridge(context: Context) {
         applyStreamOptions(downgraded)
     }
 
+    fun selectMonitor(index: UInt) {
+        val updated = _currentStreamOptions.value.copy(monitorIndex = index)
+        _currentStreamOptions.value = updated
+        bridgeScope.launch {
+            runCatching { clientRef?.selectMonitor(index) }
+                .onFailure { _errorMessage.value = formatThrowable(it, "切换显示器失败") }
+        }
+    }
+
+    fun requestKeyframe() {
+        bridgeScope.launch { runCatching { clientRef?.requestKeyframe() } }
+    }
+
+    fun setPrivacyScreen(enabled: Boolean) {
+        bridgeScope.launch {
+            runCatching { clientRef?.setPrivacyScreen(enabled) }
+                .onFailure { _errorMessage.value = formatThrowable(it, "切换隐私黑屏失败") }
+        }
+    }
+
+    fun sendSas() {
+        bridgeScope.launch {
+            runCatching { clientRef?.sendSas() }
+                .onFailure { _errorMessage.value = formatThrowable(it, "发送 Ctrl+Alt+Del 失败") }
+        }
+    }
+
+    fun sendClipboard(text: String) {
+        bridgeScope.launch {
+            runCatching { clientRef?.sendClipboardText(text) }
+                .onFailure { _errorMessage.value = formatThrowable(it, "发送剪贴板失败") }
+        }
+    }
+
+    fun sendFileFromUri(uri: Uri) {
+        bridgeScope.launch {
+            try {
+                val client = ensureClient()
+                val staged = stageContentUriToCache(uri)
+                client.sendFile(staged.absolutePath)
+            } catch (t: Throwable) {
+                _errorMessage.value = formatThrowable(t, "发送文件失败")
+            }
+        }
+    }
+
+    fun cancelFileTransfer(id: String) {
+        bridgeScope.launch {
+            runCatching { clientRef?.cancelFileTransfer(id) }
+                .onFailure { _errorMessage.value = formatThrowable(it, "取消文件传输失败") }
+        }
+    }
+
+    fun requestHumanTakeover() {
+        bridgeScope.launch {
+            runCatching { clientRef?.requestHumanTakeover() }
+                .onFailure { _errorMessage.value = formatThrowable(it, "请求人工接管失败") }
+        }
+    }
+
+    fun setExternalAgentAllowed(allowed: Boolean) {
+        bridgeScope.launch {
+            runCatching { clientRef?.setExternalAgentAllowed(allowed) }
+                .onFailure { _errorMessage.value = formatThrowable(it, "更新外部 Agent 权限失败") }
+        }
+    }
+
+    fun startBuiltinAgent(
+        goal: String,
+        observeMode: String,
+        maxSteps: Int,
+        dryRun: Boolean,
+        apiBaseUrl: String? = null,
+        model: String? = null,
+        apiKey: String? = null,
+    ) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) return
+        val monitorIndex = _currentStreamOptions.value.monitorIndex ?: 0u
+        bridgeScope.launch {
+            try {
+                val client = ensureClient()
+                client.startBuiltinAgent(
+                    FfiBuiltinAgentRequest(
+                        goal = cleanGoal,
+                        monitorIndex = monitorIndex,
+                        observeMode = observeMode,
+                        maxSteps = maxSteps.coerceIn(1, 50).toUInt(),
+                        dryRun = dryRun,
+                        apiBaseUrl = apiBaseUrl?.trim()?.takeIf { it.isNotEmpty() },
+                        model = model?.trim()?.takeIf { it.isNotEmpty() },
+                        apiKey = apiKey?.trim()?.takeIf { it.isNotEmpty() },
+                    ),
+                )
+            } catch (t: Throwable) {
+                _errorMessage.value = formatThrowable(t, "启动内置 Agent 失败")
+            }
+        }
+    }
+
+    fun cancelBuiltinAgent(taskId: String? = null) {
+        bridgeScope.launch {
+            runCatching { clientRef?.cancelBuiltinAgent(taskId) }
+                .onFailure { _errorMessage.value = formatThrowable(it, "取消内置 Agent 失败") }
+        }
+    }
+
+    fun requestAgentSnapshot() {
+        bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
+    }
+
+    fun sendPointerMove(x: Double, y: Double) {
+        val client = clientRef ?: return
+        inputScope.launch {
+            runCatching { client.sendPointerMove(x.coerceIn(0.0, 1.0), y.coerceIn(0.0, 1.0)) }
+        }
+    }
+
+    fun sendPointerRelative(dx: Double, dy: Double) {
+        val client = clientRef ?: return
+        if (!dx.isFinite() || !dy.isFinite()) return
+        inputScope.launch { runCatching { client.sendPointerRelative(dx, dy) } }
+    }
+
+    fun sendMouseButton(
+        button: FfiMouseButton,
+        pressed: Boolean,
+        x: Double? = null,
+        y: Double? = null,
+    ) {
+        val client = clientRef ?: return
+        inputScope.launch {
+            runCatching {
+                client.sendMouseButton(
+                    button = button,
+                    pressed = pressed,
+                    x = x?.coerceIn(0.0, 1.0),
+                    y = y?.coerceIn(0.0, 1.0),
+                )
+            }
+        }
+    }
+
+    fun sendMouseWheel(deltaX: Double, deltaY: Double) {
+        val client = clientRef ?: return
+        inputScope.launch { runCatching { client.sendMouseWheel(deltaX, deltaY) } }
+    }
+
+    fun sendKey(code: String, pressed: Boolean) {
+        val client = clientRef ?: return
+        if (code.isBlank()) return
+        inputScope.launch { runCatching { client.sendKey(code, pressed) } }
+    }
+
+    fun sendShortcut(codes: List<String>) {
+        val client = clientRef ?: return
+        if (codes.isEmpty()) return
+        inputScope.launch { runCatching { client.sendShortcut(codes) } }
+    }
+
+    fun sendText(text: String) {
+        val client = clientRef ?: return
+        if (text.isEmpty()) return
+        inputScope.launch { runCatching { client.sendText(text) } }
+    }
+
+    fun releaseAllKeys() {
+        val client = clientRef ?: return
+        inputScope.launch { runCatching { client.releaseAllKeys() } }
+    }
+
+    private fun launchDisconnectJob(clearActiveBinding: Boolean = false): Job {
+        var jobToStart: Job? = null
+        val job = synchronized(disconnectLock) {
+            activeDisconnectJob?.takeIf { it.isActive }?.let { return it }
+            val created = bridgeScope.launch {
+                try {
+                    clientRef?.releaseAllKeys()
+                    clientRef?.disconnect()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "断开连接失败", t)
+                } finally {
+                    _sessionState.value = FfiSessionState.IDLE
+                    resetSessionEphemeralState(clearHostId = true)
+                    if (clearActiveBinding) {
+                        _activeBinding.value = null
+                    }
+                    syncSessionForegroundService(FfiSessionState.IDLE)
+                    val self = coroutineContext[Job]
+                    synchronized(disconnectLock) {
+                        if (activeDisconnectJob === self) {
+                            activeDisconnectJob = null
+                        }
+                    }
+                }
+            }
+            activeDisconnectJob = created
+            jobToStart = created
+            created
+        }
+        jobToStart?.start()
+        return job
+    }
+
+    fun disconnect() {
+        launchDisconnectJob(clearActiveBinding = false)
+    }
+
+    suspend fun disconnectAndAwait(timeoutMs: Long = 2_500L) {
+        val job = launchDisconnectJob(clearActiveBinding = false)
+        val completed = withTimeoutOrNull(timeoutMs.coerceAtLeast(100L)) {
+            job.join()
+            true
+        }
+        if (completed == null) {
+            Log.w(TAG, "disconnectAndAwait 超时，重置本地状态")
+            _sessionState.value = FfiSessionState.IDLE
+            resetSessionEphemeralState(clearHostId = true)
+            syncSessionForegroundService(FfiSessionState.IDLE)
+        }
+    }
+
+    fun onForegroundServiceTimeout(reason: String) {
+        val detail = reason.trim().ifEmpty { appContext.getString(com.bugyuan64.telekin.R.string.service_timeout_detail) }
+        Log.w(TAG, "前台服务超时: $detail")
+        lastActiveServiceState = false
+        _errorMessage.value = detail
+        _sessionDetail.value = detail
+        if (isSessionActive(_sessionState.value)) {
+            bridgeScope.launch {
+                try {
+                    clientRef?.releaseAllKeys()
+                    clientRef?.disconnect()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "前台服务超时断开失败", t)
+                } finally {
+                    _sessionState.value = FfiSessionState.IDLE
+                    resetSessionEphemeralState(clearHostId = true)
+                    _sessionDetail.value = detail
+                    _errorMessage.value = detail
+                    lastActiveServiceState = false
+                }
+            }
+        }
+    }
+
+    fun onForegroundServiceStartFailed(cause: Throwable) {
+        Log.e(TAG, "启动会话前台服务失败", cause)
+        lastActiveServiceState = false
+        _errorMessage.value = "无法启动后台会话保活服务（${cause.message ?: "未知错误"}），切到后台后连接可能会中断"
+    }
+
+    fun currentHostSummary(): FfiHostSummary? = _hostInfo.value
+
+    fun shutdown() {
+        if (shutdownCalled) return
+        shutdownCalled = true
+        syncSessionForegroundService(FfiSessionState.IDLE)
+        runCatching { videoDecoder.release() }
+        runCatching { audioPlayer.release() }
+        runCatching { clientRef?.shutdown() }
+        clientRef = null
+        inputScope.cancel()
+        inputExecutor.shutdown()
+        bridgeScope.cancel()
+    }
+
     private fun resetSessionEphemeralState(clearHostId: Boolean) {
-        stopRunningMacro()
         synchronized(decoderFallbackLock) {
             attemptedDecoderFallbackKeys.clear()
         }
         if (clearHostId) {
             _sessionHostId.value = null
+            _hostInfo.value = null
         }
         _sessionDetail.value = null
         _consentState.value = null
         _featureState.value = null
+        _fileTransfers.value = emptyList()
+        _ownershipState.value = null
+        _agentTask.value = null
+        _agentRecentTasks.value = emptyList()
         _stats.value = null
         _renderedFps.value = 0
         _videoSize.value = 0 to 0
         _cursorHidden.value = false
-        _fileTransfers.value = emptyList()
+        _remoteClipboard.value = ""
         videoDecoder.auQueue.clear()
         audioPlayer.setVoiceAec(false, appContext)
     }
@@ -1620,10 +1149,7 @@ class CoreBridge(context: Context) {
         if (shouldRun == lastActiveServiceState) return
         lastActiveServiceState = shouldRun
         if (shouldRun) {
-            if (!TelekinSessionService.start(appContext) { cause ->
-                    onForegroundServiceStartFailed(cause)
-                }
-            ) {
+            if (!TelekinSessionService.start(appContext) { cause -> onForegroundServiceStartFailed(cause) }) {
                 lastActiveServiceState = false
             }
         } else {
@@ -1638,18 +1164,15 @@ class CoreBridge(context: Context) {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: "upload_${System.currentTimeMillis()}.bin"
-
         val rootDir = File(appContext.cacheDir, OUTGOING_TRANSFER_CACHE_DIR).apply { mkdirs() }
         pruneOldTransferCache(rootDir)
         val batchDir = File(rootDir, UUID.randomUUID().toString()).apply { mkdirs() }
         val targetFile = File(batchDir, resolvedName)
-
         resolver.openInputStream(uri)?.use { input ->
             targetFile.outputStream().use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
             }
         } ?: throw IllegalStateException("无法读取所选文件")
-
         return targetFile
     }
 
@@ -1675,12 +1198,11 @@ class CoreBridge(context: Context) {
     }
 
     private fun pruneOldTransferCache(rootDir: File) {
-        val activeIds = _fileTransfers.value
-            .filter {
-                it.status == FfiFileTransferStatus.OFFERING ||
-                    it.status == FfiFileTransferStatus.TRANSFERRING ||
-                    it.status == FfiFileTransferStatus.PAUSED
-            }
+        val activeIds = _fileTransfers.value.filter {
+            it.status == FfiFileTransferStatus.OFFERING ||
+                it.status == FfiFileTransferStatus.TRANSFERRING ||
+                it.status == FfiFileTransferStatus.PAUSED
+        }
         if (activeIds.isNotEmpty()) return
         val cutoff = System.currentTimeMillis() - TRANSFER_CACHE_TTL_MS
         rootDir.listFiles()?.forEach { child ->
@@ -1690,6 +1212,48 @@ class CoreBridge(context: Context) {
         }
     }
 
+    private fun observeNetworkKind() {
+        val kind = detectNetworkKind()
+        _currentNetworkKind.value = kind
+        val previousFps = prefsStore.defaultFps
+        prefsStore.applyNetworkDefaultFpsIfUncustomized(kind)
+        if (prefsStore.defaultFps != previousFps && isSessionActive(_sessionState.value)) {
+            refreshStreamOptionsFromPrefs()
+        }
+        val cm = runCatching { appContext.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = refreshNetworkKind()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refreshNetworkKind()
+            override fun onLost(network: Network) = refreshNetworkKind()
+        }
+        runCatching { cm.registerDefaultNetworkCallback(callback) }
+    }
+
+    private fun refreshNetworkKind() {
+        val kind = detectNetworkKind()
+        val previous = _currentNetworkKind.value
+        _currentNetworkKind.value = kind
+        if (previous != kind) {
+            val previousFps = prefsStore.defaultFps
+            prefsStore.applyNetworkDefaultFpsIfUncustomized(kind)
+            if (prefsStore.defaultFps != previousFps && isSessionActive(_sessionState.value)) {
+                refreshStreamOptionsFromPrefs()
+            }
+        }
+    }
+
+    private fun detectNetworkKind(): MobileNetworkKind = runCatching {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return@runCatching MobileNetworkKind.UNKNOWN
+        val network = cm.activeNetwork ?: return@runCatching MobileNetworkKind.UNKNOWN
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching MobileNetworkKind.UNKNOWN
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> MobileNetworkKind.WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> MobileNetworkKind.CELLULAR
+            else -> MobileNetworkKind.UNKNOWN
+        }
+    }.getOrDefault(MobileNetworkKind.UNKNOWN)
+
     companion object {
         private const val TAG = "CoreBridge"
         private const val OUTGOING_TRANSFER_CACHE_DIR = "outgoing_transfers"
@@ -1697,22 +1261,17 @@ class CoreBridge(context: Context) {
 
         fun isSessionActive(state: FfiSessionState): Boolean = when (state) {
             FfiSessionState.CONNECTING,
+            FfiSessionState.AUTHENTICATING,
             FfiSessionState.PENDING_CONSENT,
             FfiSessionState.NEGOTIATING,
             FfiSessionState.CONNECTED -> true
             else -> false
         }
 
-        fun FfiVideoCodec.toMimeType(): String = when (this) {
-            FfiVideoCodec.H264 -> MIME_VIDEO_AVC
-            FfiVideoCodec.H265 -> MIME_VIDEO_HEVC
-            FfiVideoCodec.AV1 -> MIME_VIDEO_AV1
-        }
-
         private fun buildDeviceDisplayName(): String {
             val manufacturer = Build.MANUFACTURER.orEmpty().trim()
             val model = Build.MODEL.orEmpty().trim()
-            if (model.isEmpty()) return manufacturer.ifEmpty { "Android" }
+            if (model.isEmpty()) return manufacturer.ifEmpty { "Android 手机" }
             if (manufacturer.isEmpty()) return model
             return if (model.lowercase(Locale.ROOT).startsWith(manufacturer.lowercase(Locale.ROOT))) {
                 model
@@ -1720,9 +1279,6 @@ class CoreBridge(context: Context) {
                 "$manufacturer $model"
             }
         }
-
-        private fun isTabletDevice(context: Context): Boolean =
-            context.resources.configuration.smallestScreenWidthDp >= 600
 
         private fun formatThrowable(t: Throwable, fallback: String): String = when (t) {
             is FfiException.Failed -> formatFfiError(t.code, t.detail)

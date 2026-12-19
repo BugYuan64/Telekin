@@ -1,6 +1,5 @@
 package com.bugyuan64.telekin
 
-import com.bugyuan64.telekin.core.SignalingServerSwitchPolicy
 import com.bugyuan64.telekin.media.DeviceCodecSupportSummary
 import com.bugyuan64.telekin.media.QualityIssueId
 import com.bugyuan64.telekin.media.QualityIssueSeverity
@@ -232,37 +231,5 @@ class QualitySemanticsTest {
         assertEquals(StreamCodecPreference.H264, fallback420.codec)
         assertEquals(StreamChromaPreference.YUV420, fallback420.chroma)
         assertNull(QualitySemantics.computeRuntimeDecoderFallback(fallback420))
-    }
-
-    @Test
-    fun serverSwitchPolicyForcesCredentialClearAndReloginOnDifferentServer() {
-        val changed = SignalingServerSwitchPolicy.evaluate(
-            previousRawUrl = "wss://server-a.example.com/ws",
-            requestedRawUrl = "https://server-b.example.com",
-            allowCleartextLocalDev = false,
-        )
-        assertTrue(changed.valid)
-        assertEquals("wss://server-b.example.com/ws", changed.normalizedUrl)
-        assertTrue(changed.serverChanged)
-        assertTrue(changed.mustClearCredentialsAndForceRelogin)
-
-        // Equivalent URL forms must NOT trigger forced logout.
-        val sameServer = SignalingServerSwitchPolicy.evaluate(
-            previousRawUrl = "wss://server-a.example.com/ws",
-            requestedRawUrl = "https://server-a.example.com/",
-            allowCleartextLocalDev = false,
-        )
-        assertTrue(sameServer.valid)
-        assertFalse(sameServer.serverChanged)
-        assertFalse(sameServer.mustClearCredentialsAndForceRelogin)
-
-        // Release builds must reject cleartext ws:// server switches.
-        val cleartextRejected = SignalingServerSwitchPolicy.evaluate(
-            previousRawUrl = "wss://server-a.example.com/ws",
-            requestedRawUrl = "ws://192.168.1.10:9000/ws",
-            allowCleartextLocalDev = false,
-        )
-        assertFalse(cleartextRejected.valid)
-        assertNull(cleartextRejected.normalizedUrl)
     }
 }
