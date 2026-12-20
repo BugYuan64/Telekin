@@ -160,7 +160,7 @@ fun MainScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0x99000000)),
+                        .background(Color(0x99141311)),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (connecting) {
@@ -168,7 +168,7 @@ fun MainScreen(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(30.dp),
                                 strokeWidth = 3.dp,
-                                color = tokens.accentPrimary,
+                                color = Color(0xFFFBFAF6),
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
@@ -185,7 +185,7 @@ fun MainScreen(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = sessionDetail.orEmpty(),
-                                    color = Color(0xFFCBD5E1),
+                                    color = Color(0xFFF2EFE8),
                                     style = MaterialTheme.typography.labelSmall,
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.padding(horizontal = 24.dp),
@@ -206,7 +206,7 @@ fun MainScreen(
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = sessionDetail ?: errorMessage ?: "连接已断开，请重试或返回首页。",
-                                color = Color(0xFFCBD5E1),
+                                color = Color(0xFFF2EFE8),
                                 style = MaterialTheme.typography.bodySmall,
                                 textAlign = TextAlign.Center,
                             )
@@ -230,7 +230,7 @@ fun MainScreen(
                         .align(Alignment.BottomEnd)
                         .padding(10.dp),
                     shape = RoundedCornerShape(999.dp),
-                    color = Color(0xCC0F172A),
+                    color = Color(0xCC1C1A17),
                 ) {
                     Text(
                         text = "全屏横屏观看",

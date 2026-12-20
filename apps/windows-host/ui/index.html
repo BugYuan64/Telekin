@@ -31,6 +31,7 @@
       --serif: Georgia, "Times New Roman", "Songti SC", "SimSun", serif;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     html, body { height: 100%; }
     body {
       margin: 0;
@@ -332,6 +333,39 @@
     }
     .modal-title .mini-mark { width: 18px; height: 18px; display: grid; place-items: center; }
     .modal-title .mini-mark svg { width: 18px; height: 18px; }
+    .qr-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-left: 2px;
+      padding: 4px 8px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--card-soft);
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.2;
+      white-space: nowrap;
+      transition: background .2s ease, border-color .2s ease, color .2s ease;
+    }
+    .qr-pill-dot {
+      width: 6px; height: 6px;
+      border-radius: 50%;
+      background: var(--muted-2);
+      flex: none;
+    }
+    .qr-pill.loading .qr-pill-dot { background: var(--amber); animation: pulseDot 1.1s ease-in-out infinite; }
+    .qr-pill.ready { color: #1f7a4c; border-color: rgba(47, 191, 113, .38); background: rgba(47, 191, 113, .09); }
+    .qr-pill.ready .qr-pill-dot { background: var(--green); animation: pulseDot 1.4s ease-in-out infinite; }
+    .qr-pill.controlling { color: #1f6feb; border-color: rgba(47, 125, 246, .35); background: rgba(47, 125, 246, .08); }
+    .qr-pill.controlling .qr-pill-dot { background: var(--blue); animation: pulseDot 1.1s ease-in-out infinite; }
+    .qr-pill.error { color: var(--danger); border-color: rgba(213, 75, 69, .35); background: rgba(213, 75, 69, .08); }
+    .qr-pill.error .qr-pill-dot { background: var(--danger); }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: .35; transform: scale(.78); }
+    }
     .modal-close {
       width: 32px; height: 32px;
       border: none;
@@ -346,12 +380,17 @@
 
     /* QR modal */
     .qr-frame {
+      position: relative;
       background: #fff;
       border: 1px solid var(--line);
       border-radius: 20px;
       padding: 12px;
       box-shadow: inset 0 0 0 1px rgba(255,255,255,.8);
+      transition: border-color .2s ease, box-shadow .2s ease;
     }
+    .qr-frame.loading { border-color: rgba(229, 160, 13, .34); }
+    .qr-frame.ready { border-color: rgba(47, 191, 113, .4); box-shadow: inset 0 0 0 1px rgba(255,255,255,.8), 0 0 0 4px rgba(47, 191, 113, .07); }
+    .qr-frame.error { border-color: rgba(213, 75, 69, .35); }
     #qrWrap {
       min-height: 252px;
       display: flex;
@@ -360,7 +399,11 @@
       border-radius: 12px;
       overflow: hidden;
     }
-    #qrWrap svg { width: 236px; height: 236px; display: block; }
+    #qrWrap svg { width: 236px; height: 236px; display: block; animation: qrReveal .28s cubic-bezier(.2, .8, .2, 1) both; }
+    @keyframes qrReveal {
+      from { opacity: 0; transform: scale(.94); }
+      to { opacity: 1; transform: scale(1); }
+    }
     .qr-placeholder {
       text-align: center;
       padding: 24px 16px;
@@ -375,6 +418,42 @@
       font-weight: 600;
       margin-bottom: 4px;
     }
+    .qr-placeholder .spinner {
+      width: 24px; height: 24px;
+      margin: 4px auto 12px;
+      border: 2.5px solid #e8e2d7;
+      border-top-color: var(--ink);
+      border-radius: 50%;
+      animation: spin .75s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .qr-success {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 8px;
+      border-radius: 20px;
+      background: rgba(251, 250, 246, .95);
+      backdrop-filter: blur(3px);
+      color: var(--ink);
+      text-align: center;
+      padding: 20px;
+      animation: fadeIn .18s ease both;
+    }
+    .qr-success.show { display: flex; }
+    .qr-success .check-circle {
+      width: 48px; height: 48px;
+      border-radius: 50%;
+      display: grid; place-items: center;
+      background: rgba(47, 191, 113, .13);
+      color: #1f7a4c;
+    }
+    .qr-success .check-circle svg { width: 25px; height: 25px; }
+    .qr-success strong { font-size: 14px; font-weight: 700; }
+    .qr-success span { font-size: 11.5px; color: var(--muted); }
     .qr-meter {
       height: 3px;
       background: #ebe7de;
@@ -692,6 +771,9 @@
     }
     .toast.show { opacity: 1; transform: translate(-50%, 0); }
     .toast.error { background: #b93b35; }
+    .toast.success { background: #1f6b47; }
+    button:disabled { cursor: not-allowed; }
+    .modal-actions button:disabled, .prompt-actions button:disabled { opacity: .56; }
 
     @media (max-width: 480px) {
       body { padding: 16px 14px 22px; align-items: flex-start; }
@@ -773,6 +855,7 @@
             <svg viewBox="0 0 32 32" fill="none"><path d="M16 2.6l3.25 10.15L29.4 16l-10.15 3.25L16 29.4l-3.25-10.15L2.6 16l10.15-3.25L16 2.6z" fill="currentColor"/><circle cx="16" cy="16" r="2.7" fill="#fbfaf6"/></svg>
           </span>
           设备绑定码
+          <span class="qr-pill loading" id="qrStatePill"><span class="qr-pill-dot"></span><span id="qrStatePillText">准备中</span></span>
         </div>
         <button id="qrModalClose" class="modal-close" type="button" aria-label="关闭绑定码">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
@@ -787,6 +870,13 @@
           </div>
         </div>
         <div class="qr-meter"><div id="qrMeterFill" class="qr-meter-fill"></div></div>
+        <div class="qr-success" id="qrSuccessOverlay" aria-live="polite">
+          <span class="check-circle" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.2 4.2L19 7"/></svg>
+          </span>
+          <strong id="qrSuccessTitle">手机已绑定成功</strong>
+          <span id="qrSuccessText">正在刷新已绑定设备列表…</span>
+        </div>
       </div>
 
       <div class="qr-meta">
@@ -940,6 +1030,11 @@
     let lastStartError = "";
     let toastTimer = null;
     let qrTimer = null;
+    let qrSuccessTimer = null;
+    let lastLifecycle = "";
+    let lastQrToastUri = "";
+    let promptResponding = false;
+    let pollBusy = false;
 
     function escapeHtml(value) {
       return String(value ?? "").replace(/[&<>"']/g, (c) => ({
@@ -950,9 +1045,10 @@
     function toast(message, tone = "") {
       const el = $("toast");
       el.textContent = message;
-      el.className = "toast show" + (tone === "error" ? " error" : "");
+      const suffix = tone === "error" ? " error" : tone === "success" ? " success" : "";
+      el.className = "toast show" + suffix;
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { el.className = "toast" + (tone === "error" ? " error" : ""); }, 3200);
+      toastTimer = setTimeout(() => { el.className = "toast" + suffix; }, 3200);
     }
 
     function normalizeSettings(raw) {
@@ -973,8 +1069,25 @@
     }
 
     /* ---------------- Main view ---------------- */
+    function showQrSuccess(delta, title = "") {
+      const modal = $("qrModal");
+      if (!modal.classList.contains("show")) return;
+      $("qrSuccessTitle").textContent = title || (delta > 1 ? `已绑定 ${delta} 台新手机` : "手机已绑定成功");
+      $("qrSuccessText").textContent = delta > 0
+        ? "已加入已绑定设备列表，后续可直接连接"
+        : "正在进入远程控制，请稍候…";
+      $("qrSuccessOverlay").classList.add("show");
+      clearTimeout(qrSuccessTimer);
+      qrSuccessTimer = setTimeout(() => {
+        $("qrSuccessOverlay").classList.remove("show");
+        if (modal.classList.contains("show")) closeQrModal();
+      }, 1600);
+    }
+
     function renderStatus(next) {
       if (!next) return;
+      const prevLifecycle = lastLifecycle;
+      const prevQrUri = status?.qr_uri;
       status = next;
       if (status.lifecycle === "online" || status.lifecycle === "connecting" || status.lifecycle === "controlling") {
         lastStartError = "";
@@ -983,11 +1096,23 @@
       if (trustedSnapshotReady && typeof status.trusted_controller_count === "number") {
         if (status.trusted_controller_count > lastTrustedCount) {
           const delta = status.trusted_controller_count - lastTrustedCount;
-          toast(delta > 1 ? `已新增绑定 ${delta} 台手机` : "新手机已绑定");
+          showQrSuccess(delta);
+          toast(delta > 1 ? `已新增绑定 ${delta} 台手机` : "手机绑定成功", "success");
           refreshTrusted().catch(() => {});
         }
         lastTrustedCount = status.trusted_controller_count;
       }
+
+      if (status.lifecycle === "controlling" && prevLifecycle !== "controlling") {
+        showQrSuccess(0, "手机已连接");
+        toast(status.active_controller_name ? `手机已连接：${status.active_controller_name}` : "手机已连接本机", "success");
+      }
+      if (status.lifecycle === "online" && status.qr_svg && status.qr_uri &&
+          status.qr_uri !== prevQrUri && status.qr_uri !== lastQrToastUri) {
+        lastQrToastUri = status.qr_uri;
+        if ($("qrModal").classList.contains("show")) toast("绑定码已就绪，请用手机扫描", "success");
+      }
+      lastLifecycle = status.lifecycle;
 
       renderMain();
       renderQrModal();
@@ -1070,7 +1195,7 @@
         activeEl.className = "error-text";
       } else if (lifecycle === "online") {
         sep.hidden = false;
-        activeEl.textContent = "等待手机扫码绑定";
+        activeEl.textContent = status?.qr_svg ? "绑定码已就绪 · 等待手机扫码" : "等待手机扫码绑定";
         activeEl.className = "";
       } else if (lifecycle === "connecting") {
         sep.hidden = false;
@@ -1085,26 +1210,37 @@
 
     /* ---------------- Bind QR modal ---------------- */
     function openQrModal() {
+      clearTimeout(qrSuccessTimer);
+      $("qrSuccessOverlay").classList.remove("show");
       $("qrModal").classList.add("show");
       renderQrModal();
-      ensureRemoteAndQr().catch((err) => {
-        showError(err);
-      });
+      refreshStatus();
+      ensureRemoteAndQr();
     }
 
     function closeQrModal() {
+      clearTimeout(qrSuccessTimer);
+      $("qrSuccessOverlay").classList.remove("show");
       $("qrModal").classList.remove("show");
     }
 
     async function ensureRemoteAndQr() {
-      if (serviceRunning()) return;
-      if (!settings.allow_remote) {
-        settings = normalizeSettings(await invoke("save_host_settings", { settings }));
-        await startHost();
-      } else if (!status || status.lifecycle === "stopped" || status.lifecycle === "error") {
-        await startHost();
+      try {
+        if (serviceRunning()) return;
+        if (!settings.allow_remote) {
+          settings = normalizeSettings(await invoke("save_host_settings", { settings }));
+          await startHost();
+        } else if (!status || status.lifecycle === "stopped" || status.lifecycle === "error") {
+          await startHost();
+        } else {
+          await refreshStatus();
+        }
+      } catch (err) {
+        lastStartError = typeof err === "string" ? err : (err?.message || String(err));
+        showError(err);
+      } finally {
+        renderQrModal();
       }
-      renderQrModal();
     }
 
     function renderQrModal() {
@@ -1112,50 +1248,79 @@
       if (!modal.classList.contains("show")) return;
 
       const qrWrap = $("qrWrap");
+      const qrFrame = $("qrFrame");
       const qrUri = status?.qr_uri || "";
       const hasQr = !!status?.qr_svg;
       const lifecycle = status?.lifecycle || "stopped";
+      const online = hasQr && (lifecycle === "online" || lifecycle === "controlling");
+      const failed = lifecycle === "error" || (lifecycle === "stopped" && settings.allow_remote && !!lastStartError);
+      const pill = $("qrStatePill");
+      const pillText = $("qrStatePillText");
+      const setPill = (state, text) => {
+        pill.className = "qr-pill" + (state ? " " + state : "");
+        pillText.textContent = text;
+      };
+
       $("shortCodeLabel").textContent = "主机短码 " + shortHostCode(status?.host_id);
 
       if (serviceRunning()) {
         qrWrap.dataset.qrUri = "";
         qrWrap.innerHTML = `<div class="qr-placeholder"><strong>Windows 服务接管中</strong><span>后台服务正在提供被控端；请先在设置中卸载服务，再由本界面生成绑定码。</span></div>`;
-      } else if (hasQr) {
+        setPill("loading", "服务接管中");
+      } else if (online) {
         if (qrWrap.dataset.qrUri !== qrUri) {
           qrWrap.innerHTML = status.qr_svg;
           qrWrap.dataset.qrUri = qrUri;
         }
+        setPill(lifecycle === "controlling" ? "controlling" : "ready",
+          lifecycle === "controlling" ? "手机控制中" : "二维码已就绪");
       } else {
         qrWrap.dataset.qrUri = "";
         let title = "正在准备绑定码";
         let text = "正在连接服务器并生成二维码...";
-        if (lifecycle === "error") {
+        if (failed) {
           title = "暂时无法生成绑定码";
-          text = status?.message || "连接信令服务器失败，请稍后重试";
+          text = status?.message || lastStartError || "连接信令服务器失败，请稍后重试";
+          setPill("error", "生成失败");
         } else if (lifecycle === "stopped" && !settings.allow_remote) {
           title = "远程连接已关闭";
           text = "请先打开「允许远程连接」开关";
+          setPill("", "远程已关闭");
+        } else if (lifecycle === "connecting") {
+          setPill("loading", "正在连接服务器");
+        } else {
+          setPill("loading", "正在准备绑定码");
         }
-        qrWrap.innerHTML = `<div class="qr-placeholder"><strong>${escapeHtml(title)}</strong><span>${escapeHtml(text)}</span></div>`;
+        qrWrap.innerHTML = `<div class="qr-placeholder"><div class="spinner" aria-hidden="true"></div><strong>${escapeHtml(title)}</strong><span>${escapeHtml(text)}</span></div>`;
       }
+
+      qrFrame.classList.toggle("loading", !online && !failed && !serviceRunning());
+      qrFrame.classList.toggle("ready", online && lifecycle !== "controlling");
+      qrFrame.classList.toggle("error", failed);
 
       updateQrCountdown();
 
-      const online = hasQr && (lifecycle === "online" || lifecycle === "controlling");
       $("refreshQrBtn").disabled = serviceRunning() || !online || qrBusy;
       $("copyLinkBtn").disabled = serviceRunning() || !qrUri || !online;
     }
 
     function updateQrCountdown() {
       let percent = 0;
-      const hasQr = !!(status && status.qr_svg && status.expires_at_ms);
-      if (hasQr) {
+      const lifecycle = status?.lifecycle || "stopped";
+      const online = !!(status && status.qr_svg && status.expires_at_ms &&
+        (lifecycle === "online" || lifecycle === "controlling"));
+      if (online) {
         const left = Math.max(0, status.expires_at_ms - Date.now());
-        $("qrCountdown").textContent = `二维码约 ${Math.ceil(left / 1000)} 秒后刷新`;
+        $("qrCountdown").textContent = left > 0
+          ? `二维码约 ${Math.ceil(left / 1000)} 秒后刷新`
+          : "二维码已过期，正在刷新...";
         percent = Math.min(100, Math.max(0, (left / TTL_MS) * 100));
       } else {
-        const lifecycle = status?.lifecycle || "stopped";
-        $("qrCountdown").textContent = lifecycle === "connecting" ? "正在连接服务器..." : "等待生成二维码";
+        $("qrCountdown").textContent = lifecycle === "connecting"
+          ? "正在连接服务器..."
+          : lifecycle === "error"
+            ? "二维码生成失败"
+            : "等待生成二维码";
       }
       const fill = $("qrMeterFill");
       if (fill) fill.style.width = percent.toFixed(1) + "%";
@@ -1167,8 +1332,12 @@
       renderQrModal();
       try {
         const ok = await invoke("refresh_qr");
-        if (ok) toast("二维码已刷新");
-        else toast("被控端尚未就绪，请稍后重试", "error");
+        if (ok) {
+          toast("正在刷新绑定码…");
+          setTimeout(() => { refreshStatus(); }, 350);
+        } else {
+          toast("被控端尚未就绪，请稍后重试", "error");
+        }
       } catch (err) {
         showError(err);
       } finally {
@@ -1232,6 +1401,7 @@
       } finally {
         busy = false;
         renderMain();
+        renderQrModal();
       }
     }
 
@@ -1271,6 +1441,10 @@
     /* ---------------- Pairing prompt ---------------- */
     function showPrompt(event) {
       promptId = event.request_id;
+      promptResponding = false;
+      document.querySelectorAll("#promptModal [data-decision]").forEach((btn) => {
+        btn.disabled = false;
+      });
       const isReconnect = event.kind === "reconnect";
       $("promptTitle").textContent = isReconnect ? "已绑定手机请求重新连接" : "新手机请求配对";
       $("promptSub").textContent = isReconnect
@@ -1283,17 +1457,25 @@
     }
 
     async function respond(decision) {
-      if (!promptId) return;
+      if (!promptId || promptResponding) return;
       const id = promptId;
-      promptId = null;
-      $("promptModal").classList.remove("show");
+      promptResponding = true;
+      const buttons = Array.from(document.querySelectorAll("#promptModal [data-decision]"));
+      buttons.forEach((btn) => { btn.disabled = true; });
       try {
         await invoke("respond_pairing", { requestId: id, decision });
+        promptId = null;
+        promptResponding = false;
+        buttons.forEach((btn) => { btn.disabled = false; });
+        $("promptModal").classList.remove("show");
         await refreshTrusted();
+        await refreshStatus();
         if (decision === "reject") toast("已拒绝该设备请求");
-        else if (decision === "always") toast("已信任该设备，后续自动连接");
-        else toast("已允许本次连接");
+        else if (decision === "always") toast("已信任该设备，后续自动连接", "success");
+        else toast("已允许本次连接，正在建立控制…", "success");
       } catch (err) {
+        promptResponding = false;
+        buttons.forEach((btn) => { btn.disabled = false; });
         showError(err);
       }
     }
@@ -1373,9 +1555,21 @@
 
     async function refreshStatus() {
       try {
-        status = await invoke("get_host_status");
-        renderStatus(status);
+        const next = await invoke("get_host_status");
+        if (next && JSON.stringify(next) !== JSON.stringify(status)) {
+          renderStatus(next);
+        }
       } catch (_) { /* ignore */ }
+    }
+
+    async function pollStatus() {
+      if (pollBusy || busy) return;
+      pollBusy = true;
+      try {
+        await refreshStatus();
+      } finally {
+        pollBusy = false;
+      }
     }
 
     /* ---------------- Settings sheet ---------------- */
@@ -1595,12 +1789,22 @@
       else if ($("sheetModal").classList.contains("show")) closeSheet();
     });
 
-    listen("host-status", (event) => renderStatus(event.payload));
-    listen("host-prompt", (event) => showPrompt(event.payload));
+    async function init() {
+      // 必须先完成事件监听注册再启动被控端，避免错过首轮 connecting/online（二维码）事件。
+      try {
+        await Promise.all([
+          listen("host-status", (event) => renderStatus(event.payload)),
+          listen("host-prompt", (event) => showPrompt(event.payload)),
+        ]);
+      } catch (err) {
+        console.warn("Tauri 事件监听注册失败，使用状态轮询兜底", err);
+      }
+      qrTimer = setInterval(updateQrCountdown, 1000);
+      setInterval(pollStatus, 1500);
+      await boot();
+    }
 
-    qrTimer = setInterval(updateQrCountdown, 1000);
-
-    boot();
+    init();
   </script>
 </body>
 </html>

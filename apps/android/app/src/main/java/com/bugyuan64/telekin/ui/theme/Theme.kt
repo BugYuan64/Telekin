@@ -18,7 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Semantic color tokens for the Android control UI (dark/light themes).
+ * Semantic color tokens for the Android control UI（暖白/墨黑极简主题，与 Windows 端一致）。
  */
 @Immutable
 data class TelekinTokens(
@@ -40,52 +40,52 @@ data class TelekinTokens(
 )
 
 val DarkTelekinTokens = TelekinTokens(
-    canvas = Color(0xFF0C1118),
-    surface = Color(0xFF131B26),
-    elevated = Color(0xFF1B2636),
-    textPrimary = Color(0xFFE6EDF7),
-    textSecondary = Color(0xFF94A3B8),
-    borderSubtle = Color(0xFF263449),
-    accentPrimary = Color(0xFF38BDF8),
-    statusOk = Color(0xFF22C55E),
-    statusWarn = Color(0xFFF59E0B),
-    statusDanger = Color(0xFFF87171),
-    accentForeground = Color(0xFF09101D),
-    mediaStageBg = Color(0xFF05070B),
-    shadowTint = Color(0x57000000),
-    scrimBackdrop = Color(0x8F000000),
+    canvas = Color(0xFF141311),
+    surface = Color(0xFF1C1A17),
+    elevated = Color(0xFF26231F),
+    textPrimary = Color(0xFFF2EFE8),
+    textSecondary = Color(0xFFA29B90),
+    borderSubtle = Color(0xFF322E29),
+    accentPrimary = Color(0xFFF2EFE8),
+    statusOk = Color(0xFF4CD38A),
+    statusWarn = Color(0xFFF0B63A),
+    statusDanger = Color(0xFFF07A73),
+    accentForeground = Color(0xFF141311),
+    mediaStageBg = Color(0xFF0A0908),
+    shadowTint = Color(0x66000000),
+    scrimBackdrop = Color(0xA6141311),
     isDark = true,
 )
 
 val LightTelekinTokens = TelekinTokens(
-    canvas = Color(0xFFF3F5F8),
-    surface = Color(0xFFFFFFFF),
-    elevated = Color(0xFFE9EEF5),
-    textPrimary = Color(0xFF0F172A),
-    textSecondary = Color(0xFF475569),
-    borderSubtle = Color(0xFFD5DDE8),
-    accentPrimary = Color(0xFF1D4ED8),
-    statusOk = Color(0xFF0F9D58),
-    statusWarn = Color(0xFFD97706),
-    statusDanger = Color(0xFFDC2626),
-    accentForeground = Color(0xFFFFFFFF),
-    mediaStageBg = Color(0xFF0B1019),
-    shadowTint = Color(0x240F172A),
-    scrimBackdrop = Color(0x610F172A),
+    canvas = Color(0xFFF2EFE8),
+    surface = Color(0xFFFBFAF6),
+    elevated = Color(0xFFF5F2EB),
+    textPrimary = Color(0xFF141311),
+    textSecondary = Color(0xFF827C72),
+    borderSubtle = Color(0xFFE5E0D6),
+    accentPrimary = Color(0xFF141311),
+    statusOk = Color(0xFF2FBF71),
+    statusWarn = Color(0xFFE5A00D),
+    statusDanger = Color(0xFFD54B45),
+    accentForeground = Color(0xFFFBFAF6),
+    mediaStageBg = Color(0xFF0B0A09),
+    shadowTint = Color(0x262A2316),
+    scrimBackdrop = Color(0x99141311),
     isDark = false,
 )
 
 val DarkColorScheme = darkColorScheme(
     primary = DarkTelekinTokens.accentPrimary,
     onPrimary = DarkTelekinTokens.accentForeground,
-    primaryContainer = Color(0xFF0C4A6E),
-    onPrimaryContainer = Color(0xFFE0F2FE),
+    primaryContainer = Color(0xFF322E29),
+    onPrimaryContainer = Color(0xFFF2EFE8),
     secondary = DarkTelekinTokens.statusOk,
-    onSecondary = Color(0xFF052E16),
+    onSecondary = Color(0xFF0A2A18),
     secondaryContainer = DarkTelekinTokens.elevated,
     onSecondaryContainer = DarkTelekinTokens.textPrimary,
     tertiary = DarkTelekinTokens.statusWarn,
-    onTertiary = Color(0xFF2B1700),
+    onTertiary = Color(0xFF2A1C00),
     background = DarkTelekinTokens.canvas,
     onBackground = DarkTelekinTokens.textPrimary,
     surface = DarkTelekinTokens.surface,
@@ -96,7 +96,7 @@ val DarkColorScheme = darkColorScheme(
     surfaceContainerLow = DarkTelekinTokens.surface,
     surfaceContainer = DarkTelekinTokens.surface,
     surfaceContainerHigh = DarkTelekinTokens.elevated,
-    surfaceContainerHighest = Color(0xFF233145),
+    surfaceContainerHighest = Color(0xFF322E29),
     outline = DarkTelekinTokens.borderSubtle,
     outlineVariant = DarkTelekinTokens.borderSubtle,
     error = DarkTelekinTokens.statusDanger,
@@ -109,14 +109,14 @@ val DarkColorScheme = darkColorScheme(
 val LightColorScheme = lightColorScheme(
     primary = LightTelekinTokens.accentPrimary,
     onPrimary = LightTelekinTokens.accentForeground,
-    primaryContainer = Color(0xFFDBEAFE),
-    onPrimaryContainer = Color(0xFF1E3A8A),
+    primaryContainer = Color(0xFFE9E4DA),
+    onPrimaryContainer = Color(0xFF141311),
     secondary = LightTelekinTokens.statusOk,
-    onSecondary = Color(0xFFFFFFFF),
+    onSecondary = Color(0xFFFBFAF6),
     secondaryContainer = LightTelekinTokens.elevated,
     onSecondaryContainer = LightTelekinTokens.textPrimary,
     tertiary = LightTelekinTokens.statusWarn,
-    onTertiary = Color(0xFFFFFFFF),
+    onTertiary = Color(0xFFFBFAF6),
     background = LightTelekinTokens.canvas,
     onBackground = LightTelekinTokens.textPrimary,
     surface = LightTelekinTokens.surface,
@@ -127,12 +127,12 @@ val LightColorScheme = lightColorScheme(
     surfaceContainerLow = LightTelekinTokens.canvas,
     surfaceContainer = LightTelekinTokens.surface,
     surfaceContainerHigh = LightTelekinTokens.elevated,
-    surfaceContainerHighest = Color(0xFFDDE5F0),
+    surfaceContainerHighest = Color(0xFFE9E4DA),
     outline = LightTelekinTokens.borderSubtle,
     outlineVariant = LightTelekinTokens.borderSubtle,
     error = LightTelekinTokens.statusDanger,
-    onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFEE2E2),
+    onError = Color(0xFFFBFAF6),
+    errorContainer = Color(0xFFFBE3E1),
     onErrorContainer = Color(0xFF7F1D1D),
     scrim = LightTelekinTokens.scrimBackdrop,
 )
@@ -183,7 +183,7 @@ val TelekinShapes = Shapes(
     extraLarge = RoundedCornerShape(24.dp),
 )
 
-val LocalTelekinTokens = staticCompositionLocalOf { DarkTelekinTokens }
+val LocalTelekinTokens = staticCompositionLocalOf { LightTelekinTokens }
 
 object TelekinTheme {
     val tokens: TelekinTokens
@@ -194,7 +194,7 @@ object TelekinTheme {
 
 @Composable
 fun TelekinTheme(
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val tokens = if (darkTheme) DarkTelekinTokens else LightTelekinTokens

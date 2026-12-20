@@ -386,7 +386,7 @@ fun SessionScreen(
                     .graphicsLayer { translationY = 54.dp.toPx() }
                     .clickableReset { touchController.resetViewportTransform() },
                 shape = RoundedCornerShape(999.dp),
-                color = Color(0xCC111827),
+                color = Color(0xCC141311),
             ) {
                 Text(
                     text = "缩放 ${String.format(Locale.US, "%.1f", zoomState.floatValue)}× · 点击复位",
@@ -621,7 +621,7 @@ private fun AgentTakeoverBanner(
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(999.dp),
-        color = Color(0xE60F172A),
+        color = Color(0xE61C1A17),
         border = BorderStroke(1.dp, tokens.statusWarn.copy(alpha = 0.6f)),
         shadowElevation = 4.dp,
     ) {
@@ -643,7 +643,7 @@ private fun AgentTakeoverBanner(
                     Text(
                         text = "$pct%" + (phase?.let { " · $it" } ?: ""),
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFCBD5E1),
+                        color = Color(0xFFF2EFE8),
                         maxLines = 1,
                     )
                 }

@@ -48,8 +48,8 @@ import uniffi.telekin_core.FfiHostFeatureState
 import uniffi.telekin_core.FfiSessionState
 import uniffi.telekin_core.FfiSessionStats
 
-private val HUD_SURFACE_BG = Color(0xCC0F172A)
-private val HUD_BORDER = Color(0x3DFFFFFF)
+private val HUD_SURFACE_BG = Color(0xCC1C1A17)
+private val HUD_BORDER = Color(0x3DFBFAF6)
 
 /** 全屏远程会话顶部悬浮 HUD：统计、画质摘要、诊断、抽屉、Agent 面板、键盘与退出。 */
 @Composable
@@ -123,18 +123,18 @@ fun SessionHud(
                     Text(
                         text = qualitySummary.ifBlank { "${effectiveFps}fps" },
                         style = MaterialTheme.typography.labelLarge,
-                        color = Color(0xFFCBD5E1),
+                        color = Color(0xFFF2EFE8),
                         maxLines = 1,
                     )
                     if (!minimized && iceBadge.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = tokens.accentPrimary.copy(alpha = 0.22f),
+                            color = Color(0xFFFBFAF6).copy(alpha = 0.18f),
                         ) {
                             Text(
                                 text = iceBadge,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = tokens.accentPrimary,
+                                color = Color(0xFFFBFAF6),
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
@@ -143,7 +143,7 @@ fun SessionHud(
                         Icon(
                             imageVector = if (diagnosticsOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                             contentDescription = "展开诊断信息",
-                            tint = Color(0xFF94A3B8),
+                            tint = Color(0xFFA29B90),
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -186,7 +186,7 @@ fun SessionHud(
                     Icon(
                         imageVector = if (minimized) Icons.Rounded.UnfoldMore else Icons.Rounded.UnfoldLess,
                         contentDescription = if (minimized) "展开工具栏" else "收起工具栏",
-                        tint = Color(0xFF94A3B8),
+                        tint = Color(0xFFA29B90),
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -214,7 +214,7 @@ fun SessionHud(
                     DiagRow("编码器", stats?.encoder?.ifBlank { "--" } ?: "--")
                     DiagRow("ICE 路径", iceBadge.ifBlank { "unknown" })
                     DiagRow("丢包", "${stats?.packetsLost ?: 0}")
-                    HorizontalDivider(color = Color(0x26FFFFFF))
+                    HorizontalDivider(color = Color(0x26FBFAF6))
                     featureState?.let { feature ->
                         DiagRow("传输通道", feature.activeTransport.ifBlank { "--" })
                         DiagRow("隐私屏", feature.privacyScreen.ifBlank { "off" })
@@ -225,7 +225,7 @@ fun SessionHud(
                     Text(
                         text = "主机音频 ${if (stats?.audioActive == true) "已开启" else "未采集"}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF94A3B8),
+                        color = Color(0xFFA29B90),
                     )
                 }
             }
@@ -238,7 +238,7 @@ private fun HudDivider() {
     Box(
         modifier = Modifier
             .size(width = 1.dp, height = 16.dp)
-            .background(Color(0x26FFFFFF)),
+            .background(Color(0x26FBFAF6)),
     )
 }
 
@@ -255,7 +255,7 @@ private fun HudActionButton(
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
-            tint = tintOverride ?: if (active) tokens.accentPrimary else Color(0xFFE2E8F0),
+            tint = tintOverride ?: if (active) Color(0xFFFBFAF6) else Color(0xFFA29B90),
             modifier = Modifier.size(17.dp),
         )
     }
@@ -264,7 +264,7 @@ private fun HudActionButton(
 @Composable
 private fun DiagRow(label: String, value: String) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = Color(0xFFA29B90))
         Spacer(modifier = Modifier.size(12.dp))
         Text(text = value, style = MaterialTheme.typography.labelSmall, color = Color.White)
     }

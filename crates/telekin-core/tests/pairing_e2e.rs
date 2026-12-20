@@ -24,9 +24,13 @@ impl CoreListener for RecordingListener {
         &self,
         state: SessionState,
         host_id: Option<String>,
-        _reason: Option<String>,
+        reason: Option<String>,
     ) {
-        println!("session state: {:?} host={:?}", state, host_id);
+        println!("session state: {:?} host={:?} reason={:?}", state, host_id, reason);
+    }
+
+    fn on_error(&self, code: String, message: String) {
+        println!("listener error: code={code} message={message}");
     }
 }
 
@@ -131,28 +135,25 @@ fn windows_host_android_core_qr_pair_and_connect_e2e() {
         .connect_bound_host(binding, StreamOptions::default())
         .expect("connect_bound_host");
 
-    // 等待主机进入被控状态（SDP Offer 已被主机接收并开始建立会话）
-    rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // 等待 WebRTC ICE/DTLS 真正进入 Connected（仅 Negotiating 不算成功）。
+    let final_state = rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
-            if client
-                .session_state()
-                .ne(&SessionState::Failed)
-                && tokio::time::Instant::now() < deadline
+            let state = client.session_state();
+            if matches!(state, SessionState::Connected | SessionState::Failed | SessionState::Closed)
+                || tokio::time::Instant::now() >= deadline
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                // 只确认未失败；WebRTC ICE 在无本地媒体条件下可能仍处于协商中。
-                if client.session_state() == SessionState::Negotiating
-                    || client.session_state() == SessionState::Connected
-                {
-                    break;
-                }
-            } else {
-                break;
+                break state;
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
-    assert_ne!(client.session_state(), SessionState::Failed);
+    assert_eq!(
+        final_state,
+        SessionState::Connected,
+        "WebRTC 会话未建立: state={:?}",
+        final_state
+    );
 
     client.disconnect().expect("disconnect");
     let _ = stop_host_tx.send(true);

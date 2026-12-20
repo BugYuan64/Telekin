@@ -41,8 +41,8 @@ import androidx.compose.ui.unit.dp
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
 
-private val OVERLAY_IDLE_BG = Color(0x9E0F172A)
-private val OVERLAY_BORDER = Color(0x4DFFFFFF)
+private val OVERLAY_IDLE_BG = Color(0x9E1C1A17)
+private val OVERLAY_BORDER = Color(0x4DFBFAF6)
 
 /**
  * Translucent floating mouse controls:
@@ -114,10 +114,10 @@ fun FloatingMouseOverlay(
                     )
                 },
             shape = RoundedCornerShape(999.dp),
-            color = if (scrollActive) tokens.accentPrimary.copy(alpha = 0.28f) else OVERLAY_IDLE_BG,
+            color = if (scrollActive) Color(0xFFFBFAF6).copy(alpha = 0.20f) else OVERLAY_IDLE_BG,
             border = BorderStroke(
                 width = 1.dp,
-                color = if (scrollActive) tokens.accentPrimary else OVERLAY_BORDER,
+                color = if (scrollActive) Color(0xFFFBFAF6) else OVERLAY_BORDER,
             ),
         ) {
             Column(
@@ -130,18 +130,18 @@ fun FloatingMouseOverlay(
                 Icon(
                     imageVector = Icons.Rounded.KeyboardArrowUp,
                     contentDescription = "向上滚动",
-                    tint = Color(0xFFCBD5E1),
+                    tint = Color(0xFFF2EFE8),
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
                     text = "滚\n轮",
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF94A3B8),
+                    color = Color(0xFFA29B90),
                 )
                 Icon(
                     imageVector = Icons.Rounded.KeyboardArrowDown,
                     contentDescription = "向下滚动",
-                    tint = Color(0xFFCBD5E1),
+                    tint = Color(0xFFF2EFE8),
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -188,10 +188,10 @@ private fun FloatingMouseButton(
                 }
             },
         shape = CircleShape,
-        color = if (pressed) tokens.accentPrimary.copy(alpha = 0.42f) else OVERLAY_IDLE_BG,
+        color = if (pressed) Color(0xFFFBFAF6).copy(alpha = 0.30f) else OVERLAY_IDLE_BG,
         border = BorderStroke(
             width = if (pressed) 2.dp else 1.dp,
-            color = if (pressed) tokens.accentPrimary else OVERLAY_BORDER,
+            color = if (pressed) Color(0xFFFBFAF6) else OVERLAY_BORDER,
         ),
         shadowElevation = 4.dp,
     ) {
@@ -200,7 +200,7 @@ private fun FloatingMouseButton(
                 text = label,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
-                color = if (pressed) Color.White else Color(0xFFE2E8F0),
+                color = if (pressed) Color.White else Color(0xFFF2EFE8),
             )
         }
     }

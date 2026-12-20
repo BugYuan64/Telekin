@@ -11,7 +11,7 @@ Telekin 是一个 **Android 控制 Windows 桌面** 的远程桌面工程：内�
   - Windows 弹窗选择 **允许本次 / 始终信任 / 拒绝**；「始终信任」写入本机 `trusted-controllers.json`，后续通过挑战签名自动重连；
   - 已绑定电脑列表仅保存在 Android 本机 Keystore 加密存储（`PairingStore`），服务端不保存任何账号、设备目录或配对记录。
 - **Android 交互**：
-  - 首页扫描二维码绑定，点击已绑定电脑的「进入」；
+  - 暖白/墨黑主题与桌面端统一；首页扫描二维码绑定（相机预览带矩形二维码锁定框、扫描光束、成功/失败反馈、识别后手电筒补光与失败重试），点击已绑定电脑的「进入」；
   - **主页面顶部实时显示电脑窗口**，点击窗口或「手机全屏横屏观看」进入全屏横屏操控；
   - 完整保留远程核心设置：画质档位（流畅 / 高清 / 超清 / 原画）与帧率（15–60 FPS，解锁最高 120 FPS）、自定义码率/最大宽度、H.264 / H.265 / AV1、4:2:0 / 4:4:4、8-bit / 10-bit HDR10、设备解码能力自动钳制与运行时降级、自适应码率、多显示器切换、触控手势、虚拟鼠标键、PC 键盘与文本输入、剪贴板（纯文本 + 主机富文本/图片回传）、文件传输、Opus 音频与 AEC/静音被控端、隐私黑屏、Ctrl+Alt+Del（SAS）、请求关键帧；
   - **Agent 交互面板**：实时显示人工 / 内置 Agent / 外部 MCP Agent 三方控制权与纪元，支持一键人工接管、外部 MCP 授权开关、内置 Agent 任务派发（目标、观测模式、最大步数、试运行、API 覆盖）、取消任务、进度条/步骤时间线、操控总结与近期任务历史。
@@ -102,7 +102,7 @@ cargo run -p telekin-signaling -- --config config/signaling.local.toml
 
 ## 使用流程
 
-1. 在 Windows 启动 Telekin 被控端（安装 FFmpeg），自动连接信令服务并显示二维码。
+1. 在 Windows 启动 Telekin 被控端（安装包已内置 FFmpeg），自动连接信令服务并显示二维码。
 2. Android 首次打开 → 点击「扫码绑定」→ 扫描电脑二维码 → 在 Windows 弹窗选择「允许本次」或「始终信任」。
 3. Android 首页显示已绑定电脑，点击「进入」→ 进入主页面（顶部实时显示电脑窗口）。
 4. 点击电脑窗口或「手机全屏横屏观看」→ 全屏横屏操控；全屏 HUD 可打开控制中心调整操作手感、完整画质/编解码/帧率/码率/显示器/音频/隐私屏/SAS、剪贴板与文件传输、Agent 控制权与任务。
@@ -114,6 +114,7 @@ cargo run -p telekin-signaling -- --config config/signaling.local.toml
 - `config/signaling.example.toml`：仅 `listen_addr` 与 `[[ice_servers]]`（无账号/数据库/邮件/静态目录）。
 - `config/host.example.toml`：信令地址、显示名、画质/帧率/码率、编码器、音频/剪贴板/文件接收目录、GPU 策略、Agent IPC 管道、FFmpeg 路径、二维码有效期。
 - `deploy/`：Docker 镜像（无前端构建）、Compose（无 data 卷）、Caddy（HTTPS/WSS 反代）、coturn 模板。
+- **TURN 端口**：跨网络连接需在云服务商防火墙放行 UDP `3478`（TURN 监听）与 UDP `49160-49200`（coturn 中继端口段），来源 `0.0.0.0/0`；当前 `webrtc-ice 0.12` 只使用 TURN over UDP（`turn:...?transport=udp`），不支持 TURN TCP/TLS。仅放行 TCP 80/443 时，手机与电脑在不同网络下会因缺少 relay 候选而连接失败。
 
 ## 说明
 

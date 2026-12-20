@@ -297,7 +297,7 @@ class PrefsStore(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "telekin_prefs"
-        const val DEFAULT_DARK_THEME = true
+        const val DEFAULT_DARK_THEME = false
         const val DEFAULT_FPS = 60
         const val DEFAULT_POINTER_SENSITIVITY = 1.0f
         const val DEFAULT_WHEEL_SPEED = 1.0f

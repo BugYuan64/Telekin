@@ -1043,7 +1043,7 @@ async fn run_connect_handshake(
                                     }
                                     webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Failed
                                     | webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Closed => {
-                                        clear_session(&inner_task, Some(&sid), SessionState::Failed, Some("WebRTC 连接已断开".into()), false).await;
+                                        clear_session(&inner_task, Some(&sid), SessionState::Failed, Some("无法建立媒体连接，请确认电脑端在线且网络畅通后重试".into()), false).await;
                                         break;
                                     }
                                     _ => {}

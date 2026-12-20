@@ -152,8 +152,8 @@ fun PcKeyboardOverlay(
             .imePadding()
             .padding(horizontal = 10.dp, vertical = 8.dp),
         shape = RoundedCornerShape(16.dp),
-        color = Color(0xE60F172A),
-        border = BorderStroke(1.dp, Color(0x3DFFFFFF)),
+        color = Color(0xE61C1A17),
+        border = BorderStroke(1.dp, Color(0x3DFBFAF6)),
         shadowElevation = 8.dp,
     ) {
         Column(
@@ -175,15 +175,15 @@ fun PcKeyboardOverlay(
                         Text(
                             text = "输入中文或文本直接发送到 Windows...",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = Color(0xFF94A3B8),
+                            color = Color(0xFFA29B90),
                         )
                     },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = tokens.accentPrimary,
-                        unfocusedBorderColor = Color(0x44FFFFFF),
-                        cursorColor = tokens.accentPrimary,
+                        focusedBorderColor = Color(0xFFFBFAF6),
+                        unfocusedBorderColor = Color(0x44FBFAF6),
+                        cursorColor = Color(0xFFFBFAF6),
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { submitImeText() }),
@@ -196,8 +196,8 @@ fun PcKeyboardOverlay(
                     enabled = imeText.isNotEmpty(),
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = tokens.accentPrimary,
-                        contentColor = tokens.accentForeground,
+                        containerColor = Color(0xFFFBFAF6),
+                        contentColor = Color(0xFF141311),
                     ),
                     modifier = Modifier.height(44.dp),
                 ) {
@@ -216,7 +216,7 @@ fun PcKeyboardOverlay(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "关闭键盘条",
-                        tint = Color(0xFFCBD5E1),
+                        tint = Color(0xFFF2EFE8),
                     )
                 }
             }
@@ -241,7 +241,7 @@ fun PcKeyboardOverlay(
                     modifier = Modifier
                         .width(1.dp)
                         .height(22.dp)
-                        .background(Color(0x33FFFFFF)),
+                        .background(Color(0x33FBFAF6)),
                 )
                 PRIMARY_PC_KEYS.forEach { key ->
                     PcKeyCap(
@@ -286,10 +286,10 @@ private fun PcKeyCap(
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(8.dp),
-        color = if (highlighted) tokens.accentPrimary.copy(alpha = 0.34f) else Color(0xFF1E293B),
+        color = if (highlighted) Color(0xFFFBFAF6).copy(alpha = 0.24f) else Color(0xFF26231F),
         border = BorderStroke(
             width = 1.dp,
-            color = if (highlighted) tokens.accentPrimary else Color(0x33FFFFFF),
+            color = if (highlighted) Color(0xFFFBFAF6) else Color(0x33FBFAF6),
         ),
     ) {
         Box(
@@ -303,7 +303,7 @@ private fun PcKeyCap(
                 text = label,
                 style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
                 fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
-                color = if (highlighted) tokens.accentPrimary else Color.White,
+                color = if (highlighted) Color(0xFFFBFAF6) else Color.White,
             )
         }
     }
