@@ -101,7 +101,11 @@ impl From<crate::capture::FramePixelFormat> for InputPixelFormat {
     }
 }
 
-/// 根据源分辨率与 `max_width` 计算合法的偶数输出宽高（H.264 NV12/YUV420p 要求宽高为偶数）。
+/// 根据源分辨率与 `max_width` 计算解码器友好的输出宽高（宽 16 对齐、高 8 对齐）。
+///
+/// 部分 Android 硬件解码器对 `MediaFormat` 尺寸执行对齐校验，非对齐尺寸（例如 Windows 150%
+/// DPI 虚拟化后的 1706×1066）可能配置失败或输出黑屏；同时 1920×1080 / 1280×720 / 2560×1440
+/// 等标准分辨率均为高 8 对齐（1080 不是 16 的倍数），因此宽按 16、高按 8 向下取整并保持最小 64。
 pub fn compute_output_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
     let sw = src_w.max(64);
     let sh = src_h.max(64);
@@ -111,9 +115,9 @@ pub fn compute_output_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32
     } else {
         (sw, sh)
     };
-    let even_w = (target_w & !1).max(64);
-    let even_h = (target_h & !1).max(64);
-    (even_w, even_h)
+    let aligned_w = (target_w & !15).max(64);
+    let aligned_h = (target_h & !7).max(64);
+    (aligned_w, aligned_h)
 }
 
 /// 按偏好与禁用列表生成待探测的编码器候选列表。
@@ -724,6 +728,68 @@ impl H264AccessUnitSplitter {
         ready
     }
 
+    /// 将一个完整帧的 Annex-B 载荷（可能包含 SPS/PPS、多个 slice NALU，如 x264 sliced-threads）
+    /// 组装为单个访问单元；AVI 封装中每个 `00dc` 块天然对应一帧，不能按 VCL NALU 拆成多个 AU。
+    pub fn pack_frame(&mut self, payload: &[u8]) -> Option<Bytes> {
+        let mut nalus: Vec<&[u8]> = Vec::new();
+        let mut cursor = find_start_code(payload, 0)?;
+        loop {
+            let body_start = cursor.offset + cursor.len;
+            if let Some(next) = find_start_code(payload, body_start) {
+                if next.offset > body_start {
+                    nalus.push(&payload[body_start..next.offset]);
+                }
+                cursor = next;
+            } else {
+                if body_start < payload.len() {
+                    nalus.push(&payload[body_start..]);
+                }
+                break;
+            }
+        }
+        if nalus.is_empty() {
+            return None;
+        }
+        let mut has_vcl = false;
+        let mut is_keyframe = false;
+        let mut has_sps = false;
+        let mut has_pps = false;
+        for nalu in &nalus {
+            match nalu[0] & 0x1F {
+                7 => {
+                    self.cached_sps = Some(nalu.to_vec());
+                    has_sps = true;
+                }
+                8 => {
+                    self.cached_pps = Some(nalu.to_vec());
+                    has_pps = true;
+                }
+                5 => {
+                    is_keyframe = true;
+                    has_vcl = true;
+                }
+                1..=4 => has_vcl = true,
+                _ => {}
+            }
+        }
+        if !has_vcl {
+            return None;
+        }
+        let mut out = BytesMut::new();
+        if is_keyframe {
+            if !has_sps && let Some(sps) = &self.cached_sps {
+                push_annexb_nalu(&mut out, sps);
+            }
+            if !has_pps && let Some(pps) = &self.cached_pps {
+                push_annexb_nalu(&mut out, pps);
+            }
+        }
+        for nalu in nalus {
+            push_annexb_nalu(&mut out, nalu);
+        }
+        Some(out.freeze())
+    }
+
     /// 消费一个非空 NALU，必要时返回上一访问单元，并把缓存的 SPS/PPS 写在新 IDR 之前。
     fn consume_nalu(&mut self, nalu: &[u8]) -> Option<Bytes> {
         let nalu_type = nalu[0] & 0x1F;
@@ -1140,15 +1206,11 @@ fn h264_is_keyframe(data: &[u8]) -> bool {
 
 fn avi_h264_splitter() -> impl FnMut(&[u8]) -> Vec<Bytes> {
     let mut avi = AviFrameSplitter::default();
-    let mut splitter = AnnexBSplitter::default();
+    let mut assembler = H264AccessUnitSplitter::default();
     move |chunk| {
         avi.push_bytes(chunk)
             .into_iter()
-            .flat_map(|payload| {
-                let mut units = splitter.push_bytes(&payload);
-                units.extend(splitter.flush());
-                units
-            })
+            .filter_map(|payload| assembler.pack_frame(&payload))
             .collect()
     }
 }
@@ -1579,10 +1641,41 @@ mod tests {
     }
 
     #[test]
-    fn computes_even_scaled_dimensions() {
+    fn avi_h264_groups_all_slices_of_one_frame_into_single_au() {
+        let mut split = avi_h264_splitter();
+        let mut idr = Vec::new();
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F]);
+        idr.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        for slice in 0u8..3 {
+            idr.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, slice, 0xAA]);
+        }
+        let frames = split(&avi_chunk(b"00dc", &idr));
+        assert_eq!(frames.len(), 1, "multi-slice IDR frame must stay one access unit");
+        assert_eq!(frames[0].windows(4).filter(|w| **w == [0, 0, 0, 1]).count(), 5);
+        assert_eq!(frames[0].windows(2).filter(|w| **w == [0x65, 0x88]).count(), 3);
+
+        let mut p = Vec::new();
+        for slice in 0u8..3 {
+            p.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, slice, 0xBB]);
+        }
+        let frames = split(&avi_chunk(b"00dc", &p));
+        assert_eq!(frames.len(), 1, "multi-slice P frame must stay one access unit");
+        assert!(h264_is_keyframe(&frames[0]) == false);
+        assert_eq!(frames[0].windows(2).filter(|w| **w == [0x41, 0x9A]).count(), 3);
+    }
+
+    #[test]
+    fn computes_macroblock_aligned_scaled_dimensions() {
         assert_eq!(compute_output_dimensions(2560, 1440, 1920), (1920, 1080));
         assert_eq!(compute_output_dimensions(1921, 1081, 0), (1920, 1080));
-        assert_eq!(compute_output_dimensions(1366, 768, 1920), (1366, 768));
+        assert_eq!(compute_output_dimensions(1366, 768, 1920), (1360, 768));
+        // Windows 150% DPI 虚拟化下的 2560x1600 -> 1706x1066 必须对齐（宽 16、高 8）
+        assert_eq!(compute_output_dimensions(1706, 1066, 1920), (1696, 1064));
+        for (w, h) in [(1706, 1066), (1366, 768), (1921, 1081), (2559, 1599)] {
+            let (ow, oh) = compute_output_dimensions(w, h, 1920);
+            assert_eq!(ow % 16, 0, "width {ow} not 16-aligned for {w}x{h}");
+            assert_eq!(oh % 8, 0, "height {oh} not 8-aligned for {w}x{h}");
+        }
     }
 
     #[test]

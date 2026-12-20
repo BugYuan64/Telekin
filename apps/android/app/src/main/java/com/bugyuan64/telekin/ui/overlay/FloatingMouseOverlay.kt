@@ -149,6 +149,32 @@ fun FloatingMouseOverlay(
     }
 }
 
+/** 常驻触控板快捷按键：点击/按住分别发送右键与中键（按下鼠标滚轮）。 */
+@Composable
+fun TrackpadMouseButtons(
+    onMouseButton: (PointerButton, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FloatingMouseButton(
+            label = "中键",
+            button = PointerButton.MIDDLE,
+            sizeDp = 52f,
+            onMouseButton = onMouseButton,
+        )
+        FloatingMouseButton(
+            label = "右键",
+            button = PointerButton.RIGHT,
+            sizeDp = 58f,
+            onMouseButton = onMouseButton,
+        )
+    }
+}
+
 @Composable
 private fun FloatingMouseButton(
     label: String,

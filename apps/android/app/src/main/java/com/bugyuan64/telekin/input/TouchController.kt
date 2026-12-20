@@ -22,7 +22,7 @@ enum class PointerButton {
  */
 enum class HapticCue {
     TAP,
-    LONG_PRESS_RIGHT_CLICK,
+    LONG_PRESS_LEFT_HOLD,
     DRAG_START,
     MIDDLE_CLICK,
 }
@@ -54,14 +54,15 @@ interface TouchActionListener {
  * Native Android [MotionEvent] gesture state machine supporting exclusively
  * [MobileTouchMode.IMMERSIVE] and [MobileTouchMode.TRACKPAD].
  *
- * Gesture matrix:
- * - 1-finger drag: 1:1 relative cursor motion with optional adaptive precision/flick curve.
- * - 1-finger tap: left click at virtual cursor.
- * - 1-finger double-tap & hold (within 280ms and 28dp): left-button drag until finger lift.
- * - 1-finger long-press (380ms in Immersive, 450ms in Trackpad): right click + heavy haptic.
+ * Trackpad gesture matrix（与桌面触控板一致）:
+ * - 1-finger drag: relative cursor motion (with optional adaptive precision/flick curve).
+ * - 1-finger tap: left click down+up at virtual cursor.
+ * - 1-finger long-press (450ms, no movement): hold LEFT button; dragging while held drags the
+ *   remote cursor with the left button down; releasing the finger releases the left button.
+ * - 1-finger double-tap & hold (within 280ms and 28dp): alternate fast left-button drag.
+ * - Right click / middle (wheel) click are dispatched by dedicated on-screen buttons or 3-finger tap.
  * - 2-finger pinch: local viewport zoom (1.0x–4.0x) anchored to midpoint + pan when zoomed > 1.05x.
  * - 2-finger parallel drag (when zoom <= 1.05x): 2D wheel scrolling with inertial momentum release.
- * - 3-finger tap: middle click.
  */
 class TouchController(
     private val listener: TouchActionListener,
@@ -117,6 +118,7 @@ class TouchController(
     private var lastMoveTimeMs: Long = 0L
     private var movedBeyondSlop: Boolean = false
     private var longPressTriggered: Boolean = false
+    private var isLongPressLeftHeld: Boolean = false
 
     // Double-tap & hold memory
     private var lastTapAtMs: Long = -1L
@@ -148,9 +150,11 @@ class TouchController(
     private val longPressRunnable = Runnable {
         if (maxPointerCount == 1 && !movedBeyondSlop && !isTapDragging && primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
             longPressTriggered = true
+            isLongPressLeftHeld = true
             clearTapMemory()
-            emitHaptic(HapticCue.LONG_PRESS_RIGHT_CLICK)
-            dispatchClick(PointerButton.RIGHT)
+            emitHaptic(HapticCue.LONG_PRESS_LEFT_HOLD)
+            // 长按 = 按住左键，直到手指抬起才释放；期间移动手指即左键拖拽。
+            listener.onMouseButton(PointerButton.LEFT, pressed = true, x = cursor.x, y = cursor.y)
         }
     }
 
@@ -213,6 +217,7 @@ class TouchController(
         cancelLongPress()
         stopInertialScroll()
         releaseTapDragIfActive()
+        releaseLongPressLeftIfActive()
         clearTapMemory()
         resetTransientGestureState()
     }
@@ -244,6 +249,7 @@ class TouchController(
         lastMoveTimeMs = event.eventTime
         movedBeyondSlop = false
         longPressTriggered = false
+        isLongPressLeftHeld = false
         twoFingerMode = TwoFingerMode.UNDECIDED
         twoFingerScrolled = false
         pinchZoomEngaged = false
@@ -273,6 +279,7 @@ class TouchController(
     private fun handlePointerDown(event: MotionEvent) {
         cancelLongPress()
         releaseTapDragIfActive()
+        releaseLongPressLeftIfActive()
         stopInertialScroll()
 
         val count = event.pointerCount
@@ -352,6 +359,12 @@ class TouchController(
             return
         }
 
+        if (isLongPressLeftHeld) {
+            releaseLongPressLeftIfActive()
+            resetTransientGestureState()
+            return
+        }
+
         if (twoFingerScrolled) {
             startInertialScrollIfEligible()
             resetTransientGestureState()
@@ -387,6 +400,7 @@ class TouchController(
         cancelLongPress()
         stopInertialScroll()
         releaseTapDragIfActive()
+        releaseLongPressLeftIfActive()
         resetTransientGestureState()
     }
 
@@ -604,10 +618,7 @@ class TouchController(
         inertialScroller.cancel()
     }
 
-    private fun longPressTimeoutMs(): Long = when (touchMode) {
-        MobileTouchMode.IMMERSIVE -> LONG_PRESS_IMMERSIVE_MS
-        MobileTouchMode.TRACKPAD -> LONG_PRESS_TRACKPAD_MS
-    }
+    private fun longPressTimeoutMs(): Long = LONG_PRESS_TRACKPAD_MS
 
     private fun scheduleLongPress() {
         mainHandler.removeCallbacks(longPressRunnable)
@@ -625,6 +636,13 @@ class TouchController(
         }
     }
 
+    private fun releaseLongPressLeftIfActive() {
+        if (isLongPressLeftHeld) {
+            isLongPressLeftHeld = false
+            listener.onMouseButton(PointerButton.LEFT, pressed = false, x = cursor.x, y = cursor.y)
+        }
+    }
+
     private fun clearTapMemory() {
         lastTapAtMs = -1L
         lastTapX = 0f
@@ -636,6 +654,7 @@ class TouchController(
         maxPointerCount = 0
         movedBeyondSlop = false
         longPressTriggered = false
+        isLongPressLeftHeld = false
         twoFingerMode = TwoFingerMode.UNDECIDED
         twoFingerScrolled = false
         pinchZoomEngaged = false
@@ -659,7 +678,6 @@ class TouchController(
         private const val THREE_FINGER_SLOP_DP = 16f
         private const val TAP_DRAG_WINDOW_MS = 280L
         private const val TAP_DRAG_MAX_DISTANCE_DP = 28f
-        private const val LONG_PRESS_IMMERSIVE_MS = 380L
         private const val LONG_PRESS_TRACKPAD_MS = 450L
         private const val THREE_FINGER_TAP_MAX_MS = 350L
 

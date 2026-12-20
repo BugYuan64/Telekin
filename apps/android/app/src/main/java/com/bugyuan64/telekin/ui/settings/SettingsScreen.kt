@@ -28,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.bugyuan64.telekin.core.CoreBridge
-import com.bugyuan64.telekin.data.MobileTouchMode
 import com.bugyuan64.telekin.ui.session.QualityControls
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
 import java.util.Locale
@@ -73,37 +72,16 @@ fun SettingsScreen(
         }
 
         SettingsCard(title = "触控与输入") {
-            Text(
-                text = "触控模式",
-                style = MaterialTheme.typography.labelLarge,
-                color = tokens.textPrimary,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = tokens.elevated,
             ) {
-                listOf(
-                    MobileTouchMode.IMMERSIVE to "沉浸鼠标",
-                    MobileTouchMode.TRACKPAD to "触控板",
-                ).forEach { (mode, label) ->
-                    val selected = prefs.touchMode == mode
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable { coreBridge.prefsStore.touchMode = mode },
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (selected) tokens.accentPrimary.copy(alpha = 0.14f) else tokens.elevated,
-                        border = BorderStroke(1.dp, if (selected) tokens.accentPrimary else tokens.borderSubtle),
-                    ) {
-                        Text(
-                            text = label,
-                            modifier = Modifier.padding(vertical = 9.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (selected) tokens.accentPrimary else tokens.textPrimary,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        )
-                    }
-                }
+                Text(
+                    text = "触控板模式：单指拖动移动指针 · 轻点左键单击 · 长按左键按住（可拖动） · 右下角常驻按钮为右键 / 中键（滚轮按下）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                    modifier = Modifier.padding(10.dp),
+                )
             }
             SliderSetting(
                 title = "指针灵敏度",

@@ -268,8 +268,18 @@ class CoreBridge(context: Context) {
     val videoDecoder: VideoDecoderController = VideoDecoderController(
         onRequestKeyframe = { requestKeyframe() },
         onVideoSizeChanged = { width, height -> _videoSize.value = width to height },
-        onRenderedFps = { fps -> _renderedFps.value = fps },
-        onError = { message -> Log.w(TAG, "VideoDecoder 警告: $message") },
+        onRenderedFps = { fps ->
+            _renderedFps.value = fps
+            if (fps > 0 && _errorMessage.value?.startsWith("视频解码异常") == true) {
+                _errorMessage.value = null
+            }
+        },
+        onError = { message ->
+            Log.w(TAG, "VideoDecoder 警告: $message")
+            if (isSessionActive(_sessionState.value)) {
+                _errorMessage.value = "视频解码异常：$message"
+            }
+        },
         onDecoderConfigFallback = { codecMime, hdr10, yuv444, reason ->
             handleDecoderConfigFallback(codecMime, hdr10, yuv444, reason)
         },

@@ -15,12 +15,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material3.AlertDialog
@@ -74,6 +76,7 @@ import com.bugyuan64.telekin.input.computeContainedVideoRect
 import com.bugyuan64.telekin.input.computeMobileCursorDp
 import com.bugyuan64.telekin.ui.overlay.FloatingMouseOverlay
 import com.bugyuan64.telekin.ui.overlay.PcKeyboardOverlay
+import com.bugyuan64.telekin.ui.overlay.TrackpadMouseButtons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
 import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiConsentState
@@ -173,7 +176,7 @@ fun SessionScreen(
                 override fun onHaptic(cue: HapticCue) {
                     val constant = when (cue) {
                         HapticCue.TAP -> HapticFeedbackConstants.CLOCK_TICK
-                        HapticCue.LONG_PRESS_RIGHT_CLICK -> HapticFeedbackConstants.LONG_PRESS
+                        HapticCue.LONG_PRESS_LEFT_HOLD -> HapticFeedbackConstants.LONG_PRESS
                         HapticCue.DRAG_START -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                             HapticFeedbackConstants.GESTURE_START
                         } else {
@@ -306,6 +309,24 @@ fun SessionScreen(
             )
         }
 
+        if (sessionState == FfiSessionState.CONNECTED && !keyboardOpen) {
+            TrackpadMouseButtons(
+                onMouseButton = { button, pressed ->
+                    val cur = cursorPositionState.value
+                    coreBridge.sendMouseButton(
+                        button = button.toFfi(),
+                        pressed = pressed,
+                        x = cur.x.toDouble(),
+                        y = cur.y.toDouble(),
+                    )
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 16.dp, bottom = 18.dp),
+            )
+        }
+
         if (sessionState == FfiSessionState.CONNECTED && floatingMouseVisible) {
             FloatingMouseOverlay(
                 onMouseButton = { button, pressed ->
@@ -360,6 +381,41 @@ fun SessionScreen(
                     .statusBarsPadding()
                     .padding(top = 8.dp),
             )
+        }
+
+        if (sessionState == FfiSessionState.CONNECTED && !errorMessage.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 54.dp, start = 16.dp, end = 16.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xE61C1A17),
+                border = BorderStroke(1.dp, tokens.statusDanger.copy(alpha = 0.55f)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.statusDanger,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    androidx.compose.material3.IconButton(
+                        onClick = { coreBridge.clearError() },
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭提示",
+                            tint = Color(0xFFF2EFE8),
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
         }
 
         val agentMode = ownershipState?.mode

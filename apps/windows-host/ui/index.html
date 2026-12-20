@@ -59,14 +59,29 @@
     }
     .app { width: 100%; max-width: 520px; margin: auto; }
 
-    /* ---------- Header ---------- */
+    /* ---------- Header (custom frameless window title bar) ---------- */
     .topbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       margin-bottom: 20px;
       padding: 0 4px;
+      user-select: none;
+      -webkit-user-select: none;
+      cursor: default;
     }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .win-btn {
+      width: 34px;
+      height: 34px;
+      color: var(--ink-soft);
+    }
+    .win-btn svg { width: 15px; height: 15px; }
+    .win-close:hover { background: rgba(213, 75, 69, .12); color: var(--danger); }
     .brand {
       display: inline-flex;
       align-items: center;
@@ -797,12 +812,20 @@
         </span>
         <span class="brand-name">Telekin</span>
       </div>
-      <button id="gearBtn" class="icon-btn" type="button" aria-label="打开设置" title="设置">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="3.1"/>
-          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-1.7 2.95-.08-.02a1.7 1.7 0 0 0-1.9-.35 1.7 1.7 0 0 0-1.03 1.56V21h-3.4v-.1a1.7 1.7 0 0 0-1.03-1.56 1.7 1.7 0 0 0-1.9.35l-.08.02-1.7-2.95.06-.06A1.7 1.7 0 0 0 7.38 15a1.7 1.7 0 0 0-1.56-1.03H5.7v-3.4h.12A1.7 1.7 0 0 0 7.38 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06 1.7-2.95.08.02a1.7 1.7 0 0 0 1.9.35 1.7 1.7 0 0 0 1.03-1.56V3h3.4v.1a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.9-.35l.08-.02 1.7 2.95-.06.06A1.7 1.7 0 0 0 19.4 9a1.7 1.7 0 0 0 1.56 1.03h.12v3.4h-.12A1.7 1.7 0 0 0 19.4 15z" transform="translate(0 0.3) scale(0.96)"/>
-        </svg>
-      </button>
+      <div class="topbar-actions">
+        <button id="gearBtn" class="icon-btn" type="button" aria-label="打开设置" title="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.1"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-1.7 2.95-.08-.02a1.7 1.7 0 0 0-1.9-.35 1.7 1.7 0 0 0-1.03 1.56V21h-3.4v-.1a1.7 1.7 0 0 0-1.03-1.56 1.7 1.7 0 0 0-1.9.35l-.08.02-1.7-2.95.06-.06A1.7 1.7 0 0 0 7.38 15a1.7 1.7 0 0 0-1.56-1.03H5.7v-3.4h.12A1.7 1.7 0 0 0 7.38 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06 1.7-2.95.08.02a1.7 1.7 0 0 0 1.9.35 1.7 1.7 0 0 0 1.03-1.56V3h3.4v.1a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.9-.35l.08-.02 1.7 2.95-.06.06A1.7 1.7 0 0 0 19.4 9a1.7 1.7 0 0 0 1.56 1.03h.12v3.4h-.12A1.7 1.7 0 0 0 19.4 15z" transform="translate(0 0.3) scale(0.96)"/>
+          </svg>
+        </button>
+        <button id="winMinBtn" class="icon-btn win-btn" type="button" aria-label="最小化" title="最小化">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 8h10"/></svg>
+        </button>
+        <button id="winCloseBtn" class="icon-btn win-btn win-close" type="button" aria-label="关闭到托盘" title="关闭到托盘">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
     </header>
 
     <main>
@@ -1789,7 +1812,41 @@
       else if ($("sheetModal").classList.contains("show")) closeSheet();
     });
 
+    function setupWindowChrome() {
+      const api = window.__TAURI__ && window.__TAURI__.window;
+      const appWindow = api && typeof api.getCurrentWindow === "function" ? api.getCurrentWindow() : null;
+      const minBtn = $("winMinBtn");
+      const closeBtn = $("winCloseBtn");
+      const topbar = document.querySelector(".topbar");
+      if (!appWindow) {
+        // 浏览器/预览环境下没有原生窗口对象，隐藏窗口按钮。
+        if (minBtn) minBtn.hidden = true;
+        if (closeBtn) closeBtn.hidden = true;
+        return;
+      }
+      const isControl = (target) => !!(target && target.closest && target.closest("button, input, label"));
+      const safeCall = (fn) => {
+        try {
+          const result = fn();
+          if (result && typeof result.catch === "function") result.catch(() => {});
+        } catch (_) { /* ignore */ }
+      };
+      if (topbar) {
+        topbar.addEventListener("mousedown", (event) => {
+          if (event.button !== 0 || isControl(event.target)) return;
+          safeCall(() => appWindow.startDragging());
+        });
+        topbar.addEventListener("dblclick", (event) => {
+          if (isControl(event.target)) return;
+          safeCall(() => appWindow.toggleMaximize());
+        });
+      }
+      if (minBtn) minBtn.addEventListener("click", () => safeCall(() => appWindow.minimize()));
+      if (closeBtn) closeBtn.addEventListener("click", () => safeCall(() => appWindow.close()));
+    }
+
     async function init() {
+      setupWindowChrome();
       // 必须先完成事件监听注册再启动被控端，避免错过首轮 connecting/online（二维码）事件。
       try {
         await Promise.all([

@@ -1,6 +1,8 @@
 package com.bugyuan64.telekin.media
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
@@ -478,6 +480,12 @@ class VideoDecoderController(
     private var lastReportedHeight: Int = 0
     private var renderedFramesInWindow: Int = 0
     private var fpsWindowStartMs: Long = SystemClock.elapsedRealtime()
+    private var preferSoftwareCodec: Boolean = false
+    private var configuredAtMs: Long = 0L
+    private var fedSinceConfigure: Int = 0
+    private var renderedSinceConfigure: Int = 0
+    private var stallReported: Boolean = false
+    private var drainTicksRemaining: Int = 0
     private val bufferInfo = MediaCodec.BufferInfo()
 
     init {
@@ -642,6 +650,14 @@ class VideoDecoderController(
             }
 
             MSG_FPS_TICK -> {
+                // 静态桌面仅每 500ms 重发一帧；兜底周期性 drain，避免单个关键帧输出晚于
+                // 短延迟 drain 后长期留在解码器输出队列里不渲染。
+                if (!surfaceCoordinator.surfaceDetaching && codec != null && !auQueue.isEmpty) {
+                    drainPipeline()
+                } else if (!surfaceCoordinator.surfaceDetaching && codec != null) {
+                    drainOutputBuffers()
+                }
+                checkDecodeStall()
                 reportFpsWindow()
                 if (!released.get()) {
                     workerHandler.sendEmptyMessageDelayed(MSG_FPS_TICK, FPS_REPORT_INTERVAL_MS)
@@ -693,8 +709,14 @@ class VideoDecoderController(
 
         drainOutputBuffers()
 
-        if (!released.get() && !surfaceCoordinator.surfaceDetaching && !auQueue.isEmpty && !workerHandler.hasMessages(MSG_DRAIN)) {
-            workerHandler.sendEmptyMessage(MSG_DRAIN)
+        if (!released.get() && !surfaceCoordinator.surfaceDetaching) {
+            if (!auQueue.isEmpty && !workerHandler.hasMessages(MSG_DRAIN)) {
+                workerHandler.sendEmptyMessage(MSG_DRAIN)
+            } else if (drainTicksRemaining > 0 && !workerHandler.hasMessages(MSG_DRAIN)) {
+                // 输入已送入解码器后继续短周期轮询输出队列，覆盖高分辨率关键帧解码延迟。
+                drainTicksRemaining--
+                workerHandler.sendEmptyMessageDelayed(MSG_DRAIN, SHORT_DRAIN_RETRY_DELAY_MS)
+            }
         }
     }
 
@@ -806,6 +828,8 @@ class VideoDecoderController(
             val flags = if (au.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
             activeCodec.queueInputBuffer(inputIndex, 0, au.data.size, au.ptsUs, flags)
             recoveryTracker.onFrameQueued(au)
+            fedSinceConfigure++
+            drainTicksRemaining = maxOf(drainTicksRemaining, 10)
             scheduleShortDrain()
         } catch (t: Throwable) {
             handleCodecFailure("MediaCodec queueInputBuffer failed: ${t.message}")
@@ -834,13 +858,15 @@ class VideoDecoderController(
                 val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, 0L)
                 when {
                     outIndex >= 0 -> {
+                        // Surface 输出模式下部分硬件解码器（MediaTek 等）会把 BufferInfo.size 置 0，
+                        // 不能以 size > 0 判断是否渲染，否则会 releaseOutputBuffer(render=false) 导致整屏黑。
                         val render = !surfaceCoordinator.surfaceDetaching &&
                             surfaceCoordinator.isSurfaceValidForCodec(surfaceId) &&
-                            bufferInfo.size > 0 &&
                             activeSurface?.isValid == true
                         activeCodec.releaseOutputBuffer(outIndex, render)
                         if (render) {
                             renderedFramesInWindow++
+                            renderedSinceConfigure++
                         }
                         drained++
                     }
@@ -906,52 +932,75 @@ class VideoDecoderController(
         stopAndReleaseCodec()
         recoveryTracker.markWaitingForKeyframe()
 
-        val created = try {
-            MediaCodec.createDecoderByType(cfg.codecMime)
-        } catch (t: Throwable) {
-            val reason = "Unable to create decoder for ${cfg.codecMime}: ${t.message}"
+        // 优先硬件解码器；配置失败时自动尝试软件解码器（如 c2.android.avc.decoder），
+        // 避免个别厂商硬解对非对齐尺寸或低延迟参数直接黑屏且无任何画面。
+        val candidates = buildList {
+            if (preferSoftwareCodec) {
+                softwareDecoderName(cfg.codecMime)?.let { add(it to true) }
+                add(null to false)
+            } else {
+                add(null to false)
+                softwareDecoderName(cfg.codecMime)?.let { add(it to true) }
+            }
+        }.distinctBy { it.first }
+
+        var selected: MediaCodec? = null
+        var selectedSoftware = false
+        var lastFailure: String? = null
+        for ((codecName, isSoftware) in candidates) {
+            if (released.get() || surfaceCoordinator.surfaceDetaching ||
+                !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+            ) {
+                return
+            }
+            val created = try {
+                if (codecName == null) {
+                    MediaCodec.createDecoderByType(cfg.codecMime)
+                } else {
+                    MediaCodec.createByCodecName(codecName)
+                }
+            } catch (t: Throwable) {
+                lastFailure = "Unable to create decoder (${codecName ?: cfg.codecMime}): ${t.message}"
+                continue
+            }
+            if (released.get() || surfaceCoordinator.surfaceDetaching ||
+                !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+            ) {
+                runCatching { created.release() }
+                return
+            }
+            var configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = !isSoftware)
+            if (!configuredOk && !released.get() && !surfaceCoordinator.surfaceDetaching &&
+                surface.isValid && surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+            ) {
+                runCatching { created.reset() }
+                configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = false)
+            }
+            if (!configuredOk) {
+                runCatching { created.release() }
+                lastFailure = "Failed to configure MediaCodec for ${cfg.codecMime} ${cfg.width}x${cfg.height} (hdr10=${cfg.hdr10}, yuv444=${cfg.yuv444})"
+                continue
+            }
+            if (released.get() || surfaceCoordinator.surfaceDetaching ||
+                !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
+            ) {
+                runCatching { created.release() }
+                return
+            }
+            selected = created
+            selectedSoftware = isSoftware
+            if (isSoftware && !preferSoftwareCodec) {
+                Log.w(TAG, "Hardware decoder unavailable for ${cfg.codecMime} ${cfg.width}x${cfg.height}; using software decoder $codecName")
+            }
+            break
+        }
+
+        val created = selected
+        if (created == null) {
+            val reason = lastFailure
+                ?: "Failed to configure MediaCodec for ${cfg.codecMime} ${cfg.width}x${cfg.height} (hdr10=${cfg.hdr10}, yuv444=${cfg.yuv444})"
             handleCodecFailure(reason)
             notifyFallbackIfAdvanced(cfg, reason)
-            return
-        }
-
-        // Re-check surface validity right before binding Surface to MediaCodec.
-        if (released.get() || surfaceCoordinator.surfaceDetaching ||
-            !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
-        ) {
-            runCatching { created.release() }
-            return
-        }
-
-        var configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = true)
-        if (!configuredOk && !released.get() && !surfaceCoordinator.surfaceDetaching &&
-            surface.isValid && surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
-        ) {
-            try {
-                created.reset()
-            } catch (_: Throwable) {
-                // Ignore reset failure; fallback configure will catch if invalid.
-            }
-            configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = false)
-        }
-
-        if (!configuredOk) {
-            try {
-                created.release()
-            } catch (_: Throwable) {
-                // Ignore cleanup failure.
-            }
-            val reason = "Failed to configure MediaCodec for ${cfg.codecMime} ${cfg.width}x${cfg.height} (hdr10=${cfg.hdr10}, yuv444=${cfg.yuv444})"
-            handleCodecFailure(reason)
-            notifyFallbackIfAdvanced(cfg, reason)
-            return
-        }
-
-        // Final surface detach check right before starting decoder so a dying Surface is never started.
-        if (released.get() || surfaceCoordinator.surfaceDetaching ||
-            !surface.isValid || !surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
-        ) {
-            runCatching { created.release() }
             return
         }
 
@@ -959,6 +1008,12 @@ class VideoDecoderController(
             created.start()
             codec = created
             configuredConfig = cfg
+            preferSoftwareCodec = selectedSoftware
+            configuredAtMs = SystemClock.elapsedRealtime()
+            fedSinceConfigure = 0
+            renderedSinceConfigure = 0
+            stallReported = false
+            drainTicksRemaining = 0
             if (cfg.width != lastReportedWidth || cfg.height != lastReportedHeight) {
                 lastReportedWidth = cfg.width
                 lastReportedHeight = cfg.height
@@ -966,11 +1021,7 @@ class VideoDecoderController(
             }
             requestKeyframeThrottled()
         } catch (t: Throwable) {
-            try {
-                created.release()
-            } catch (_: Throwable) {
-                // Ignore cleanup failure.
-            }
+            runCatching { created.release() }
             val reason = "MediaCodec start failed: ${t.message}"
             handleCodecFailure(reason)
             notifyFallbackIfAdvanced(cfg, reason)
@@ -993,7 +1044,8 @@ class VideoDecoderController(
         enableLowLatencyHints: Boolean,
     ): Boolean {
         return try {
-            val format = MediaFormat.createVideoFormat(cfg.codecMime, cfg.width, cfg.height)
+            val (formatWidth, formatHeight) = alignedVideoSize(mediaCodec, cfg)
+            val format = MediaFormat.createVideoFormat(cfg.codecMime, formatWidth, formatHeight)
             when {
                 cfg.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) -> {
                     if (cfg.sps.isNotEmpty()) {
@@ -1033,7 +1085,6 @@ class VideoDecoderController(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             }
 
@@ -1053,7 +1104,66 @@ class VideoDecoderController(
         requestKeyframeThrottled()
     }
 
+    private fun softwareDecoderName(mime: String): String? {
+        val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull() ?: return null
+        return infos.asSequence()
+            .filter { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                    info.isSoftwareOnly
+            }
+            .sortedByDescending { it.name.contains("android", ignoreCase = true) }
+            .map { it.name }
+            .firstOrNull()
+    }
+
+    /** 将 MediaFormat 宽高对齐到解码器要求的对齐粒度，避免 16 像素宏块未对齐导致黑屏。 */
+    private fun alignedVideoSize(codec: MediaCodec, cfg: VideoDecoderConfig): Pair<Int, Int> {
+        val videoCaps = runCatching {
+            codec.codecInfo.getCapabilitiesForType(cfg.codecMime).videoCapabilities
+        }.getOrNull() ?: return cfg.width to cfg.height
+        val widthAlign = videoCaps.widthAlignment.takeIf { it > 0 } ?: 2
+        val heightAlign = videoCaps.heightAlignment.takeIf { it > 0 } ?: 2
+        val alignedW = ((cfg.width + widthAlign - 1) / widthAlign) * widthAlign
+        val alignedH = ((cfg.height + heightAlign - 1) / heightAlign) * heightAlign
+        val supported = runCatching { videoCaps.isSizeSupported(alignedW, alignedH) }.getOrDefault(false)
+        return if (supported) alignedW to alignedH else cfg.width to cfg.height
+    }
+
+    /** 解码器配置成功后连续 3 秒有输入帧但没有任何输出渲染时，切换到软件解码器，避免厂商硬解静默黑屏。 */
+    private fun checkDecodeStall() {
+        if (released.get() || surfaceCoordinator.surfaceDetaching) return
+        if (codec == null || configuredAtMs == 0L) return
+        if (renderedSinceConfigure > 0 || fedSinceConfigure < 3) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - configuredAtMs < DECODE_STALL_TIMEOUT_MS) return
+        val cfg = desiredConfig ?: return
+        if (!preferSoftwareCodec) {
+            val swName = softwareDecoderName(cfg.codecMime)
+            if (swName != null) {
+                Log.w(TAG, "No frames rendered after $fedSinceConfigure queued inputs; switching to software decoder $swName")
+                preferSoftwareCodec = true
+                stopAndReleaseCodec()
+                recoveryTracker.markWaitingForKeyframe()
+                reconfigureIfReady(forceReconfigure = true)
+                if (codec != null) {
+                    lastKeyframeRequestAtMs = 0L
+                    requestKeyframeThrottled()
+                    return
+                }
+            }
+        }
+        if (!stallReported) {
+            stallReported = true
+            onError?.invoke("视频解码器未输出画面（codec=${configuredConfig?.codecMime ?: cfg.codecMime}, fed=$fedSinceConfigure）")
+        }
+    }
+
     private fun stopAndReleaseCodec() {
+        configuredAtMs = 0L
+        fedSinceConfigure = 0
+        renderedSinceConfigure = 0
+        drainTicksRemaining = 0
         val existing = codec ?: return
         codec = null
         configuredConfig = null
@@ -1147,7 +1257,9 @@ class VideoDecoderController(
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
         private const val MAX_OUTPUT_DRAIN_PER_TICK = 8
         private const val SHORT_DRAIN_DELAY_MS = 4L
+        private const val SHORT_DRAIN_RETRY_DELAY_MS = 12L
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 1_000L
+        private const val DECODE_STALL_TIMEOUT_MS = 3_000L
         private const val FPS_REPORT_INTERVAL_MS = 1_000L
         private const val SURFACE_DETACH_TIMEOUT_MS = 2_000L
         private const val RELEASE_TIMEOUT_MS = 800L
