@@ -1,7 +1,14 @@
 package com.bugyuan64.telekin.ui.session
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,30 +26,38 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bugyuan64.telekin.core.CoreBridge
+import com.bugyuan64.telekin.ui.theme.InkBadge
+import com.bugyuan64.telekin.ui.theme.InkButton
+import com.bugyuan64.telekin.ui.theme.InkButtonStyle
+import com.bugyuan64.telekin.ui.theme.InkCard
+import com.bugyuan64.telekin.ui.theme.InkDivider
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.InkReveal
+import com.bugyuan64.telekin.ui.theme.InkTitle
+import com.bugyuan64.telekin.ui.theme.LucideIcons
+import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
+import com.bugyuan64.telekin.ui.theme.paperDots
 import uniffi.telekin_core.FfiConsentStatus
 import uniffi.telekin_core.FfiQualityTier
 import uniffi.telekin_core.FfiSessionState
@@ -50,6 +65,8 @@ import java.util.Locale
 
 /**
  * 主页面：顶部显示电脑窗口（视频实时画面），点击窗口或按钮进入手机全屏横屏观看。
+ *
+ * 手绘墨线极简风：纸面 + 粗墨线卡片 + 唯一亮蓝强调，保持 RemoteVideoSurface 渲染不变。
  */
 @Composable
 fun MainScreen(
@@ -87,31 +104,36 @@ fun MainScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(tokens.canvas),
+            .background(tokens.canvas)
+            .paperDots(tokens.textPrimary, alpha = if (tokens.isDark) 0.05f else 0.07f),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 8.dp, end = 16.dp, top = 10.dp, bottom = 8.dp),
+                .padding(start = 10.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            IconButton(onClick = {
-                coreBridge.leaveSession()
-                onBackHome()
-            }) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "返回首页", tint = tokens.textPrimary)
-            }
+            InkIconButton(
+                icon = LucideIcons.ArrowLeft,
+                contentDescription = "返回首页",
+                onClick = {
+                    coreBridge.leaveSession()
+                    onBackHome()
+                },
+                bordered = true,
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = hostName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.headlineSmall,
                     color = tokens.textPrimary,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = when {
-                        connected -> "已连接 · 点击下方电脑窗口可全屏横屏观看"
+                        connected -> "已连接 · 点击电脑窗口全屏横屏观看"
                         pendingConsent -> "等待电脑端确认..."
                         connecting -> "正在连接电脑..."
                         else -> "未连接"
@@ -119,125 +141,139 @@ fun MainScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = tokens.textSecondary,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = when {
-                    connected -> tokens.statusOk.copy(alpha = 0.16f)
-                    connecting -> tokens.statusWarn.copy(alpha = 0.16f)
-                    else -> tokens.statusDanger.copy(alpha = 0.16f)
+            InkBadge(
+                text = when {
+                    connected -> "已连接"
+                    connecting -> "连接中"
+                    else -> "已断开"
                 },
-            ) {
-                Text(
-                    text = when {
-                        connected -> "已连接"
-                        connecting -> "连接中"
-                        else -> "已断开"
-                    },
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = when {
-                        connected -> tokens.statusOk
-                        connecting -> tokens.statusWarn
-                        else -> tokens.statusDanger
-                    },
-                )
-            }
+                icon = when {
+                    connected -> LucideIcons.CircleCheck
+                    connecting -> LucideIcons.LoaderCircle
+                    else -> LucideIcons.CircleX
+                },
+                accent = connected,
+            )
         }
 
         // ===== 主页面上方：电脑窗口 =====
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .background(Color.Black)
-                .clickable(enabled = connected) { onEnterFullscreen() },
-        ) {
-            RemoteVideoSurface(coreBridge = coreBridge, modifier = Modifier.fillMaxSize())
-
-            if (!connected) {
+        InkReveal(index = 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .inkSurface(
+                        fill = tokens.mediaStageBg,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.6.dp,
+                        radius = 22.dp,
+                        seed = 4,
+                    )
+                    .padding(6.dp),
+            ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color(0x99141311)),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(Color.Black)
+                        .clickable(enabled = connected) { onEnterFullscreen() },
                 ) {
-                    if (connecting) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(30.dp),
-                                strokeWidth = 3.dp,
-                                color = Color(0xFFFBFAF6),
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Text(
-                                text = when {
-                                    pendingConsent -> "等待电脑端确认..."
-                                    sessionState == FfiSessionState.AUTHENTICATING -> "正在验证设备身份..."
-                                    sessionState == FfiSessionState.NEGOTIATING -> "正在建立视频通道..."
-                                    else -> "正在连接 $hostName ..."
-                                },
-                                color = Color.White,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            if (!sessionDetail.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = sessionDetail.orEmpty(),
-                                    color = Color(0xFFF2EFE8),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.padding(horizontal = 24.dp),
-                                )
-                            }
-                        }
-                    } else if (failed) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(horizontal = 20.dp),
+                    RemoteVideoSurface(coreBridge = coreBridge, modifier = Modifier.fillMaxSize())
+
+                    if (!connected) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xE60A0A0A)),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = "无法显示电脑窗口",
-                                color = Color.White,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = sessionDetail ?: errorMessage ?: "连接已断开，请重试或返回首页。",
-                                color = Color(0xFFF2EFE8),
-                                style = MaterialTheme.typography.bodySmall,
-                                textAlign = TextAlign.Center,
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(onClick = {
-                                    coreBridge.leaveSession()
-                                    onBackHome()
-                                }) { Text("返回首页") }
-                                Button(
-                                    onClick = { coreBridge.retryLastConnection() },
-                                    shape = RoundedCornerShape(10.dp),
-                                ) { Text("重试连接") }
+                            if (connecting) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    HandSpinner()
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Text(
+                                        text = when {
+                                            pendingConsent -> "等待电脑端确认..."
+                                            sessionState == FfiSessionState.AUTHENTICATING -> "正在验证设备身份..."
+                                            sessionState == FfiSessionState.NEGOTIATING -> "正在建立视频通道..."
+                                            else -> "正在连接 $hostName ..."
+                                        },
+                                        color = Color(0xFFFCFBF9),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    if (!sessionDetail.isNullOrBlank()) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = sessionDetail.orEmpty(),
+                                            color = Color(0xFFB8B1A6),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(horizontal = 24.dp),
+                                        )
+                                    }
+                                }
+                            } else if (failed) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.padding(horizontal = 18.dp),
+                                ) {
+                                    InkIcon(
+                                        icon = LucideIcons.TriangleExclamationPoint,
+                                        contentDescription = null,
+                                        tint = tokens.accentPrimary,
+                                        size = 30.dp,
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "无法显示电脑窗口",
+                                        color = Color(0xFFFCFBF9),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = sessionDetail ?: errorMessage ?: "连接已断开，请重试或返回首页。",
+                                        color = Color(0xFFB8B1A6),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        InkButton(
+                                            text = "返回首页",
+                                            onClick = {
+                                                coreBridge.leaveSession()
+                                                onBackHome()
+                                            },
+                                            icon = LucideIcons.ArrowLeft,
+                                            style = InkButtonStyle.Secondary,
+                                            seed = 11,
+                                        )
+                                        InkButton(
+                                            text = "重试连接",
+                                            onClick = { coreBridge.retryLastConnection() },
+                                            icon = LucideIcons.RefreshCw,
+                                            seed = 12,
+                                        )
+                                    }
+                                }
                             }
                         }
+                    } else {
+                        InkBadge(
+                            text = "全屏横屏观看",
+                            icon = LucideIcons.Maximize2,
+                            accent = true,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp),
+                        )
                     }
-                }
-            } else {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(10.dp),
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xCC1C1A17),
-                ) {
-                    Text(
-                        text = "全屏横屏观看",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                    )
                 }
             }
         }
@@ -247,157 +283,255 @@ fun MainScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!errorMessage.isNullOrBlank() && !failed) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = tokens.statusDanger.copy(alpha = 0.12f),
-                    border = BorderStroke(1.dp, tokens.statusDanger.copy(alpha = 0.4f)),
+                InkReveal(index = 1) {
+                    InkCard(
+                        seed = 21,
+                        color = tokens.elevated,
+                        borderWidth = 2.dp,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            InkIcon(
+                                icon = LucideIcons.CircleExclamationPoint,
+                                contentDescription = null,
+                                tint = tokens.accentPrimary,
+                                size = 18.dp,
+                            )
+                            Text(
+                                text = errorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.textPrimary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            InkReveal(index = 1) {
+                InkTitle(
+                    text = "实时状态",
+                    icon = LucideIcons.Activity,
                     modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = errorMessage.orEmpty(),
-                        modifier = Modifier.padding(10.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.statusDanger,
-                    )
-                }
+                )
             }
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = tokens.surface,
-                border = BorderStroke(1.dp, tokens.borderSubtle),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "实时状态",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.textPrimary,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        StatCell("延迟", stats?.rttMs?.let { "${it}ms" } ?: "--", Modifier.weight(1f))
-                        StatCell(
-                            "帧率",
-                            "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)} FPS",
-                            Modifier.weight(1f),
-                        )
-                        StatCell(
-                            "分辨率",
-                            if (videoSize.first > 0) "${videoSize.first}×${videoSize.second}" else "--",
-                            Modifier.weight(1f),
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        StatCell(
-                            "画质",
-                            buildString {
-                                append(qualityTierLabel(streamOpts.qualityTier))
-                                append(" · ")
-                                append("${streamOpts.fps.toInt()}fps")
-                            },
-                            Modifier.weight(1f),
-                        )
-                        StatCell(
-                            "码率",
-                            String.format(Locale.US, "%.1f Mbps", streamOpts.bitrateKbps.toInt() / 1000.0),
-                            Modifier.weight(1f),
-                        )
-                        StatCell(
-                            "码流",
-                            stats?.icePath?.uppercase(Locale.ROOT)?.ifBlank { "--" } ?: "--",
-                            Modifier.weight(1f),
-                        )
+            InkReveal(index = 2) {
+                InkCard(
+                    seed = 32,
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StatCell(
+                                icon = LucideIcons.Activity,
+                                label = "延迟",
+                                value = stats?.rttMs?.let { "${it}ms" } ?: "--",
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatCell(
+                                icon = LucideIcons.Zap,
+                                label = "帧率",
+                                value = "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)} FPS",
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatCell(
+                                icon = LucideIcons.Monitor,
+                                label = "分辨率",
+                                value = if (videoSize.first > 0) "${videoSize.first}×${videoSize.second}" else "--",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StatCell(
+                                icon = LucideIcons.SlidersHorizontal,
+                                label = "画质",
+                                value = buildString {
+                                    append(qualityTierLabel(streamOpts.qualityTier))
+                                    append(" · ")
+                                    append("${streamOpts.fps.toInt()}fps")
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatCell(
+                                icon = LucideIcons.Signal,
+                                label = "码率",
+                                value = String.format(Locale.US, "%.1f Mbps", streamOpts.bitrateKbps.toInt() / 1000.0),
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatCell(
+                                icon = LucideIcons.Network,
+                                label = "码流",
+                                value = stats?.icePath?.uppercase(Locale.ROOT)?.ifBlank { "--" } ?: "--",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
 
-            Button(
-                onClick = onEnterFullscreen,
-                enabled = connected,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.accentPrimary,
-                    contentColor = tokens.accentForeground,
-                ),
-            ) {
-                Icon(Icons.Rounded.Fullscreen, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("手机全屏横屏观看", fontWeight = FontWeight.SemiBold)
+            InkReveal(index = 3) {
+                InkButton(
+                    text = "手机全屏横屏观看",
+                    onClick = onEnterFullscreen,
+                    enabled = connected,
+                    icon = LucideIcons.Maximize2,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp),
+                    seed = 41,
+                )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { coreBridge.retryLastConnection() },
-                    enabled = !connecting,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
+            InkReveal(index = 4) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("重新连接")
-                }
-                OutlinedButton(
-                    onClick = {
-                        coreBridge.leaveSession()
-                        onBackHome()
-                    },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text("断开并返回首页")
+                    InkButton(
+                        text = "重新连接",
+                        onClick = { coreBridge.retryLastConnection() },
+                        enabled = !connecting,
+                        icon = LucideIcons.RefreshCw,
+                        style = InkButtonStyle.Secondary,
+                        modifier = Modifier.weight(1f),
+                        seed = 51,
+                    )
+                    InkButton(
+                        text = "断开并返回",
+                        onClick = {
+                            coreBridge.leaveSession()
+                            onBackHome()
+                        },
+                        icon = LucideIcons.PhoneOff,
+                        style = InkButtonStyle.Secondary,
+                        modifier = Modifier.weight(1f),
+                        seed = 52,
+                    )
                 }
             }
 
-            Text(
-                text = if (connected) {
-                    "提示：点击上方电脑窗口即可进入全屏横屏观看；全屏后可使用触控手势、虚拟鼠标键、PC 键盘，并在控制中心调整画质、编解码、帧率、显示器、传输文件、隐私屏与内置/外部 Agent 操控。"
-                } else if (pendingConsent) {
-                    "扫码绑定后首次连接需要在 Windows 端点击允许本次或始终信任；确认后自动进入主页面。"
-                } else {
-                    "正在建立电脑画面窗口；连接成功后上方将实时显示电脑桌面。"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
+            InkReveal(index = 5) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SquiggleLine(
+                        modifier = Modifier
+                            .fillMaxWidth(0.28f)
+                            .height(6.dp),
+                        color = tokens.accentPrimary,
+                    )
+                    Text(
+                        text = if (connected) {
+                            "提示：点击上方电脑窗口即可进入全屏横屏观看；全屏后可使用触控手势、虚拟鼠标键、PC 键盘，并在控制中心调整画质、编解码、帧率、显示器、传输文件、隐私屏与内置/外部 Agent 操控。"
+                        } else if (pendingConsent) {
+                            "扫码绑定后首次连接需要在 Windows 端点击允许本次或始终信任；确认后自动进入主页面。"
+                        } else {
+                            "正在建立电脑画面窗口；连接成功后上方将实时显示电脑桌面。"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary,
+                    )
+                    InkDivider(color = tokens.textPrimary.copy(alpha = 0.16f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HandSpinner(modifier: Modifier = Modifier) {
+    val tokens = TelekinTheme.tokens
+    val transition = rememberInfiniteTransition(label = "hand-spinner")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "hand-spinner-angle",
+    )
+    Canvas(modifier = modifier.size(34.dp)) {
+        val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+        drawCircle(
+            color = tokens.accentPrimary.copy(alpha = 0.25f),
+            style = stroke,
+        )
+        rotate(degrees = angle) {
+            drawArc(
+                color = tokens.accentPrimary,
+                startAngle = -80f,
+                sweepAngle = 220f,
+                useCenter = false,
+                style = stroke,
             )
         }
     }
 }
 
 @Composable
-private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
+private fun StatCell(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
     val tokens = TelekinTheme.tokens
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
-        color = tokens.elevated,
+    Column(
+        modifier = modifier
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary.copy(alpha = 0.85f),
+                borderWidth = 1.7.dp,
+                radius = 14.dp,
+                seed = label.hashCode(),
+                wobble = 0.7.dp,
+            )
+            .padding(horizontal = 9.dp, vertical = 8.dp),
     ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-            Text(text = label, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            InkIcon(
+                icon = icon,
+                contentDescription = null,
+                tint = tokens.textSecondary,
+                size = 12.dp,
+            )
             Text(
-                text = value,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = tokens.textPrimary,
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
                 maxLines = 1,
             )
         }
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = tokens.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

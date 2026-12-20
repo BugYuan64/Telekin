@@ -1,7 +1,6 @@
 package com.bugyuan64.telekin.ui.session
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -14,23 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CallEnd
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.FullscreenExit
-import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SmartToy
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.UnfoldLess
-import androidx.compose.material.icons.rounded.UnfoldMore
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -39,19 +22,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.bugyuan64.telekin.ui.theme.InkBadge
+import com.bugyuan64.telekin.ui.theme.InkDivider
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
 import uniffi.telekin_core.FfiHostFeatureState
 import uniffi.telekin_core.FfiSessionState
 import uniffi.telekin_core.FfiSessionStats
 
-private val HUD_SURFACE_BG = Color(0xCC1C1A17)
-private val HUD_BORDER = Color(0x3DFBFAF6)
-
-/** 全屏远程会话顶部悬浮 HUD：统计、画质摘要、诊断、抽屉、Agent 面板、键盘与退出。 */
+/** 全屏远程会话顶部悬浮 HUD：纸面墨线胶囊、统计、诊断、抽屉、Agent、键盘与退出。 */
 @Composable
 fun SessionHud(
     hostName: String,
@@ -87,147 +73,133 @@ fun SessionHud(
     }
 
     Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = HUD_SURFACE_BG,
-            border = BorderStroke(1.dp, HUD_BORDER),
-            shadowElevation = 4.dp,
+        Row(
+            modifier = Modifier
+                .inkSurface(
+                    fill = tokens.surface,
+                    borderColor = tokens.textPrimary,
+                    borderWidth = 2.2.dp,
+                    radius = 24.dp,
+                    seed = 6,
+                )
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier
+                    .clickable {
+                        if (minimized) minimized = false else diagnosticsOpen = !diagnosticsOpen
+                    }
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable {
-                            if (minimized) minimized = false else diagnosticsOpen = !diagnosticsOpen
-                        }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(if (agentActive) tokens.statusWarn else healthColor),
-                    )
-                    Text(
-                        text = rttMs?.let { "${it}ms" } ?: "--ms",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                    )
-                    Text(
-                        text = qualitySummary.ifBlank { "${effectiveFps}fps" },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color(0xFFF2EFE8),
-                        maxLines = 1,
-                    )
-                    if (!minimized && iceBadge.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = Color(0xFFFBFAF6).copy(alpha = 0.18f),
-                        ) {
-                            Text(
-                                text = iceBadge,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFFFBFAF6),
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                            )
-                        }
-                    }
-                    if (!minimized) {
-                        Icon(
-                            imageVector = if (diagnosticsOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                            contentDescription = "展开诊断信息",
-                            tint = Color(0xFFA29B90),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                        .size(8.dp)
+                        .background(if (agentActive) tokens.accentPrimary else healthColor, CircleShape),
+                )
+                Text(
+                    text = rttMs?.let { "${it}ms" } ?: "--ms",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.textPrimary,
+                )
+                Text(
+                    text = qualitySummary.ifBlank { "${effectiveFps}fps" },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.textPrimary.copy(alpha = 0.82f),
+                    maxLines = 1,
+                )
+                if (!minimized && iceBadge.isNotEmpty()) {
+                    InkBadge(text = iceBadge, accent = iceBadge == "TURN")
                 }
-
                 if (!minimized) {
-                    HudDivider()
-                    HudActionButton(Icons.Rounded.Tune, "操作与画质抽屉", false) {
-                        diagnosticsOpen = false
-                        onOpenDrawer()
-                    }
-                    HudActionButton(
-                        icon = Icons.Rounded.SmartToy,
-                        contentDescription = "Agent 操控面板",
-                        active = agentActive,
-                        onClick = {
-                            diagnosticsOpen = false
-                            onOpenAgent()
-                        },
-                    )
-                    HudActionButton(Icons.Rounded.Keyboard, "PC 虚拟键盘", keyboardOpen, onClick = onToggleKeyboard)
-                    HudActionButton(Icons.Rounded.Refresh, "请求关键帧", false, onClick = onRequestKeyframe)
-                    HudActionButton(Icons.Rounded.FullscreenExit, "退出全屏", false, onClick = onExitFullscreen)
-                    HudActionButton(
-                        icon = Icons.Rounded.CallEnd,
-                        contentDescription = "断开连接",
-                        active = false,
-                        tintOverride = tokens.statusDanger,
-                        onClick = onDisconnect,
-                    )
-                }
-
-                IconButton(
-                    onClick = {
-                        minimized = !minimized
-                        if (minimized) diagnosticsOpen = false
-                    },
-                    modifier = Modifier.size(30.dp),
-                ) {
-                    Icon(
-                        imageVector = if (minimized) Icons.Rounded.UnfoldMore else Icons.Rounded.UnfoldLess,
-                        contentDescription = if (minimized) "展开工具栏" else "收起工具栏",
-                        tint = Color(0xFFA29B90),
-                        modifier = Modifier.size(16.dp),
+                    InkIcon(
+                        icon = if (diagnosticsOpen) LucideIcons.ChevronUp else LucideIcons.ChevronDown,
+                        contentDescription = "展开诊断信息",
+                        tint = tokens.textSecondary,
+                        size = 16.dp,
                     )
                 }
             }
+
+            if (!minimized) {
+                HudDivider()
+                HudActionButton(LucideIcons.SlidersHorizontal, "操作与画质抽屉", false) {
+                    diagnosticsOpen = false
+                    onOpenDrawer()
+                }
+                HudActionButton(
+                    icon = LucideIcons.Bot,
+                    contentDescription = "Agent 操控面板",
+                    active = agentActive,
+                    onClick = {
+                        diagnosticsOpen = false
+                        onOpenAgent()
+                    },
+                )
+                HudActionButton(LucideIcons.Keyboard, "PC 虚拟键盘", keyboardOpen, onClick = onToggleKeyboard)
+                HudActionButton(LucideIcons.RefreshCw, "请求关键帧", false, onClick = onRequestKeyframe)
+                HudActionButton(LucideIcons.Minimize2, "退出全屏", false, onClick = onExitFullscreen)
+                HudActionButton(
+                    icon = LucideIcons.PhoneOff,
+                    contentDescription = "断开连接",
+                    active = false,
+                    tintOverride = tokens.accentPrimary,
+                    onClick = onDisconnect,
+                )
+            }
+
+            InkIconButton(
+                icon = if (minimized) LucideIcons.ChevronDown else LucideIcons.ChevronUp,
+                contentDescription = if (minimized) "展开工具栏" else "收起工具栏",
+                onClick = {
+                    minimized = !minimized
+                    if (minimized) diagnosticsOpen = false
+                },
+                tint = tokens.textSecondary,
+                size = 32.dp,
+            )
         }
 
         AnimatedVisibility(visible = diagnosticsOpen && !minimized) {
-            Surface(
+            Column(
                 modifier = Modifier
                     .padding(top = 6.dp)
-                    .widthIn(min = 220.dp, max = 360.dp),
-                shape = RoundedCornerShape(12.dp),
-                color = HUD_SURFACE_BG,
-                border = BorderStroke(1.dp, HUD_BORDER),
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    DiagRow("主机", hostName)
-                    DiagRow("分辨率", "${videoSize.first}×${videoSize.second}")
-                    DiagRow("渲染帧率", "${effectiveFps} FPS")
-                    DiagRow("主机采集/编码", "${stats?.captureFps?.toInt() ?: 0} / ${stats?.encodeFps?.toInt() ?: 0} FPS")
-                    DiagRow("码率", "${stats?.bitrateKbps?.toInt() ?: 0} kbps")
-                    DiagRow("编码器", stats?.encoder?.ifBlank { "--" } ?: "--")
-                    DiagRow("ICE 路径", iceBadge.ifBlank { "unknown" })
-                    DiagRow("丢包", "${stats?.packetsLost ?: 0}")
-                    HorizontalDivider(color = Color(0x26FBFAF6))
-                    featureState?.let { feature ->
-                        DiagRow("传输通道", feature.activeTransport.ifBlank { "--" })
-                        DiagRow("隐私屏", feature.privacyScreen.ifBlank { "off" })
-                        feature.capturePixelFormat?.takeIf { it.isNotBlank() }?.let { DiagRow("采集像素", it) }
-                        feature.inputBackend?.takeIf { it.isNotBlank() }?.let { DiagRow("输入后端", it) }
-                        feature.primaryGpu?.takeIf { it.isNotBlank() }?.let { DiagRow("主 GPU", it) }
-                    }
-                    Text(
-                        text = "主机音频 ${if (stats?.audioActive == true) "已开启" else "未采集"}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFA29B90),
+                    .widthIn(min = 220.dp, max = 360.dp)
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.dp,
+                        radius = 18.dp,
+                        seed = 14,
                     )
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                DiagRow("主机", hostName)
+                DiagRow("分辨率", "${videoSize.first}×${videoSize.second}")
+                DiagRow("渲染帧率", "${effectiveFps} FPS")
+                DiagRow("主机采集/编码", "${stats?.captureFps?.toInt() ?: 0} / ${stats?.encodeFps?.toInt() ?: 0} FPS")
+                DiagRow("码率", "${stats?.bitrateKbps?.toInt() ?: 0} kbps")
+                DiagRow("编码器", stats?.encoder?.ifBlank { "--" } ?: "--")
+                DiagRow("ICE 路径", iceBadge.ifBlank { "unknown" })
+                DiagRow("丢包", "${stats?.packetsLost ?: 0}")
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.2f))
+                featureState?.let { feature ->
+                    DiagRow("传输通道", feature.activeTransport.ifBlank { "--" })
+                    DiagRow("隐私屏", feature.privacyScreen.ifBlank { "off" })
+                    feature.capturePixelFormat?.takeIf { it.isNotBlank() }?.let { DiagRow("采集像素", it) }
+                    feature.inputBackend?.takeIf { it.isNotBlank() }?.let { DiagRow("输入后端", it) }
+                    feature.primaryGpu?.takeIf { it.isNotBlank() }?.let { DiagRow("主 GPU", it) }
                 }
+                Text(
+                    text = "主机音频 ${if (stats?.audioActive == true) "已开启" else "未采集"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                )
             }
         }
     }
@@ -235,38 +207,44 @@ fun SessionHud(
 
 @Composable
 private fun HudDivider() {
+    val tokens = TelekinTheme.tokens
     Box(
         modifier = Modifier
-            .size(width = 1.dp, height = 16.dp)
-            .background(Color(0x26FBFAF6)),
+            .size(width = 1.dp, height = 18.dp)
+            .background(tokens.textPrimary.copy(alpha = 0.22f)),
     )
 }
 
 @Composable
 private fun HudActionButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     contentDescription: String,
     active: Boolean,
     tintOverride: Color? = null,
     onClick: () -> Unit,
 ) {
     val tokens = TelekinTheme.tokens
-    IconButton(onClick = onClick, modifier = Modifier.size(32.dp)) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = tintOverride ?: if (active) Color(0xFFFBFAF6) else Color(0xFFA29B90),
-            modifier = Modifier.size(17.dp),
-        )
-    }
+    InkIconButton(
+        icon = icon,
+        contentDescription = contentDescription,
+        onClick = onClick,
+        tint = tintOverride ?: if (active) tokens.accentPrimary else tokens.textSecondary,
+        size = 32.dp,
+    )
 }
 
 @Composable
 private fun DiagRow(label: String, value: String) {
+    val tokens = TelekinTheme.tokens
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = Color(0xFFA29B90))
+        Text(text = label, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
         Spacer(modifier = Modifier.size(12.dp))
-        Text(text = value, style = MaterialTheme.typography.labelSmall, color = Color.White)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = tokens.textPrimary,
+        )
     }
 }
 

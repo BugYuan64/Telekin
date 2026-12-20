@@ -1,35 +1,45 @@
 package com.bugyuan64.telekin.ui.settings
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bugyuan64.telekin.core.CoreBridge
 import com.bugyuan64.telekin.ui.session.QualityControls
+import com.bugyuan64.telekin.ui.theme.InkCard
+import com.bugyuan64.telekin.ui.theme.InkDivider
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkReveal
+import com.bugyuan64.telekin.ui.theme.InkSwitch
+import com.bugyuan64.telekin.ui.theme.InkTitle
+import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
+import com.bugyuan64.telekin.ui.theme.paperDots
 import java.util.Locale
 
 /** 设置页：默认画质/帧率、触控手感、主题、音频与本机设备身份。 */
@@ -47,158 +57,247 @@ fun SettingsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.canvas)
+            .paperDots(tokens.textPrimary, alpha = if (tokens.isDark) 0.05f else 0.07f)
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .padding(horizontal = 18.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(
-            text = "设置",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            color = tokens.textPrimary,
-        )
-
-        SettingsCard(title = "默认画质与帧率") {
-            QualityControls(coreBridge = coreBridge)
-        }
-
-        SettingsCard(title = "外观") {
-            SwitchRow(
-                title = "深色主题",
-                subtitle = "切换深色 / 浅色界面",
-                checked = prefs.darkTheme,
-                onCheckedChange = { coreBridge.prefsStore.darkTheme = it },
+        Column(modifier = Modifier.fillMaxWidth()) {
+            InkTitle(
+                text = "设置",
+                icon = LucideIcons.Settings,
+                modifier = Modifier.fillMaxWidth(),
+                underlineWidthFraction = 0.26f,
             )
-        }
-
-        SettingsCard(title = "触控与输入") {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = tokens.elevated,
-            ) {
-                Text(
-                    text = "触控板模式：单指拖动移动指针 · 轻点左键单击 · 长按左键按住（可拖动） · 右下角常驻按钮为右键 / 中键（滚轮按下）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textSecondary,
-                    modifier = Modifier.padding(10.dp),
-                )
-            }
-            SliderSetting(
-                title = "指针灵敏度",
-                value = prefs.pointerSensitivity,
-                range = 0.25f..3.0f,
-                onChange = { coreBridge.prefsStore.pointerSensitivity = it },
-            )
-            SliderSetting(
-                title = "滚轮速度",
-                value = prefs.wheelSpeed,
-                range = 0.25f..3.0f,
-                onChange = { coreBridge.prefsStore.wheelSpeed = it },
-            )
-            HorizontalDivider(color = tokens.borderSubtle)
-            SwitchRow(
-                title = "自然滚动",
-                subtitle = "反向滚动方向",
-                checked = prefs.naturalScroll,
-                onCheckedChange = { coreBridge.prefsStore.naturalScroll = it },
-            )
-            SwitchRow(
-                title = "自适应指针曲线",
-                subtitle = "慢速精细移动与快速滑动",
-                checked = prefs.adaptivePointerCurve,
-                onCheckedChange = { coreBridge.prefsStore.adaptivePointerCurve = it },
-            )
-            SwitchRow(
-                title = "惯性滚动",
-                subtitle = "双指滑动松手继续滚动",
-                checked = prefs.inertialScroll,
-                onCheckedChange = { coreBridge.prefsStore.inertialScroll = it },
-            )
-            SwitchRow(
-                title = "触觉反馈",
-                subtitle = "点击/长按轻微震动",
-                checked = prefs.hapticFeedback,
-                onCheckedChange = { coreBridge.prefsStore.hapticFeedback = it },
-            )
-            SwitchRow(
-                title = "接收远端声音",
-                subtitle = "48kHz 立体声 Opus 低延迟音频",
-                checked = prefs.audioEnabled,
-                onCheckedChange = { coreBridge.setSessionAudioEnabled(it) },
-            )
-            SwitchRow(
-                title = "语音降噪 / AEC",
-                subtitle = "开启通信模式回声消除与麦克风协同",
-                checked = prefs.voiceAec,
-                onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
-            )
-        }
-
-        SettingsCard(title = "已绑定电脑") {
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "绑定关系仅保存在本机（已绑定 ${bindings.size} 台电脑），服务端不保存任何设备或账号信息。",
-                style = MaterialTheme.typography.bodySmall,
+                text = "画质、触控手感、外观与设备身份都只保存在本机。",
+                style = MaterialTheme.typography.labelSmall,
                 color = tokens.textSecondary,
             )
-            bindings.forEach { binding ->
+        }
+
+        InkReveal(index = 0) {
+            SettingsCard(title = "默认画质与帧率", icon = LucideIcons.SlidersHorizontal) {
+                QualityControls(coreBridge = coreBridge)
+            }
+        }
+
+        InkReveal(index = 1) {
+            SettingsCard(title = "外观", icon = LucideIcons.Palette) {
+                SwitchRow(
+                    title = "深色主题",
+                    subtitle = "墨黑纸面反转，亮蓝强调保持不变",
+                    icon = if (prefs.darkTheme) LucideIcons.Moon else LucideIcons.Sun,
+                    checked = prefs.darkTheme,
+                    onCheckedChange = { coreBridge.prefsStore.darkTheme = it },
+                )
+            }
+        }
+
+        InkReveal(index = 2) {
+            SettingsCard(title = "触控与输入", icon = LucideIcons.Touchpad) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .inkSurface(
+                            fill = tokens.elevated,
+                            borderColor = tokens.textPrimary.copy(alpha = 0.8f),
+                            borderWidth = 1.8.dp,
+                            radius = 14.dp,
+                            seed = 23,
+                            wobble = 0.7.dp,
+                        )
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = binding.hostName, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
-                        Text(text = binding.hostId, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
-                    }
+                    InkIcon(
+                        icon = LucideIcons.Touchpad,
+                        contentDescription = null,
+                        tint = tokens.accentPrimary,
+                        size = 18.dp,
+                    )
                     Text(
-                        text = "指纹 ${binding.hostFingerprint.ifBlank { "--" }}",
+                        text = "触控板模式：单指拖动移动指针 · 轻点左键单击 · 长按左键按住（可拖动） · 右下角常驻按钮为右键 / 中键（滚轮按下）",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+                SliderSetting(
+                    title = "指针灵敏度",
+                    value = prefs.pointerSensitivity,
+                    range = 0.25f..3.0f,
+                    onChange = { coreBridge.prefsStore.pointerSensitivity = it },
+                )
+                SliderSetting(
+                    title = "滚轮速度",
+                    value = prefs.wheelSpeed,
+                    range = 0.25f..3.0f,
+                    onChange = { coreBridge.prefsStore.wheelSpeed = it },
+                )
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
+                SwitchRow(
+                    title = "自然滚动",
+                    subtitle = "反向滚动方向",
+                    icon = LucideIcons.Mouse,
+                    checked = prefs.naturalScroll,
+                    onCheckedChange = { coreBridge.prefsStore.naturalScroll = it },
+                )
+                SwitchRow(
+                    title = "自适应指针曲线",
+                    subtitle = "慢速精细移动与快速滑动",
+                    icon = LucideIcons.Activity,
+                    checked = prefs.adaptivePointerCurve,
+                    onCheckedChange = { coreBridge.prefsStore.adaptivePointerCurve = it },
+                )
+                SwitchRow(
+                    title = "惯性滚动",
+                    subtitle = "双指滑动松手继续滚动",
+                    icon = LucideIcons.ScrollText,
+                    checked = prefs.inertialScroll,
+                    onCheckedChange = { coreBridge.prefsStore.inertialScroll = it },
+                )
+                SwitchRow(
+                    title = "触觉反馈",
+                    subtitle = "点击/长按轻微震动",
+                    icon = LucideIcons.Zap,
+                    checked = prefs.hapticFeedback,
+                    onCheckedChange = { coreBridge.prefsStore.hapticFeedback = it },
+                )
+                SwitchRow(
+                    title = "接收远端声音",
+                    subtitle = "48kHz 立体声 Opus 低延迟音频",
+                    icon = if (prefs.audioEnabled) LucideIcons.Volume2 else LucideIcons.VolumeX,
+                    checked = prefs.audioEnabled,
+                    onCheckedChange = { coreBridge.setSessionAudioEnabled(it) },
+                )
+                SwitchRow(
+                    title = "语音降噪 / AEC",
+                    subtitle = "开启通信模式回声消除与麦克风协同",
+                    icon = if (prefs.voiceAec) LucideIcons.Mic else LucideIcons.MicOff,
+                    checked = prefs.voiceAec,
+                    onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
+                )
+            }
+        }
+
+        InkReveal(index = 3) {
+            SettingsCard(title = "已绑定电脑", icon = LucideIcons.Monitor) {
+                Text(
+                    text = "绑定关系仅保存在本机（已绑定 ${bindings.size} 台电脑），服务端不保存任何设备或账号信息。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.textSecondary,
+                )
+                if (bindings.isNotEmpty()) {
+                    InkDivider(color = tokens.textPrimary.copy(alpha = 0.2f))
+                }
+                bindings.forEach { binding ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        InkIcon(
+                            icon = LucideIcons.Laptop,
+                            contentDescription = null,
+                            tint = tokens.accentPrimary,
+                            size = 19.dp,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = binding.hostName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = binding.hostId,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "指纹 ${binding.hostFingerprint.ifBlank { "--" }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        SettingsCard(title = "本机设备身份") {
-            InfoRow("控制端 ID", identity?.controllerId ?: "--")
-            InfoRow("设备名称", identity?.controllerName ?: "--")
-            InfoRow("公钥指纹", identity?.fingerprint?.ifBlank { "--" } ?: "--")
-            InfoRow("加密存储", if (coreBridge.pairingStore.isEncrypted) "Android Keystore 已启用" else "仅内存（加密存储不可用）")
+        InkReveal(index = 4) {
+            SettingsCard(title = "本机设备身份", icon = LucideIcons.ShieldCheck) {
+                InfoRow("控制端 ID", identity?.controllerId ?: "--")
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.14f))
+                InfoRow("设备名称", identity?.controllerName ?: "--")
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.14f))
+                InfoRow("公钥指纹", identity?.fingerprint?.ifBlank { "--" } ?: "--")
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.14f))
+                InfoRow("加密存储", if (coreBridge.pairingStore.isEncrypted) "Android Keystore 已启用" else "仅内存（加密存储不可用）")
+            }
         }
 
-        SettingsCard(title = "关于") {
-            InfoRow("应用", "Telekin Android")
-            InfoRow("协议版本", "v3（二维码配对 / 设备签名鉴权 / Agent 三方控制权）")
-            Text(
-                text = "Telekin 远程控制安卓端：扫码绑定 Windows 电脑，主页面顶部实时显示电脑窗口，点击即可全屏横屏控制；控制中心保留完整画质/编解码/帧率、显示器、剪贴板/文件、隐私屏/SAS 与内置/外部 Agent 操控面板。",
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.textSecondary,
-            )
+        InkReveal(index = 5) {
+            SettingsCard(title = "关于", icon = LucideIcons.Info) {
+                InfoRow("应用", "Telekin Android")
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.14f))
+                InfoRow("协议版本", "v3（二维码配对 / 设备签名鉴权 / Agent 三方控制权）")
+                InkDivider(color = tokens.textPrimary.copy(alpha = 0.14f))
+                Text(
+                    text = "Telekin 远程控制安卓端：扫码绑定 Windows 电脑，主页面顶部实时显示电脑窗口，点击即可全屏横屏控制；控制中心保留完整画质/编解码/帧率、显示器、剪贴板/文件、隐私屏/SAS 与内置/外部 Agent 操控面板。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.textSecondary,
+                )
+            }
         }
+
+        Spacer(modifier = Modifier.height(8.dp))
     }
 }
 
 @Composable
 private fun SettingsCard(
     title: String,
+    icon: ImageVector,
     content: @Composable () -> Unit,
 ) {
     val tokens = TelekinTheme.tokens
-    Surface(
+    InkCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = tokens.surface,
-        border = BorderStroke(1.dp, tokens.borderSubtle),
+        seed = title.hashCode(),
+        contentPadding = PaddingValues(16.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            InkIcon(
+                icon = icon,
+                contentDescription = null,
+                tint = tokens.accentPrimary,
+                size = 20.dp,
+            )
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 color = tokens.textPrimary,
             )
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             content()
         }
     }
@@ -210,14 +309,36 @@ private fun SwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    icon: ImageVector? = null,
 ) {
     val tokens = TelekinTheme.tokens
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
-            Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (icon != null) {
+            InkIcon(
+                icon = icon,
+                contentDescription = null,
+                tint = if (checked) tokens.accentPrimary else tokens.textSecondary,
+                size = 18.dp,
+            )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textPrimary,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+            )
+        }
+        InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -231,29 +352,53 @@ private fun SliderSetting(
     val tokens = TelekinTheme.tokens
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(text = title, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary, modifier = Modifier.weight(1f))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.textPrimary,
+                modifier = Modifier.weight(1f),
+            )
             Text(
                 text = String.format(Locale.US, "%.2f", value),
                 style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
+                color = tokens.accentPrimary,
             )
         }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = tokens.accentPrimary,
+                activeTrackColor = tokens.accentPrimary,
+                inactiveTrackColor = tokens.textPrimary.copy(alpha = 0.16f),
+                activeTickColor = Color.Transparent,
+                inactiveTickColor = Color.Transparent,
+            ),
+        )
     }
 }
 
 @Composable
 private fun InfoRow(label: String, value: String) {
     val tokens = TelekinTheme.tokens
-    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(text = label, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.textSecondary,
+        )
         Spacer(modifier = Modifier.width(10.dp))
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall,
             color = tokens.textPrimary,
             modifier = Modifier.weight(1f),
-            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            textAlign = TextAlign.End,
         )
     }
 }

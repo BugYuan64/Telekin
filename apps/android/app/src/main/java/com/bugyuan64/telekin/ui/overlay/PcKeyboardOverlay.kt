@@ -1,6 +1,8 @@
 package com.bugyuan64.telekin.ui.overlay
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -17,20 +19,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -43,12 +36,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.bugyuan64.telekin.ui.theme.InkButton
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
 
 private data class VirtualKeySpec(
     val label: String,
@@ -96,7 +94,7 @@ private val FUNCTION_AND_NAV_KEYS = listOf(
 )
 
 /**
- * Compact translucent PC keyboard toolbar + IME text direct-commit bar for Chinese/Unicode typing.
+ * Compact hand-drawn paper PC keyboard toolbar + IME text direct-commit bar for Chinese/Unicode typing.
  * Supports sticky toggleable modifiers (`Ctrl`, `Alt`, `Shift`, `Win`), `F1`–`F12`, navigation
  * arrows, and safe modifier release on dismiss.
  */
@@ -145,132 +143,133 @@ fun PcKeyboardOverlay(
         }
     }
 
-    Surface(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0xE61C1A17),
-        border = BorderStroke(1.dp, Color(0x3DFBFAF6)),
-        shadowElevation = 8.dp,
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .inkSurface(
+                fill = tokens.surface,
+                borderColor = tokens.textPrimary,
+                borderWidth = 2.4.dp,
+                radius = 20.dp,
+                seed = 8,
+            )
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
+        // Row 1: Direct IME / Chinese text input + Send + Close
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = imeText,
+                onValueChange = { imeText = it },
+                placeholder = {
+                    Text(
+                        text = "输入中文或文本直接发送到 Windows...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.textSecondary,
+                    )
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.textPrimary),
+                shape = MaterialTheme.shapes.small,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = tokens.accentPrimary,
+                    unfocusedBorderColor = tokens.textPrimary.copy(alpha = 0.45f),
+                    focusedContainerColor = tokens.surface,
+                    unfocusedContainerColor = tokens.surface,
+                    cursorColor = tokens.accentPrimary,
+                    focusedTextColor = tokens.textPrimary,
+                    unfocusedTextColor = tokens.textPrimary,
+                    focusedPlaceholderColor = tokens.textSecondary,
+                    unfocusedPlaceholderColor = tokens.textSecondary,
+                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { submitImeText() }),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp),
+            )
+            InkButton(
+                text = "发送",
+                onClick = { submitImeText() },
+                enabled = imeText.isNotEmpty(),
+                icon = LucideIcons.CornerDownLeft,
+                seed = 7,
+                modifier = Modifier.height(46.dp),
+            )
+            InkIconButton(
+                icon = LucideIcons.X,
+                contentDescription = "关闭键盘条",
+                onClick = onClose,
+                tint = tokens.textPrimary,
+                size = 40.dp,
+                bordered = true,
+            )
+        }
+
+        // Row 2: Sticky modifiers + primary PC keys
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Row 1: Direct IME / Chinese text input + Send + Close
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = imeText,
-                    onValueChange = { imeText = it },
-                    placeholder = {
-                        Text(
-                            text = "输入中文或文本直接发送到 Windows...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color(0xFFA29B90),
-                        )
-                    },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color.White),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Color(0xFFFBFAF6),
-                        unfocusedBorderColor = Color(0x44FBFAF6),
-                        cursorColor = Color(0xFFFBFAF6),
-                    ),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { submitImeText() }),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp),
+            MODIFIER_KEYS.forEach { mod ->
+                val latched = latchedModifiers[mod.webCode] == true
+                PcKeyCap(
+                    label = mod.label,
+                    highlighted = latched,
+                    onClick = { toggleModifier(mod.webCode) },
                 )
-                Button(
-                    onClick = { submitImeText() },
-                    enabled = imeText.isNotEmpty(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFFBFAF6),
-                        contentColor = Color(0xFF141311),
-                    ),
-                    modifier = Modifier.height(44.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = "发送文本",
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("发送", style = MaterialTheme.typography.labelLarge)
-                }
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "关闭键盘条",
-                        tint = Color(0xFFF2EFE8),
-                    )
-                }
             }
-
-            // Row 2: Sticky modifiers + primary PC keys
-            Row(
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                MODIFIER_KEYS.forEach { mod ->
-                    val latched = latchedModifiers[mod.webCode] == true
-                    PcKeyCap(
-                        label = mod.label,
-                        highlighted = latched,
-                        onClick = { toggleModifier(mod.webCode) },
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(22.dp)
-                        .background(Color(0x33FBFAF6)),
+                    .width(1.5.dp)
+                    .height(22.dp)
+                    .background(tokens.textPrimary.copy(alpha = 0.35f)),
+            )
+            PRIMARY_PC_KEYS.forEach { key ->
+                PcKeyCap(
+                    label = key.label,
+                    highlighted = false,
+                    onClick = { tapPcKey(key.webCode) },
                 )
-                PRIMARY_PC_KEYS.forEach { key ->
-                    PcKeyCap(
-                        label = key.label,
-                        highlighted = false,
-                        onClick = { tapPcKey(key.webCode) },
-                    )
-                }
             }
+        }
 
-            // Row 3: F1-F12 + Home/End/PgUp/PgDn/PrtSc
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FUNCTION_AND_NAV_KEYS.forEach { key ->
-                    PcKeyCap(
-                        label = key.label,
-                        highlighted = false,
-                        compact = true,
-                        onClick = { tapPcKey(key.webCode) },
-                    )
-                }
+        // Row 3: F1-F12 + Home/End/PgUp/PgDn/PrtSc
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FUNCTION_AND_NAV_KEYS.forEach { key ->
+                PcKeyCap(
+                    label = key.label,
+                    highlighted = false,
+                    compact = true,
+                    onClick = { tapPcKey(key.webCode) },
+                )
             }
         }
     }
+}
+
+private fun arrowIconFor(label: String): ImageVector? = when (label) {
+    "←" -> LucideIcons.ArrowLeft
+    "↑" -> LucideIcons.ArrowUp
+    "↓" -> LucideIcons.ArrowDown
+    "→" -> LucideIcons.ArrowRight
+    else -> null
 }
 
 @Composable
@@ -281,29 +280,47 @@ private fun PcKeyCap(
     onClick: () -> Unit,
 ) {
     val tokens = TelekinTheme.tokens
-    Surface(
+    val fill by animateColorAsState(
+        targetValue = if (highlighted) tokens.accentPrimary else tokens.elevated,
+        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+        label = "keycap-fill",
+    )
+    val fg by animateColorAsState(
+        targetValue = if (highlighted) tokens.accentForeground else tokens.textPrimary,
+        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+        label = "keycap-fg",
+    )
+    val arrowIcon = arrowIconFor(label)
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(8.dp),
-        color = if (highlighted) Color(0xFFFBFAF6).copy(alpha = 0.24f) else Color(0xFF26231F),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (highlighted) Color(0xFFFBFAF6) else Color(0x33FBFAF6),
-        ),
-    ) {
-        Box(
-            modifier = Modifier.padding(
+            .inkSurface(
+                fill = fill,
+                borderColor = tokens.textPrimary,
+                borderWidth = if (highlighted) 2.4.dp else 1.8.dp,
+                radius = 9.dp,
+                seed = label.hashCode(),
+                wobble = 0.6.dp,
+            )
+            .clickable(onClick = onClick)
+            .padding(
                 horizontal = if (compact) 9.dp else 11.dp,
                 vertical = if (compact) 6.dp else 8.dp,
             ),
-            contentAlignment = Alignment.Center,
-        ) {
+        contentAlignment = Alignment.Center,
+    ) {
+        if (arrowIcon != null) {
+            InkIcon(
+                icon = arrowIcon,
+                contentDescription = label,
+                tint = fg,
+                size = if (compact) 14.dp else 16.dp,
+            )
+        } else {
             Text(
                 text = label,
                 style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
                 fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
-                color = if (highlighted) Color(0xFFFBFAF6) else Color.White,
+                color = fg,
             )
         }
     }

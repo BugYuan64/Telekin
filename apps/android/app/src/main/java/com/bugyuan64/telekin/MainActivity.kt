@@ -11,25 +11,32 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,6 +49,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -56,7 +72,12 @@ import com.bugyuan64.telekin.ui.pairing.PairingScreen
 import com.bugyuan64.telekin.ui.session.MainScreen
 import com.bugyuan64.telekin.ui.session.SessionScreen
 import com.bugyuan64.telekin.ui.settings.SettingsScreen
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.LucideIcons
+import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
+import com.bugyuan64.telekin.ui.theme.paperDots
 import uniffi.telekin_core.FfiSessionState
 
 private enum class MainTab(val label: String) {
@@ -273,41 +294,10 @@ private fun TelekinRoot(
                     Scaffold(
                         containerColor = tokens.canvas,
                         bottomBar = {
-                            NavigationBar(
-                                containerColor = tokens.surface,
-                                contentColor = tokens.textPrimary,
-                            ) {
-                                NavigationBarItem(
-                                    selected = selectedTab == MainTab.HOME,
-                                    onClick = { selectedTab = MainTab.HOME },
-                                    icon = {
-                                        Icon(Icons.Rounded.Computer, contentDescription = MainTab.HOME.label)
-                                    },
-                                    label = { Text(MainTab.HOME.label) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = tokens.accentPrimary,
-                                        selectedTextColor = tokens.accentPrimary,
-                                        unselectedIconColor = tokens.textSecondary,
-                                        unselectedTextColor = tokens.textSecondary,
-                                        indicatorColor = tokens.accentPrimary.copy(alpha = 0.14f),
-                                    ),
-                                )
-                                NavigationBarItem(
-                                    selected = selectedTab == MainTab.SETTINGS,
-                                    onClick = { selectedTab = MainTab.SETTINGS },
-                                    icon = {
-                                        Icon(Icons.Rounded.Settings, contentDescription = MainTab.SETTINGS.label)
-                                    },
-                                    label = { Text(MainTab.SETTINGS.label) },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = tokens.accentPrimary,
-                                        selectedTextColor = tokens.accentPrimary,
-                                        unselectedIconColor = tokens.textSecondary,
-                                        unselectedTextColor = tokens.textSecondary,
-                                        indicatorColor = tokens.accentPrimary.copy(alpha = 0.14f),
-                                    ),
-                                )
-                            }
+                            InkBottomBar(
+                                selectedTab = selectedTab,
+                                onSelect = { selectedTab = it },
+                            )
                         },
                     ) { innerPadding ->
                         Box(
@@ -332,12 +322,130 @@ private fun TelekinRoot(
 }
 
 @Composable
+private fun InkBottomBar(
+    selectedTab: MainTab,
+    onSelect: (MainTab) -> Unit,
+) {
+    val tokens = TelekinTheme.tokens
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(tokens.surface),
+    ) {
+        SquiggleLine(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(7.dp)
+                .padding(horizontal = 16.dp),
+            color = tokens.textPrimary.copy(alpha = 0.72f),
+            strokeWidth = 1.8.dp,
+            animate = false,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            InkTabItem(
+                label = MainTab.HOME.label,
+                selected = selectedTab == MainTab.HOME,
+                icon = LucideIcons.MonitorSmartphone,
+                onClick = { onSelect(MainTab.HOME) },
+                modifier = Modifier.weight(1f),
+            )
+            InkTabItem(
+                label = MainTab.SETTINGS.label,
+                selected = selectedTab == MainTab.SETTINGS,
+                icon = LucideIcons.Settings,
+                onClick = { onSelect(MainTab.SETTINGS) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InkTabItem(
+    label: String,
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    val tint by animateColorAsState(
+        targetValue = if (selected) tokens.accentPrimary else tokens.textSecondary,
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        label = "tab-tint",
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.06f else 1f,
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        label = "tab-scale",
+    )
+    Column(
+        modifier = modifier
+            .semantics {
+                role = Role.Tab
+                this.selected = selected
+                contentDescription = label
+            }
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        InkIcon(
+            icon = icon,
+            contentDescription = null,
+            tint = tint,
+            size = 24.dp,
+            modifier = Modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = tint,
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        if (selected) {
+            SquiggleLine(
+                modifier = Modifier
+                    .width(30.dp)
+                    .height(5.dp),
+                color = tokens.accentPrimary,
+                strokeWidth = 2.dp,
+            )
+        } else {
+            Spacer(modifier = Modifier.height(5.dp))
+        }
+    }
+}
+
+@Composable
 private fun SplashView() {
     val tokens = TelekinTheme.tokens
+    val transition = rememberInfiniteTransition(label = "splash")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "splash-arc",
+    )
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(tokens.canvas),
+            .background(tokens.canvas)
+            .paperDots(tokens.textPrimary, alpha = if (tokens.isDark) 0.05f else 0.07f),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -346,31 +454,53 @@ private fun SplashView() {
         ) {
             Box(
                 modifier = Modifier
-                    .size(56.dp)
-                    .background(tokens.accentPrimary.copy(alpha = 0.15f), RoundedCornerShape(16.dp)),
+                    .size(84.dp)
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.6.dp,
+                        radius = 34.dp,
+                        seed = 5,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Computer,
+                InkIcon(
+                    icon = LucideIcons.Sparkles,
                     contentDescription = null,
                     tint = tokens.accentPrimary,
-                    modifier = Modifier.size(30.dp),
+                    size = 38.dp,
                 )
             }
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(20.dp))
             Text(
                 text = "Telekin",
-                style = MaterialTheme.typography.headlineMedium,
+                style = MaterialTheme.typography.displayLarge,
                 fontWeight = FontWeight.Bold,
                 color = tokens.textPrimary,
             )
-            Spacer(modifier = Modifier.height(12.dp))
-            CircularProgressIndicator(
-                modifier = Modifier.size(24.dp),
-                strokeWidth = 2.5.dp,
+            Spacer(modifier = Modifier.height(6.dp))
+            SquiggleLine(
+                modifier = Modifier
+                    .width(112.dp)
+                    .height(7.dp),
                 color = tokens.accentPrimary,
+                strokeWidth = 2.2.dp,
             )
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(26.dp))
+            Canvas(modifier = Modifier.size(26.dp)) {
+                val stroke = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                drawCircle(color = tokens.accentPrimary.copy(alpha = 0.2f), style = stroke)
+                rotate(degrees = angle) {
+                    drawArc(
+                        color = tokens.accentPrimary,
+                        startAngle = -80f,
+                        sweepAngle = 210f,
+                        useCenter = false,
+                        style = stroke,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = "正在加载...",
                 style = MaterialTheme.typography.bodyMedium,

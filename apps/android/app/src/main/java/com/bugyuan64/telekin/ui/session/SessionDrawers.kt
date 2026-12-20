@@ -5,10 +5,21 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,33 +36,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Cancel
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.PanTool
-import androidx.compose.material.icons.rounded.Monitor
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.UploadFile
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -61,16 +52,34 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.bugyuan64.telekin.core.CoreBridge
+import com.bugyuan64.telekin.ui.theme.InkBadge
+import com.bugyuan64.telekin.ui.theme.InkButton
+import com.bugyuan64.telekin.ui.theme.InkButtonStyle
+import com.bugyuan64.telekin.ui.theme.InkDivider
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.InkSwitch
+import com.bugyuan64.telekin.ui.theme.LucideIcons
+import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
 import uniffi.telekin_core.FfiAgentStepRecord
 import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiFileTransferSnapshot
@@ -78,6 +87,7 @@ import uniffi.telekin_core.FfiFileTransferStatus
 import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 enum class DrawerTab(val label: String) {
     OPS("操作"),
@@ -86,9 +96,17 @@ enum class DrawerTab(val label: String) {
     AGENT("Agent"),
 }
 
+private fun drawerTabIcon(tab: DrawerTab): ImageVector = when (tab) {
+    DrawerTab.OPS -> LucideIcons.MousePointer2
+    DrawerTab.DISPLAY -> LucideIcons.SlidersHorizontal
+    DrawerTab.CLIPBOARD_FILES -> LucideIcons.Clipboard
+    DrawerTab.AGENT -> LucideIcons.Bot
+}
+
 /**
  * 全屏会话侧边控制抽屉：触控手感 / 完整画质与屏幕控制（含隐私屏、SAS、音频）/
  * 剪贴板与文件传输 / 内置与外部 Agent 操控面板。
+ * 手绘墨线极简风：纸面抽屉 + 粗墨线边 + 亮蓝选中态 + 极简淡入动效。
  */
 @Composable
 fun SessionDrawers(
@@ -115,83 +133,96 @@ fun SessionDrawers(
                 ),
         )
 
-        Surface(
+        Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .fillMaxWidth(0.76f)
+                .fillMaxWidth(0.78f)
                 .widthIn(min = 320.dp, max = 480.dp)
+                .inkSurface(
+                    fill = tokens.surface,
+                    borderColor = tokens.textPrimary,
+                    borderWidth = 2.6.dp,
+                    radius = 24.dp,
+                    seed = 4,
+                )
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = {},
-                ),
-            shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
-            color = tokens.surface,
-            border = BorderStroke(1.dp, tokens.borderSubtle),
-            shadowElevation = 10.dp,
+                )
+                .padding(top = 6.dp),
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "控制中心",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.textPrimary,
-                        )
-                        Text(
-                            text = hostName,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭控制中心", tint = tokens.textSecondary)
-                    }
+            SquiggleLine(
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .width(54.dp)
+                    .height(6.dp),
+                color = tokens.textPrimary.copy(alpha = 0.55f),
+                strokeWidth = 2.2.dp,
+                animate = false,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                InkIcon(
+                    icon = LucideIcons.PanelRight,
+                    contentDescription = null,
+                    tint = tokens.accentPrimary,
+                    size = 20.dp,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "控制中心",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontSize = 22.sp, lineHeight = 26.sp),
+                        color = tokens.textPrimary,
+                    )
+                    Text(
+                        text = hostName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
+                InkIconButton(
+                    icon = LucideIcons.X,
+                    contentDescription = "关闭控制中心",
+                    onClick = onDismiss,
+                    tint = tokens.textPrimary,
+                    bordered = true,
+                    size = 40.dp,
+                )
+            }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(tokens.elevated)
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    DrawerTab.entries.forEach { tab ->
-                        val selected = activeTab == tab
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (selected) tokens.surface else tokens.elevated)
-                                .clickable { activeTab = tab }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = tab.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) tokens.accentPrimary else tokens.textSecondary,
-                                maxLines = 1,
-                            )
-                        }
-                    }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                DrawerTab.entries.forEach { tab ->
+                    DrawerTabItem(
+                        tab = tab,
+                        selected = activeTab == tab,
+                        onClick = { activeTab = tab },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            InkDivider(color = tokens.textPrimary.copy(alpha = 0.28f))
 
-                Spacer(modifier = Modifier.height(8.dp))
-                HorizontalDivider(color = tokens.borderSubtle)
-
+            Crossfade(
+                targetState = activeTab,
+                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+                label = "drawer-tab-content",
+                modifier = Modifier.fillMaxSize(),
+            ) { tab ->
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -199,7 +230,7 @@ fun SessionDrawers(
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    when (activeTab) {
+                    when (tab) {
                         DrawerTab.OPS -> OpsTabContent(
                             coreBridge = coreBridge,
                             floatingMouseVisible = floatingMouseVisible,
@@ -216,31 +247,138 @@ fun SessionDrawers(
 }
 
 @Composable
+private fun DrawerTabItem(
+    tab: DrawerTab,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    val tint by animateColorAsState(
+        targetValue = if (selected) tokens.accentPrimary else tokens.textSecondary,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "drawer-tab-tint",
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.05f else 1f,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "drawer-tab-scale",
+    )
+    Column(
+        modifier = modifier
+            .clickable(role = Role.Tab, onClick = onClick)
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        InkIcon(
+            icon = drawerTabIcon(tab),
+            contentDescription = tab.label,
+            tint = tint,
+            size = 17.dp,
+            modifier = Modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = tab.label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 13.sp),
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = tint,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        if (selected) {
+            SquiggleLine(
+                modifier = Modifier
+                    .width(24.dp)
+                    .height(4.dp),
+                color = tokens.accentPrimary,
+                strokeWidth = 2.dp,
+            )
+        } else {
+            Spacer(modifier = Modifier.height(4.dp))
+        }
+    }
+}
+
+@Composable
+private fun DrawerSectionLabel(
+    icon: ImageVector,
+    text: String,
+) {
+    val tokens = TelekinTheme.tokens
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        InkIcon(
+            icon = icon,
+            contentDescription = null,
+            tint = tokens.accentPrimary,
+            size = 18.dp,
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = tokens.textPrimary,
+        )
+    }
+}
+
+@Composable
+private fun InkHintCard(
+    icon: ImageVector,
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary.copy(alpha = 0.8f),
+                borderWidth = 1.8.dp,
+                radius = 14.dp,
+                seed = text.hashCode(),
+                wobble = 0.7.dp,
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        InkIcon(
+            icon = icon,
+            contentDescription = null,
+            tint = tokens.accentPrimary,
+            size = 16.dp,
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.textSecondary,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
 private fun OpsTabContent(
     coreBridge: CoreBridge,
     floatingMouseVisible: Boolean,
     onToggleFloatingMouse: (Boolean) -> Unit,
 ) {
-    val tokens = TelekinTheme.tokens
     val prefs by coreBridge.prefsStore.state.collectAsState()
 
-    Text(
-        text = "触控板模式",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
+    DrawerSectionLabel(icon = LucideIcons.Touchpad, text = "触控板模式")
+    InkHintCard(
+        icon = LucideIcons.MousePointer2,
+        text = "单指拖动移动指针 · 轻点左键单击 · 长按左键按住（可拖动） · 右下角按钮为右键/中键",
     )
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = tokens.elevated,
-    ) {
-        Text(
-            text = "单指拖动移动指针 · 轻点左键单击 · 长按左键按住（可拖动） · 右下角按钮为右键/中键",
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.textSecondary,
-            modifier = Modifier.padding(10.dp),
-        )
-    }
 
     SliderRow("指针灵敏度", prefs.pointerSensitivity, 0.25f..3.0f) {
         coreBridge.prefsStore.pointerSensitivity = it
@@ -279,17 +417,10 @@ private fun OpsTabContent(
         onCheckedChange = onToggleFloatingMouse,
     )
 
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = tokens.elevated,
-    ) {
-        Text(
-            text = "手势提示：单指拖动移指针 · 轻点左键单击 · 长按左键按住并拖动 · 双指捏合缩放 · 双指滚动 · 三指轻点中键 · 右下角常驻右键/中键按钮",
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.textSecondary,
-            modifier = Modifier.padding(10.dp),
-        )
-    }
+    InkHintCard(
+        icon = LucideIcons.Hand,
+        text = "手势提示：单指拖动移指针 · 轻点左键单击 · 长按左键按住并拖动 · 双指捏合缩放 · 双指滚动 · 三指轻点中键 · 右下角常驻右键/中键按钮",
+    )
 }
 
 @Composable
@@ -302,57 +433,65 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
 
     QualityControls(coreBridge = coreBridge)
 
-    HorizontalDivider(color = tokens.borderSubtle)
+    InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
 
     val monitors = hostInfo?.monitors.orEmpty()
     if (monitors.isNotEmpty()) {
-        Text(
-            text = "显示器切换 (${monitors.size})",
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = tokens.textPrimary,
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        DrawerSectionLabel(icon = LucideIcons.Monitor, text = "显示器切换 (${monitors.size})")
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             monitors.forEach { mon ->
                 val isSelected = streamOpts.monitorIndex == mon.index ||
                     (streamOpts.monitorIndex == null && mon.primary)
-                Surface(
+                val fill by animateColorAsState(
+                    targetValue = if (isSelected) tokens.accentPrimary else tokens.elevated,
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                    label = "monitor-fill",
+                )
+                val contentColor by animateColorAsState(
+                    targetValue = if (isSelected) tokens.accentForeground else tokens.textPrimary,
+                    animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                    label = "monitor-content",
+                )
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { coreBridge.selectMonitor(mon.index) },
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isSelected) tokens.accentPrimary.copy(alpha = 0.14f) else tokens.elevated,
-                    border = BorderStroke(1.dp, if (isSelected) tokens.accentPrimary else tokens.borderSubtle),
+                        .inkSurface(
+                            fill = fill,
+                            borderColor = tokens.textPrimary,
+                            borderWidth = if (isSelected) 2.3.dp else 1.8.dp,
+                            radius = 14.dp,
+                            seed = mon.index.hashCode(),
+                            wobble = 0.7.dp,
+                        )
+                        .clickable(onClick = { coreBridge.selectMonitor(mon.index) })
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Monitor,
-                            contentDescription = null,
-                            tint = if (isSelected) tokens.accentPrimary else tokens.textSecondary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "#${mon.index + 1u} ${mon.name.ifBlank { "显示器" }}${if (mon.primary) " (主屏)" else ""}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = tokens.textPrimary,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${mon.width}×${mon.height}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = tokens.textSecondary,
-                        )
-                    }
+                    InkIcon(
+                        icon = if (isSelected) LucideIcons.CircleCheck else LucideIcons.Monitor,
+                        contentDescription = null,
+                        tint = if (isSelected) tokens.accentForeground else tokens.textSecondary,
+                        size = 17.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "#${mon.index + 1u} ${mon.name.ifBlank { "显示器" }}${if (mon.primary) " (主屏)" else ""}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = contentColor,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${mon.width}×${mon.height}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = contentColor.copy(alpha = 0.78f),
+                    )
                 }
             }
         }
-        HorizontalDivider(color = tokens.borderSubtle)
+        InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
     }
 
     DrawerSwitchRow(
@@ -394,25 +533,23 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        OutlinedButton(
+        InkButton(
+            text = "Ctrl+Alt+Del",
             onClick = { coreBridge.sendSas() },
             enabled = featureState?.sasSupported != false,
-            shape = RoundedCornerShape(10.dp),
+            icon = LucideIcons.ShieldCheck,
+            style = InkButtonStyle.Secondary,
             modifier = Modifier.weight(1f),
-        ) {
-            Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(5.dp))
-            Text("Ctrl+Alt+Del", maxLines = 1)
-        }
-        OutlinedButton(
+            seed = 51,
+        )
+        InkButton(
+            text = "请求关键帧",
             onClick = { coreBridge.requestKeyframe() },
-            shape = RoundedCornerShape(10.dp),
+            icon = LucideIcons.RefreshCw,
+            style = InkButtonStyle.Secondary,
             modifier = Modifier.weight(1f),
-        ) {
-            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(5.dp))
-            Text("请求关键帧", maxLines = 1)
-        }
+            seed = 52,
+        )
     }
 
     val featureDetails = buildList {
@@ -422,18 +559,10 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
         featureState?.primaryGpu?.takeIf { it.isNotBlank() }?.let { add("GPU $it") }
     }
     if (featureDetails.isNotEmpty()) {
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = tokens.elevated,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = "主机管线：" + featureDetails.joinToString(" · "),
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
-                modifier = Modifier.padding(10.dp),
-            )
-        }
+        InkHintCard(
+            icon = LucideIcons.Info,
+            text = "主机管线：" + featureDetails.joinToString(" · "),
+        )
     }
 }
 
@@ -456,51 +585,48 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
         }
     }
 
-    Text(
-        text = "远端剪贴板内容",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = tokens.elevated,
-        border = BorderStroke(1.dp, tokens.borderSubtle),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = remoteClipboard.ifBlank { "尚未收到 Windows 剪贴板文本" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (remoteClipboard.isBlank()) tokens.textSecondary else tokens.textPrimary,
-                maxLines = 5,
-                overflow = TextOverflow.Ellipsis,
+    DrawerSectionLabel(icon = LucideIcons.Clipboard, text = "远端剪贴板内容")
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary,
+                borderWidth = 1.9.dp,
+                radius = 16.dp,
+                seed = 12,
+                wobble = 0.8.dp,
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                OutlinedButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("Telekin", remoteClipboard))
-                        feedbackHint = "已复制到手机剪贴板"
-                    },
-                    enabled = remoteClipboard.isNotEmpty(),
-                    shape = RoundedCornerShape(8.dp),
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("复制到本机")
-                }
-            }
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = remoteClipboard.ifBlank { "尚未收到 Windows 剪贴板文本" },
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (remoteClipboard.isBlank()) tokens.textSecondary else tokens.textPrimary,
+            maxLines = 5,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            InkButton(
+                text = "复制到本机",
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Telekin", remoteClipboard))
+                    feedbackHint = "已复制到手机剪贴板"
+                },
+                enabled = remoteClipboard.isNotEmpty(),
+                icon = LucideIcons.Copy,
+                style = InkButtonStyle.Secondary,
+                seed = 13,
+            )
         }
     }
 
-    OutlinedTextField(
+    InkOutlinedField(
         value = outboundText,
         onValueChange = { outboundText = it },
-        label = { Text("发送文本到 Windows 剪贴板") },
+        label = "发送文本到 Windows 剪贴板",
         minLines = 2,
         maxLines = 4,
         modifier = Modifier.fillMaxWidth(),
@@ -509,20 +635,20 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        OutlinedButton(
+        InkButton(
+            text = "读取本机",
             onClick = {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
                 if (!clipText.isNullOrEmpty()) outboundText = clipText
             },
-            shape = RoundedCornerShape(10.dp),
+            icon = LucideIcons.Clipboard,
+            style = InkButtonStyle.Secondary,
             modifier = Modifier.weight(1f),
-        ) {
-            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(5.dp))
-            Text("读取本机")
-        }
-        Button(
+            seed = 14,
+        )
+        InkButton(
+            text = "发送剪贴板",
             onClick = {
                 if (outboundText.isNotEmpty()) {
                     coreBridge.sendClipboard(outboundText)
@@ -530,49 +656,45 @@ private fun ClipboardFilesTabContent(coreBridge: CoreBridge) {
                 }
             },
             enabled = outboundText.isNotEmpty(),
-            shape = RoundedCornerShape(10.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = tokens.accentPrimary,
-                contentColor = tokens.accentForeground,
-            ),
+            icon = LucideIcons.Send,
             modifier = Modifier.weight(1f),
-        ) {
-            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(5.dp))
-            Text("发送剪贴板")
-        }
+            seed = 15,
+        )
     }
     if (!feedbackHint.isNullOrBlank()) {
-        Text(text = feedbackHint.orEmpty(), style = MaterialTheme.typography.labelSmall, color = tokens.statusOk)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InkIcon(
+                icon = LucideIcons.CircleCheck,
+                contentDescription = null,
+                tint = tokens.accentPrimary,
+                size = 15.dp,
+            )
+            Text(
+                text = feedbackHint.orEmpty(),
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textPrimary,
+            )
+        }
     }
 
-    HorizontalDivider(color = tokens.borderSubtle)
+    InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
 
-    Text(
-        text = "文件传输到 Windows",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
-    Button(
+    DrawerSectionLabel(icon = LucideIcons.FolderOpen, text = "文件传输到 Windows")
+    InkButton(
+        text = "选择本机文件发送",
         onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = tokens.accentPrimary,
-            contentColor = tokens.accentForeground,
-        ),
+        icon = LucideIcons.FileUp,
         modifier = Modifier.fillMaxWidth(),
-    ) {
-        Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(6.dp))
-        Text("选择本机文件发送")
-    }
+        seed = 16,
+    )
 
     if (fileTransfers.isEmpty()) {
-        Text(
+        InkHintCard(
+            icon = LucideIcons.Folder,
             text = "暂无传输任务，发送后的文件将自动保存到 Windows 下载目录。",
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.textSecondary,
         )
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -601,69 +723,96 @@ private fun FileTransferRow(
         transfer.status == FfiFileTransferStatus.TRANSFERRING ||
         transfer.status == FfiFileTransferStatus.PAUSED
 
-    val (statusLabel, statusColor) = when (transfer.status) {
-        FfiFileTransferStatus.OFFERING -> "准备发送" to tokens.accentPrimary
-        FfiFileTransferStatus.TRANSFERRING -> "${(progress * 100).roundToInt()}%" to tokens.accentPrimary
-        FfiFileTransferStatus.PAUSED -> "已暂停" to tokens.statusWarn
-        FfiFileTransferStatus.COMPLETED -> "已完成" to tokens.statusOk
-        FfiFileTransferStatus.SKIPPED -> "已跳过" to tokens.textSecondary
-        FfiFileTransferStatus.CANCELLED -> "已取消" to tokens.textSecondary
-        FfiFileTransferStatus.ERROR -> "失败" to tokens.statusDanger
+    val statusLabel = when (transfer.status) {
+        FfiFileTransferStatus.OFFERING -> "准备发送"
+        FfiFileTransferStatus.TRANSFERRING -> "${(progress * 100).roundToInt()}%"
+        FfiFileTransferStatus.PAUSED -> "已暂停"
+        FfiFileTransferStatus.COMPLETED -> "已完成"
+        FfiFileTransferStatus.SKIPPED -> "已跳过"
+        FfiFileTransferStatus.CANCELLED -> "已取消"
+        FfiFileTransferStatus.ERROR -> "失败"
+    }
+    val statusColor = when (transfer.status) {
+        FfiFileTransferStatus.OFFERING,
+        FfiFileTransferStatus.TRANSFERRING,
+        FfiFileTransferStatus.COMPLETED,
+        -> tokens.accentPrimary
+        FfiFileTransferStatus.ERROR -> tokens.textPrimary
+        else -> tokens.textSecondary
     }
 
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = tokens.elevated,
-        border = BorderStroke(1.dp, tokens.borderSubtle),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary,
+                borderWidth = 1.9.dp,
+                radius = 16.dp,
+                seed = transfer.fileName.hashCode(),
+                wobble = 0.8.dp,
+            )
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = transfer.fileName,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = tokens.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "${formatBytes(transfer.bytesSent)} / ${formatBytes(transfer.fileSize)} · $statusLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusColor,
-                    )
-                }
-                if (canCancel) {
-                    IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.Cancel,
-                            contentDescription = "取消传输",
-                            tint = tokens.statusDanger,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-            if (canCancel) {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp)),
-                    color = tokens.accentPrimary,
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            InkIcon(
+                icon = if (transfer.status == FfiFileTransferStatus.COMPLETED) {
+                    LucideIcons.CircleCheck
+                } else {
+                    LucideIcons.FileText
+                },
+                contentDescription = null,
+                tint = statusColor,
+                size = 18.dp,
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = transfer.fileName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${formatBytes(transfer.bytesSent)} / ${formatBytes(transfer.fileSize)} · $statusLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = statusColor,
                 )
             }
-            if (!transfer.error.isNullOrBlank()) {
+            if (canCancel) {
+                InkIconButton(
+                    icon = LucideIcons.CircleX,
+                    contentDescription = "取消传输",
+                    onClick = onCancel,
+                    tint = tokens.textPrimary,
+                    size = 32.dp,
+                )
+            }
+        }
+        if (canCancel) {
+            InkProgressBar(
+                progress = progress,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (!transfer.error.isNullOrBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                InkIcon(
+                    icon = LucideIcons.CircleExclamationPoint,
+                    contentDescription = null,
+                    tint = tokens.accentPrimary,
+                    size = 14.dp,
+                )
                 Text(
                     text = transfer.error.orEmpty(),
                     style = MaterialTheme.typography.labelSmall,
-                    color = tokens.statusDanger,
+                    color = tokens.textSecondary,
                 )
             }
         }
@@ -698,109 +847,89 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
     val stepLimit = maxStepsDraft.toIntOrNull()
     val canStart = connected && !busy && goal.trim().isNotEmpty() && stepLimit != null && stepLimit in 1..50
 
-    Text(
-        text = "控制权与人工接管",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = tokens.elevated,
-        border = BorderStroke(1.dp, tokens.borderSubtle),
-        modifier = Modifier.fillMaxWidth(),
+    DrawerSectionLabel(icon = LucideIcons.ShieldCheck, text = "控制权与人工接管")
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary,
+                borderWidth = 1.9.dp,
+                radius = 16.dp,
+                seed = 21,
+                wobble = 0.8.dp,
+            )
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = when {
-                        busy -> tokens.statusWarn.copy(alpha = 0.16f)
-                        mode == "human" -> tokens.statusOk.copy(alpha = 0.16f)
-                        else -> tokens.surface
-                    },
-                ) {
-                    Text(
-                        text = agentOwnershipLabel(mode),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = when {
-                            busy -> tokens.statusWarn
-                            mode == "human" -> tokens.statusOk
-                            else -> tokens.textSecondary
-                        },
-                    )
-                }
-                ownership?.let { own ->
-                    Text(
-                        text = "#${own.epoch}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textSecondary,
-                    )
-                }
-            }
-            ownership?.activeActor?.takeIf { it.isNotBlank() }?.let { actor ->
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            InkBadge(
+                text = agentOwnershipLabel(mode),
+                icon = when (mode) {
+                    "builtin_agent", "external_agent" -> LucideIcons.Bot
+                    "human" -> LucideIcons.Hand
+                    else -> LucideIcons.CircleDot
+                },
+                accent = mode == "human" || busy,
+            )
+            ownership?.let { own ->
                 Text(
-                    text = "操控方 · $actor",
+                    text = "#${own.epoch}",
                     style = MaterialTheme.typography.labelSmall,
                     color = tokens.textSecondary,
                 )
             }
-            if (busy) {
-                Button(
-                    onClick = { coreBridge.requestHumanTakeover() },
-                    enabled = connected,
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = tokens.accentPrimary,
-                        contentColor = tokens.accentForeground,
-                    ),
-                ) {
-                    Icon(Icons.Rounded.PanTool, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("立即接管控制权")
-                }
-            }
-            HorizontalDivider(color = tokens.borderSubtle)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = when {
-                        ownership == null -> "正在读取主机控制权"
-                        paused -> "人工接管后，外部 MCP 已暂停"
-                        externalAllowed -> "外部 MCP 已获准申请控制权"
-                        else -> "已禁止外部 MCP 申请控制权"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textSecondary,
-                )
-                OutlinedButton(
-                    onClick = { coreBridge.setExternalAgentAllowed(!externalAllowed) },
-                    enabled = connected && ownership != null,
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text(
-                        when {
-                            paused -> "恢复外部 MCP 权限"
-                            externalAllowed -> "禁止外部 MCP"
-                            else -> "允许外部 MCP"
-                        },
-                    )
-                }
-            }
+        }
+        ownership?.activeActor?.takeIf { it.isNotBlank() }?.let { actor ->
+            Text(
+                text = "操控方 · $actor",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+            )
+        }
+        if (busy) {
+            InkButton(
+                text = "立即接管控制权",
+                onClick = { coreBridge.requestHumanTakeover() },
+                enabled = connected,
+                icon = LucideIcons.Hand,
+                modifier = Modifier.fillMaxWidth(),
+                seed = 22,
+            )
+        }
+        InkDivider(color = tokens.textPrimary.copy(alpha = 0.22f))
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Text(
+                text = when {
+                    ownership == null -> "正在读取主机控制权"
+                    paused -> "人工接管后，外部 MCP 已暂停"
+                    externalAllowed -> "外部 MCP 已获准申请控制权"
+                    else -> "已禁止外部 MCP 申请控制权"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+            )
+            InkButton(
+                text = when {
+                    paused -> "恢复外部 MCP 权限"
+                    externalAllowed -> "禁止外部 MCP"
+                    else -> "允许外部 MCP"
+                },
+                onClick = { coreBridge.setExternalAgentAllowed(!externalAllowed) },
+                enabled = connected && ownership != null,
+                icon = LucideIcons.Bot,
+                style = InkButtonStyle.Secondary,
+                seed = 23,
+            )
         }
     }
 
-    Text(
-        text = "派发内置 Agent 任务",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
-    OutlinedTextField(
+    DrawerSectionLabel(icon = LucideIcons.Sparkles, text = "派发内置 Agent 任务")
+    InkOutlinedField(
         value = goal,
         onValueChange = { goal = it },
-        label = { Text("任务目标") },
-        placeholder = { Text("描述希望 Agent 在远程桌面完成的任务") },
+        label = "任务目标",
+        placeholder = "描述希望 Agent 在远程桌面完成的任务",
         minLines = 3,
         maxLines = 5,
         modifier = Modifier.fillMaxWidth(),
@@ -808,11 +937,12 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
     Text(
         text = "观测模式",
         style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.SemiBold,
         color = tokens.textPrimary,
     )
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         listOf(
             "auto" to "自动选择",
@@ -820,10 +950,10 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
             "ui_tree_only" to "仅控件树",
             "vision_only" to "仅视觉",
         ).forEach { (value, label) ->
-            FilterChip(
+            DrawerChoiceChip(
+                label = label,
                 selected = observeMode == value,
                 onClick = { observeMode = value },
-                label = { Text(label) },
             )
         }
     }
@@ -832,59 +962,79 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        OutlinedTextField(
+        InkOutlinedField(
             value = maxStepsDraft,
             onValueChange = { raw -> maxStepsDraft = raw.filter(Char::isDigit).take(2) },
-            label = { Text("最大步数 1-50") },
+            label = "最大步数 1-50",
             singleLine = true,
             modifier = Modifier.weight(1f),
         )
-        Column(modifier = Modifier.weight(1f)) {
-            Text("试运行（仅观测和规划）", style = MaterialTheme.typography.bodySmall, color = tokens.textPrimary)
-            Switch(checked = dryRun, onCheckedChange = { dryRun = it })
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "试运行\n仅观测和规划",
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.textPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            InkSwitch(checked = dryRun, onCheckedChange = { dryRun = it })
         }
     }
-    TextButton(onClick = { apiOverrideOpen = !apiOverrideOpen }) {
-        Text(if (apiOverrideOpen) "收起 API 设置（可选）" else "展开 API 设置（可选）")
-    }
-    if (apiOverrideOpen) {
-        OutlinedTextField(
-            value = apiBaseUrl,
-            onValueChange = { apiBaseUrl = it },
-            label = { Text("Base URL") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = model,
-            onValueChange = { model = it },
-            label = { Text("Model") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = apiKey,
-            onValueChange = { apiKey = it },
-            label = { Text("API Key（不落盘）") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
+    InkButton(
+        text = if (apiOverrideOpen) "收起 API 设置（可选）" else "展开 API 设置（可选）",
+        onClick = { apiOverrideOpen = !apiOverrideOpen },
+        icon = if (apiOverrideOpen) LucideIcons.ChevronUp else LucideIcons.ChevronDown,
+        style = InkButtonStyle.Ghost,
+        modifier = Modifier.fillMaxWidth(),
+        seed = 24,
+    )
+    AnimatedVisibility(
+        visible = apiOverrideOpen,
+        enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = FastOutSlowInEasing)),
+        exit = fadeOut(tween(140)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing)),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            InkOutlinedField(
+                value = apiBaseUrl,
+                onValueChange = { apiBaseUrl = it },
+                label = "Base URL",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            InkOutlinedField(
+                value = model,
+                onValueChange = { model = it },
+                label = "Model",
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            InkOutlinedField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                label = "API Key（不落盘）",
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
     if (busy) {
-        Text(
+        InkHintCard(
+            icon = LucideIcons.Info,
             text = "人工、内置 Agent 与外部 MCP 同时只能有一方控制桌面。请先接管或等待当前任务结束。",
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.statusWarn,
         )
     }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Button(
+        InkButton(
+            text = "开始任务",
             onClick = {
-                val steps = stepLimit ?: return@Button
+                val steps = stepLimit ?: return@InkButton
                 formHint = null
                 coreBridge.startBuiltinAgent(
                     goal = goal,
@@ -899,34 +1049,45 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
                 formHint = "任务请求已发送到主机"
             },
             enabled = canStart,
-            shape = RoundedCornerShape(10.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = tokens.accentPrimary,
-                contentColor = tokens.accentForeground,
-            ),
+            icon = LucideIcons.Play,
             modifier = Modifier.weight(1f),
-        ) {
-            Text("开始任务")
-        }
+            seed = 25,
+        )
         if (mode == "builtin_agent") {
-            OutlinedButton(
+            InkButton(
+                text = "取消任务",
                 onClick = { coreBridge.cancelBuiltinAgent(ownership?.activeTaskId) },
                 enabled = connected,
-                shape = RoundedCornerShape(10.dp),
+                icon = LucideIcons.CircleStop,
+                style = InkButtonStyle.Secondary,
                 modifier = Modifier.weight(1f),
-            ) {
-                Text("取消任务")
-            }
+                seed = 26,
+            )
         }
     }
     formHint?.let { hint ->
-        Text(text = hint, style = MaterialTheme.typography.labelSmall, color = tokens.statusOk)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InkIcon(
+                icon = LucideIcons.CircleCheck,
+                contentDescription = null,
+                tint = tokens.accentPrimary,
+                size = 15.dp,
+            )
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textPrimary,
+            )
+        }
     }
 
-    HorizontalDivider(color = tokens.borderSubtle)
+    InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
     AgentProgressCard(report = agentTask)
 
-    HorizontalDivider(color = tokens.borderSubtle)
+    InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
     AgentSummaryCard(agentTask = agentTask, recentTasks = recentTasks)
 
     Text(
@@ -939,102 +1100,103 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
 @Composable
 private fun AgentProgressCard(report: FfiAgentTaskReport?) {
     val tokens = TelekinTheme.tokens
-    Text(
-        text = "任务进度",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
+    DrawerSectionLabel(icon = LucideIcons.Bot, text = "任务进度")
     if (report == null) {
-        Text(
+        InkHintCard(
+            icon = LucideIcons.Info,
             text = "暂无 Agent 任务",
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.textSecondary,
         )
         return
     }
     val progress = report.progressPercent.toInt().coerceIn(0, 100)
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = tokens.elevated,
-        border = BorderStroke(1.dp, tokens.borderSubtle),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            AgentBadges(report)
-            if (report.goal.isNotBlank()) {
-                Text(text = report.goal, style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(
-                    text = "${report.currentStep} / ${report.maxSteps}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textSecondary,
-                )
-                Text(
-                    text = "$progress%",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = tokens.accentPrimary,
-                )
-            }
-            LinearProgressIndicator(
-                progress = { progress / 100f },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp)),
-                color = tokens.accentPrimary,
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary,
+                borderWidth = 1.9.dp,
+                radius = 16.dp,
+                seed = 31,
+                wobble = 0.8.dp,
             )
-            if (report.currentPhase.isNotBlank()) {
-                Text(
-                    text = report.currentPhase,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textSecondary,
-                )
-            }
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        AgentBadges(report)
+        if (report.goal.isNotBlank()) {
             Text(
-                text = "控件树 ${report.uiTreeActions} 次 · 视觉 ${report.visionActions} 次",
+                text = report.goal,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.textPrimary,
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                text = "${report.currentStep} / ${report.maxSteps}",
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.textSecondary,
             )
-            val steps = report.steps
-                .sortedWith(compareBy<FfiAgentStepRecord> { it.timestampMs }.thenBy { it.stepIndex })
-                .takeLast(30)
-            if (steps.isNotEmpty()) {
-                HorizontalDivider(color = tokens.borderSubtle)
-                steps.forEach { step ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+            Text(
+                text = "$progress%",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = tokens.accentPrimary,
+            )
+        }
+        InkProgressBar(
+            progress = progress / 100f,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (report.currentPhase.isNotBlank()) {
+            Text(
+                text = report.currentPhase,
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.textSecondary,
+            )
+        }
+        Text(
+            text = "控件树 ${report.uiTreeActions} 次 · 视觉 ${report.visionActions} 次",
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.textSecondary,
+        )
+        val steps = report.steps
+            .sortedWith(compareBy<FfiAgentStepRecord> { it.timestampMs }.thenBy { it.stepIndex })
+            .takeLast(30)
+        if (steps.isNotEmpty()) {
+            InkDivider(color = tokens.textPrimary.copy(alpha = 0.22f))
+            steps.forEach { step ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "${step.stepIndex}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.accentPrimary,
+                        modifier = Modifier.width(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${step.stepIndex}",
+                            text = step.actionSummary.ifBlank { step.actionKind },
                             style = MaterialTheme.typography.labelSmall,
-                            color = tokens.accentPrimary,
-                            modifier = Modifier.width(20.dp),
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.textPrimary,
                         )
-                        Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${agentChannelLabel(step.channel)} · ${agentStepStatusLabel(step.status)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.textSecondary,
+                        )
+                        if (step.detail.isNotBlank()) {
                             Text(
-                                text = step.actionSummary.ifBlank { step.actionKind },
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                color = tokens.textPrimary,
-                            )
-                            Text(
-                                text = "${agentChannelLabel(step.channel)} · ${agentStepStatusLabel(step.status)}",
+                                text = step.detail,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = tokens.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            if (step.detail.isNotBlank()) {
-                                Text(
-                                    text = step.detail,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = tokens.textSecondary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
                         }
                     }
                 }
@@ -1046,12 +1208,7 @@ private fun AgentProgressCard(report: FfiAgentTaskReport?) {
 @Composable
 private fun AgentSummaryCard(agentTask: FfiAgentTaskReport?, recentTasks: List<FfiAgentTaskReport>) {
     val tokens = TelekinTheme.tokens
-    Text(
-        text = "操控总结",
-        style = MaterialTheme.typography.labelLarge,
-        fontWeight = FontWeight.SemiBold,
-        color = tokens.textPrimary,
-    )
+    DrawerSectionLabel(icon = LucideIcons.ScrollText, text = "操控总结")
     val latestFinished = recentTasks.firstOrNull()
     val report = agentTask ?: latestFinished
     val summaryReport = if (report != null && (report.status == "running" || report.status == "idle")) {
@@ -1060,58 +1217,67 @@ private fun AgentSummaryCard(agentTask: FfiAgentTaskReport?, recentTasks: List<F
         report
     }
     if (summaryReport == null) {
-        Text(
+        InkHintCard(
+            icon = LucideIcons.Info,
             text = "任务结束后将在此显示总结。",
-            style = MaterialTheme.typography.labelSmall,
-            color = tokens.textSecondary,
         )
         return
     }
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = tokens.elevated,
-        border = BorderStroke(1.dp, tokens.borderSubtle),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            AgentBadges(summaryReport)
-            Text(
-                text = summaryReport.summary?.takeIf { it.isNotBlank() }
-                    ?: summaryReport.lastError?.takeIf { it.isNotBlank() }
-                    ?: "任务结束后将在此显示总结。",
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.textPrimary,
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary,
+                borderWidth = 1.9.dp,
+                radius = 16.dp,
+                seed = 41,
+                wobble = 0.8.dp,
             )
-        }
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        AgentBadges(summaryReport)
+        Text(
+            text = summaryReport.summary?.takeIf { it.isNotBlank() }
+                ?: summaryReport.lastError?.takeIf { it.isNotBlank() }
+                ?: "任务结束后将在此显示总结。",
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.textPrimary,
+        )
     }
     if (recentTasks.isNotEmpty()) {
         Text(
             text = "近期任务",
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
             color = tokens.textPrimary,
         )
         recentTasks.take(5).forEach { task ->
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = tokens.elevated,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    AgentBadges(task)
-                    Text(
-                        text = task.summary?.takeIf { it.isNotBlank() }
-                            ?: task.lastError?.takeIf { it.isNotBlank() }
-                            ?: task.goal,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textSecondary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary.copy(alpha = 0.8f),
+                        borderWidth = 1.7.dp,
+                        radius = 14.dp,
+                        seed = task.taskId.hashCode(),
+                        wobble = 0.7.dp,
                     )
-                }
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                AgentBadges(task)
+                Text(
+                    text = task.summary?.takeIf { it.isNotBlank() }
+                        ?: task.lastError?.takeIf { it.isNotBlank() }
+                        ?: task.goal,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -1119,37 +1285,22 @@ private fun AgentSummaryCard(agentTask: FfiAgentTaskReport?, recentTasks: List<F
 
 @Composable
 private fun AgentBadges(report: FfiAgentTaskReport) {
-    val tokens = TelekinTheme.tokens
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = tokens.accentPrimary.copy(alpha = 0.14f),
-        ) {
-            Text(
-                text = agentSourceLabel(report.source),
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.accentPrimary,
-            )
-        }
-        val statusColor = when (report.status) {
-            "completed" -> tokens.statusOk
-            "failed" -> tokens.statusDanger
-            "interrupted_by_human" -> tokens.statusWarn
-            "running" -> tokens.accentPrimary
-            else -> tokens.textSecondary
-        }
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = statusColor.copy(alpha = 0.14f),
-        ) {
-            Text(
-                text = agentStatusLabel(report.status),
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = statusColor,
-            )
-        }
+        InkBadge(
+            text = agentSourceLabel(report.source),
+            icon = if (report.source == "builtin_agent") LucideIcons.Bot else LucideIcons.Plug,
+        )
+        InkBadge(
+            text = agentStatusLabel(report.status),
+            icon = when (report.status) {
+                "completed" -> LucideIcons.CircleCheck
+                "failed" -> LucideIcons.CircleX
+                "interrupted_by_human" -> LucideIcons.Hand
+                "running" -> LucideIcons.LoaderCircle
+                else -> LucideIcons.CircleDot
+            },
+            accent = report.status == "running",
+        )
     }
 }
 
@@ -1206,16 +1357,18 @@ private fun DrawerSwitchRow(
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = if (enabled) tokens.textPrimary else tokens.textSecondary,
             )
             Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
         }
-        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+        InkSwitch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
 
@@ -1232,16 +1385,178 @@ private fun SliderRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = tokens.textPrimary,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = String.format(Locale.US, "%.2f", value),
                 style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
+                fontWeight = FontWeight.Bold,
+                color = tokens.accentPrimary,
             )
         }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = tokens.accentPrimary,
+                activeTrackColor = tokens.accentPrimary,
+                inactiveTrackColor = tokens.textPrimary.copy(alpha = 0.16f),
+                activeTickColor = Color.Transparent,
+                inactiveTickColor = Color.Transparent,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun DrawerChoiceChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.95f else 1f,
+        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        label = "drawer-chip-press",
+    )
+    val fill by animateColorAsState(
+        targetValue = if (selected) tokens.accentPrimary else tokens.surface,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "drawer-chip-fill",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) tokens.accentForeground else tokens.textPrimary,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        label = "drawer-chip-content",
+    )
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .inkSurface(
+                fill = fill,
+                borderColor = tokens.textPrimary,
+                borderWidth = if (selected) 2.2.dp else 1.8.dp,
+                radius = 12.dp,
+                seed = label.hashCode(),
+                wobble = 0.65.dp,
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = contentColor,
+            maxLines = 1,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun InkOutlinedField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    placeholder: String? = null,
+    singleLine: Boolean = false,
+    minLines: Int = 1,
+    maxLines: Int = 4,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+) {
+    val tokens = TelekinTheme.tokens
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        placeholder = placeholder?.let { hint ->
+            { Text(hint, color = tokens.textSecondary) }
+        },
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else minLines,
+        maxLines = if (singleLine) 1 else maxLines,
+        visualTransformation = visualTransformation,
+        shape = MaterialTheme.shapes.small,
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = tokens.accentPrimary,
+            unfocusedBorderColor = tokens.textPrimary.copy(alpha = 0.45f),
+            disabledBorderColor = tokens.textPrimary.copy(alpha = 0.18f),
+            focusedLabelColor = tokens.accentPrimary,
+            unfocusedLabelColor = tokens.textSecondary,
+            focusedContainerColor = tokens.surface,
+            unfocusedContainerColor = tokens.surface,
+            disabledContainerColor = tokens.surface,
+            cursorColor = tokens.accentPrimary,
+            focusedTextColor = tokens.textPrimary,
+            unfocusedTextColor = tokens.textPrimary,
+            focusedPlaceholderColor = tokens.textSecondary,
+            unfocusedPlaceholderColor = tokens.textSecondary,
+        ),
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun InkProgressBar(
+    progress: Float,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    Canvas(modifier = modifier.fillMaxWidth().height(8.dp)) {
+        val clamped = progress.coerceIn(0f, 1f)
+        val cy = size.height * 0.5f
+        val amp = 1.1.dp.toPx()
+        val base = Path().apply {
+            moveTo(0f, cy)
+            var x = 0f
+            var i = 0
+            while (x <= size.width) {
+                lineTo(x, cy + sin(i * 1.8f) * amp)
+                x += 10.dp.toPx().coerceAtLeast(2f)
+                i++
+            }
+        }
+        drawPath(
+            path = base,
+            color = tokens.textPrimary.copy(alpha = 0.22f),
+            style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        if (clamped > 0f) {
+            val w = size.width * clamped
+            val filled = Path().apply {
+                moveTo(0f, cy)
+                var x = 0f
+                var i = 0
+                while (x <= w) {
+                    lineTo(x.coerceAtMost(w), cy + sin(i * 1.8f) * amp)
+                    x += 10.dp.toPx().coerceAtLeast(2f)
+                    i++
+                }
+            }
+            drawPath(
+                path = filled,
+                color = tokens.accentPrimary,
+                style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
     }
 }
 
@@ -1251,6 +1566,6 @@ private fun formatBytes(bytes: ULong): String {
         v >= 1024 * 1024 * 1024 -> String.format(Locale.US, "%.2f GB", v / (1024.0 * 1024.0 * 1024.0))
         v >= 1024 * 1024 -> String.format(Locale.US, "%.1f MB", v / (1024.0 * 1024.0))
         v >= 1024 -> String.format(Locale.US, "%.1f KB", v / 1024.0)
-        else -> "$bytes B"
+        else -> "${bytes.toInt()} B"
     }
 }

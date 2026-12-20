@@ -14,6 +14,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -21,12 +22,12 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,21 +38,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.FlashOff
-import androidx.compose.material.icons.rounded.FlashOn
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -68,11 +57,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -81,12 +71,20 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bugyuan64.telekin.core.CoreBridge
 import com.bugyuan64.telekin.data.BoundHostInfo
+import com.bugyuan64.telekin.ui.theme.InkButton
+import com.bugyuan64.telekin.ui.theme.InkCard
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
+import com.bugyuan64.telekin.ui.theme.paperDots
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.LuminanceSource
 import com.google.zxing.PlanarYUVLuminanceSource
@@ -99,14 +97,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.sin
 
-private val ScannerStageBg = Color(0xFF0B0A09)
-private val ScannerScrim = Color(0xA6141311)
-private val ScannerFrameColor = Color(0xFFFBFAF6)
+private val ScannerStageBg = Color(0xFF0C0C0C)
+private val ScannerScrim = Color(0xB30A0A0A)
+private val ScannerFrameColor = Color(0xFFFCFBF9)
 private const val QR_ROI_FRACTION = 0.68f
 
 /**
- * 扫码绑定页：CameraX 取景 + 暖白/墨黑极简遮罩 + 矩形二维码锁定框与扫描动效，
+ * 扫码绑定页：CameraX 取景 + 手绘墨线遮罩 + 矩形二维码锁定框与扫描动效，
  * ZXing 离线识别电脑端二维码；识别后调用 `coreBridge.pairWithQr`，等待 Windows 端确认绑定。
  */
 @Composable
@@ -242,74 +241,90 @@ fun PairingScreen(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(tokens.canvas),
+                .background(tokens.canvas)
+                .paperDots(tokens.textPrimary, alpha = if (tokens.isDark) 0.05f else 0.07f),
         ) {
-            IconButton(
+            InkIconButton(
+                icon = LucideIcons.X,
+                contentDescription = "取消扫码",
                 onClick = onCancel,
+                bordered = true,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .statusBarsPadding()
-                    .padding(12.dp),
-            ) {
-                Icon(Icons.Rounded.Close, contentDescription = "取消扫码", tint = tokens.textPrimary)
-            }
-            Column(
+                    .padding(14.dp),
+            )
+            InkCard(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(28.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .padding(horizontal = 26.dp)
+                    .fillMaxWidth(),
+                seed = 7,
+                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 26.dp),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = tokens.surface,
-                    border = BorderStroke(1.dp, tokens.borderSubtle),
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.QrCodeScanner,
+                        InkIcon(
+                            icon = LucideIcons.Camera,
+                            contentDescription = null,
+                            tint = tokens.accentPrimary,
+                            size = 46.dp,
+                        )
+                        InkIcon(
+                            icon = LucideIcons.Sparkles,
                             contentDescription = null,
                             tint = tokens.textPrimary,
-                            modifier = Modifier.size(40.dp),
+                            size = 18.dp,
                         )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "需要相机权限才能扫描电脑二维码",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = tokens.textPrimary,
-                            textAlign = TextAlign.Center,
+                        InkIcon(
+                            icon = LucideIcons.QrCode,
+                            contentDescription = null,
+                            tint = tokens.textPrimary,
+                            size = 46.dp,
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Telekin 仅使用相机识别电脑端绑定码，不会上传或保存画面。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = tokens.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Button(
-                            onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                            shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.accentPrimary,
-                                contentColor = tokens.accentForeground,
-                            ),
-                        ) { Text("授予相机权限") }
                     }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        text = "需要相机权限",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = tokens.textPrimary,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Telekin 仅使用相机识别电脑端绑定码，不会上传或保存画面。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(modifier = Modifier.height(20.dp))
+                    InkButton(
+                        text = "授予相机权限",
+                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                        icon = LucideIcons.Camera,
+                        modifier = Modifier.fillMaxWidth(),
+                        seed = 8,
+                    )
                 }
             }
         }
         return
     }
 
-    val activeColor = when {
-        busy -> tokens.statusOk
-        errorText != null -> tokens.statusDanger
-        else -> ScannerFrameColor
-    }
+    val activeColor by animateColorAsState(
+        targetValue = when {
+            busy -> tokens.accentPrimary
+            else -> ScannerFrameColor
+        },
+        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        label = "qr-frame-color",
+    )
 
     Box(
         modifier = modifier
@@ -326,37 +341,40 @@ fun PairingScreen(
             showBeam = !busy && errorText == null,
             scanProgress = scanProgress,
             pulseAlpha = pulseAlpha,
+            errorPulse = errorText != null,
         )
 
-        // 顶部暖白/墨黑悬浮栏
-        Surface(
+        // 顶部纸面墨线悬浮栏
+        Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-                .fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
-            color = tokens.surface.copy(alpha = 0.94f),
-            border = BorderStroke(1.dp, tokens.borderSubtle.copy(alpha = 0.72f)),
-            shadowElevation = 10.dp,
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .fillMaxWidth()
+                .inkSurface(
+                    fill = tokens.surface,
+                    borderColor = tokens.textPrimary,
+                    borderWidth = 2.4.dp,
+                    radius = 22.dp,
+                    seed = 12,
+                )
+                .padding(horizontal = 6.dp, vertical = 6.dp),
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                IconButton(onClick = onCancel) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "取消扫码",
-                        tint = tokens.textPrimary,
-                    )
-                }
+                InkIconButton(
+                    icon = LucideIcons.X,
+                    contentDescription = "取消扫码",
+                    onClick = onCancel,
+                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "扫描电脑上的二维码",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.headlineSmall.copy(fontSize = 21.sp, lineHeight = 26.sp),
                         color = tokens.textPrimary,
+                        maxLines = 1,
                     )
                     Text(
                         text = "Telekin 设备绑定",
@@ -365,47 +383,48 @@ fun PairingScreen(
                     )
                 }
                 if (hasFlash) {
-                    IconButton(
+                    InkIconButton(
+                        icon = if (torchOn) LucideIcons.Flashlight else LucideIcons.FlashlightOff,
+                        contentDescription = if (torchOn) "关闭闪光灯" else "打开闪光灯",
                         onClick = {
                             val next = !torchOn
                             torchOn = next
                             runCatching { camera?.cameraControl?.enableTorch(next) }
                         },
-                    ) {
-                        Icon(
-                            imageVector = if (torchOn) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
-                            contentDescription = if (torchOn) "关闭闪光灯" else "打开闪光灯",
-                            tint = if (torchOn) tokens.statusWarn else tokens.textSecondary,
-                        )
-                    }
+                        tint = if (torchOn) tokens.accentPrimary else tokens.textPrimary,
+                        bordered = true,
+                    )
                 } else {
-                    Spacer(modifier = Modifier.size(48.dp))
+                    Spacer(modifier = Modifier.size(46.dp))
                 }
             }
         }
 
         // 识别成功、等待电脑确认时的中央反馈
         if (busy) {
-            Surface(
-                modifier = Modifier.align(Alignment.Center),
-                shape = RoundedCornerShape(20.dp),
-                color = tokens.surface.copy(alpha = 0.96f),
-                border = BorderStroke(1.dp, tokens.statusOk.copy(alpha = 0.45f)),
-                shadowElevation = 12.dp,
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(28.dp),
-                        strokeWidth = 3.dp,
-                        color = tokens.statusOk,
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.6.dp,
+                        radius = 22.dp,
+                        seed = 21,
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(30.dp),
+                        strokeWidth = 2.6.dp,
+                        color = tokens.accentPrimary,
+                        trackColor = tokens.textPrimary.copy(alpha = 0.12f),
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         text = "识别成功",
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.headlineSmall,
                         color = tokens.textPrimary,
                     )
                     Spacer(modifier = Modifier.height(2.dp))
@@ -418,102 +437,101 @@ fun PairingScreen(
             }
         }
 
-        // 底部状态/错误提示卡
-        Surface(
+        // 底部纸面墨线状态/错误提示卡
+        Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 18.dp)
-                .fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
-            color = tokens.surface.copy(alpha = 0.95f),
-            border = BorderStroke(
-                1.dp,
-                if (errorText != null) tokens.statusDanger.copy(alpha = 0.4f) else tokens.borderSubtle,
-            ),
-            shadowElevation = 10.dp,
+                .padding(horizontal = 14.dp, vertical = 18.dp)
+                .fillMaxWidth()
+                .inkSurface(
+                    fill = tokens.surface,
+                    borderColor = tokens.textPrimary,
+                    borderWidth = if (errorText != null) 2.8.dp else 2.4.dp,
+                    radius = 22.dp,
+                    seed = 31,
+                )
+                .padding(horizontal = 18.dp, vertical = 16.dp),
         ) {
-            Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
-                when {
-                    busy -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .background(tokens.statusOk.copy(alpha = 0.9f), CircleShape),
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "已识别电脑端二维码",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.textPrimary,
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "请在电脑弹窗中点击「允许本次」或「始终信任」完成绑定",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.textSecondary,
-                            )
-                        }
-                    }
-
-                    errorText != null -> Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.ErrorOutline,
-                                contentDescription = null,
-                                tint = tokens.statusDanger,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "配对未完成",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.statusDanger,
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
+            when {
+                busy -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    InkIcon(
+                        icon = LucideIcons.CircleCheck,
+                        contentDescription = null,
+                        tint = tokens.accentPrimary,
+                        size = 22.dp,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
                         Text(
-                            text = errorText.orEmpty(),
+                            text = "已识别电脑端二维码",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = tokens.textPrimary,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "请在电脑弹窗中点击「允许本次」或「始终信任」完成绑定",
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.textSecondary,
                         )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(
-                            onClick = {
-                                errorText = null
-                                busy = false
-                                busyFlag.set(false)
-                                handled.set(false)
-                            },
-                            shape = RoundedCornerShape(999.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.accentPrimary,
-                                contentColor = tokens.accentForeground,
-                            ),
-                        ) { Text("重新扫描") }
                     }
+                }
 
-                    else -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(9.dp)
-                                .background(tokens.statusOk.copy(alpha = 0.85f + 0.15f * pulseAlpha), CircleShape),
+                errorText != null -> Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        InkIcon(
+                            icon = LucideIcons.CircleExclamationPoint,
+                            contentDescription = null,
+                            tint = tokens.accentPrimary,
+                            size = 22.dp,
                         )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
-                            Text(
-                                text = "将电脑上的二维码放入取景框内",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = tokens.textPrimary,
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "识别后请在电脑上确认；二维码会自动识别，无需按快门",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.textSecondary,
-                            )
-                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "配对未完成",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = tokens.textPrimary,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = errorText.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.textSecondary,
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    InkButton(
+                        text = "重新扫描",
+                        onClick = {
+                            errorText = null
+                            busy = false
+                            busyFlag.set(false)
+                            handled.set(false)
+                        },
+                        icon = LucideIcons.RefreshCw,
+                        seed = 33,
+                    )
+                }
+
+                else -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    InkIcon(
+                        icon = LucideIcons.ScanLine,
+                        contentDescription = null,
+                        tint = tokens.accentPrimary.copy(alpha = 0.55f + 0.45f * pulseAlpha),
+                        size = 22.dp,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "将电脑上的二维码放入取景框内",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = tokens.textPrimary,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "识别后请在电脑上确认；二维码会自动识别，无需按快门",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.textSecondary,
+                        )
                     }
                 }
             }
@@ -521,13 +539,14 @@ fun PairingScreen(
     }
 }
 
-/** 全屏遮罩 + 矩形二维码锁定框（四角高亮括号、圆角边框、扫描光束与脉冲描边）。 */
+/** 全屏遮罩 + 手绘墨线矩形二维码锁定框（抖动四角括号、墨线圆角边框与亮蓝扫描线）。 */
 @Composable
 private fun QrScannerOverlay(
     activeColor: Color,
     showBeam: Boolean,
     scanProgress: Float,
     pulseAlpha: Float,
+    errorPulse: Boolean,
 ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
         val side = minOf(size.minDimension * QR_ROI_FRACTION, 300.dp.toPx())
@@ -545,52 +564,76 @@ private fun QrScannerOverlay(
         }
         drawPath(scrim, color = ScannerScrim)
 
-        // 取景框细边与呼吸外发光。
-        drawRoundRect(
-            color = activeColor.copy(alpha = 0.16f + 0.16f * pulseAlpha),
-            topLeft = frame.topLeft,
-            size = frame.size,
-            cornerRadius = corner,
-            style = Stroke(width = 6.dp.toPx()),
-        )
-        drawRoundRect(
-            color = ScannerFrameColor.copy(alpha = 0.42f),
-            topLeft = frame.topLeft,
-            size = frame.size,
-            cornerRadius = corner,
-            style = Stroke(width = 1.5.dp.toPx()),
+        // 手绘墨线取景框：轻微抖动 + 粗细变化。
+        val jitter = if (errorPulse) 2.2f else 1.2f
+        val wobble = sin(scanProgress * 6.28318f) * jitter
+        val roughFrame = Path().apply {
+            moveTo(left + radius, top + wobble * 0.6f)
+            quadraticBezierTo(left + side * 0.5f, top - wobble, left + side - radius, top + wobble * 0.4f)
+            quadraticBezierTo(left + side + wobble, top + wobble * 0.3f, left + side + wobble * 0.5f, top + radius)
+            quadraticBezierTo(left + side + wobble, top + side * 0.5f, left + side - wobble * 0.4f, top + side - radius)
+            quadraticBezierTo(left + side + wobble * 0.3f, top + side + wobble * 0.5f, left + side - radius, top + side + wobble * 0.4f)
+            quadraticBezierTo(left + side * 0.5f, top + side + wobble, left + radius, top + side - wobble * 0.3f)
+            quadraticBezierTo(left - wobble, top + side - wobble * 0.3f, left - wobble * 0.4f, top + side - radius)
+            quadraticBezierTo(left - wobble * 0.8f, top + side * 0.5f, left + wobble * 0.4f, top + radius)
+            quadraticBezierTo(left - wobble * 0.2f, top - wobble * 0.4f, left + radius, top + wobble * 0.6f)
+            close()
+        }
+        drawPath(
+            path = roughFrame,
+            color = ScannerFrameColor.copy(alpha = 0.35f),
+            style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
 
-        // 四角矩形锁定括号（沿圆角边缘描弧 + 直边延伸）。
-        val bracket = 24.dp.toPx()
-        val strokeWidth = 4.dp.toPx()
-        val arcSize = Size(radius * 2f, radius * 2f)
-        val bracketStyle = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-        fun segment(start: Offset, end: Offset) {
+        // 四角粗墨线手绘锁定括号（两遍微偏移模拟马克笔笔触）。
+        val bracket = 26.dp.toPx()
+        val pulseWidth = if (errorPulse) 1.2f else (0.35f + 0.65f * pulseAlpha)
+        val strokeWidth = (if (errorPulse) 5.2.dp.toPx() else 4.2.dp.toPx())
+        val bracketStyle = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        fun DrawScope.drawBracket(
+            cornerX: Float,
+            cornerY: Float,
+            dx: Float,
+            dy: Float,
+            seed: Float,
+        ) {
+            val wob = sin(scanProgress * 6.28318f * 2f + seed) * 1.6f
+            val p = Path().apply {
+                moveTo(cornerX + dx * radius, cornerY + wob * 0.5f)
+                quadraticBezierTo(
+                    cornerX + dx * radius * 0.45f,
+                    cornerY + dy * radius * 0.45f,
+                    cornerX + wob * 0.4f,
+                    cornerY + dy * radius,
+                )
+            }
+            drawPath(p, activeColor, style = bracketStyle)
+            drawPath(
+                p,
+                activeColor.copy(alpha = 0.32f * pulseWidth),
+                style = Stroke(width = strokeWidth * 1.85f, cap = StrokeCap.Round),
+            )
             drawLine(
                 color = activeColor,
-                start = start,
-                end = end,
+                start = Offset(cornerX, cornerY + dy * (radius + 4.dp.toPx() * dy)),
+                end = Offset(cornerX + wob * 0.3f, cornerY + dy * (radius + bracket)) + Offset(dx * wob * 0.2f, 0f),
+                strokeWidth = strokeWidth,
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = activeColor,
+                start = Offset(cornerX + dx * (radius + 4.dp.toPx() * dx), cornerY),
+                end = Offset(cornerX + dx * (radius + bracket), cornerY + wob * 0.3f) + Offset(0f, dy * wob * 0.2f),
                 strokeWidth = strokeWidth,
                 cap = StrokeCap.Round,
             )
         }
-        // 左上
-        drawArc(activeColor, 180f, 90f, false, Offset(left, top), arcSize, style = bracketStyle)
-        segment(Offset(left, top + radius), Offset(left, top + radius + bracket))
-        segment(Offset(left + radius, top), Offset(left + radius + bracket, top))
-        // 右上
-        drawArc(activeColor, 270f, 90f, false, Offset(left + side - radius * 2f, top), arcSize, style = bracketStyle)
-        segment(Offset(left + side, top + radius), Offset(left + side, top + radius + bracket))
-        segment(Offset(left + side - radius, top), Offset(left + side - radius - bracket, top))
-        // 右下
-        drawArc(activeColor, 0f, 90f, false, Offset(left + side - radius * 2f, top + side - radius * 2f), arcSize, style = bracketStyle)
-        segment(Offset(left + side, top + side - radius), Offset(left + side, top + side - radius - bracket))
-        segment(Offset(left + side - radius, top + side), Offset(left + side - radius - bracket, top + side))
-        // 左下
-        drawArc(activeColor, 90f, 90f, false, Offset(left, top + side - radius * 2f), arcSize, style = bracketStyle)
-        segment(Offset(left, top + side - radius), Offset(left, top + side - radius - bracket))
-        segment(Offset(left + radius, top + side), Offset(left + radius + bracket, top + side))
+
+        drawBracket(left, top, 1f, 1f, 0f)
+        drawBracket(left + side, top, -1f, 1f, 1.7f)
+        drawBracket(left + side, top + side, -1f, -1f, 3.1f)
+        drawBracket(left, top + side, 1f, -1f, 4.9f)
 
         if (showBeam) {
             val clip = Path().apply {
@@ -599,22 +642,29 @@ private fun QrScannerOverlay(
             clipPath(clip) {
                 val travel = side - 28.dp.toPx()
                 val beamY = top + 14.dp.toPx() + travel * scanProgress
-                val glowHeight = 56.dp.toPx()
+                val beamLeft = left + 12.dp.toPx()
+                val beamRight = left + side - 12.dp.toPx()
+                val sweep = sin(scanProgress * 6.28318f) * 3f
+
+                // 无渐变的浅色扫描带 + 手绘亮蓝墨线。
                 drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, activeColor.copy(alpha = 0.20f)),
-                        startY = beamY - glowHeight,
-                        endY = beamY,
-                    ),
-                    topLeft = Offset(left, beamY - glowHeight),
-                    size = Size(side, glowHeight),
+                    color = Color(0x141E90FF),
+                    topLeft = Offset(left, beamY - 10.dp.toPx()),
+                    size = Size(side, 20.dp.toPx()),
                 )
-                drawLine(
-                    color = activeColor.copy(alpha = 0.95f),
-                    start = Offset(left + 12.dp.toPx(), beamY),
-                    end = Offset(left + side - 12.dp.toPx(), beamY),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round,
+                val beam = Path().apply {
+                    moveTo(beamLeft, beamY + sweep * 0.4f)
+                    quadraticBezierTo(
+                        (beamLeft + beamRight) / 2f,
+                        beamY - 1.8.dp.toPx() + sweep,
+                        beamRight,
+                        beamY - sweep * 0.4f,
+                    )
+                }
+                drawPath(
+                    path = beam,
+                    color = activeColor.copy(alpha = 0.94f),
+                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round),
                 )
             }
         }

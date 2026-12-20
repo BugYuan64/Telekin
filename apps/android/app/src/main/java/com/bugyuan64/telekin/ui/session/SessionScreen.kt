@@ -4,12 +4,24 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,21 +32,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.PanTool
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
@@ -77,7 +78,13 @@ import com.bugyuan64.telekin.input.computeMobileCursorDp
 import com.bugyuan64.telekin.ui.overlay.FloatingMouseOverlay
 import com.bugyuan64.telekin.ui.overlay.PcKeyboardOverlay
 import com.bugyuan64.telekin.ui.overlay.TrackpadMouseButtons
+import com.bugyuan64.telekin.ui.theme.InkButton
+import com.bugyuan64.telekin.ui.theme.InkButtonStyle
+import com.bugyuan64.telekin.ui.theme.InkIcon
+import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
+import com.bugyuan64.telekin.ui.theme.inkSurface
 import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiConsentState
 import uniffi.telekin_core.FfiConsentStatus
@@ -87,11 +94,12 @@ import uniffi.telekin_core.FfiMouseButton
 import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
 
-private val CURSOR_FILL_COLOR = Color(0xFFD8FF2E)
-private val CURSOR_STROKE_COLOR = Color(0xFF111827)
+private val CURSOR_FILL_COLOR = Color(0xFFFCFBF9)
+private val CURSOR_STROKE_COLOR = Color(0xFF0A0A0A)
 
 /**
  * 手机全屏横屏观看页：完整远控手势、键盘、鼠标悬浮键、HUD、控制中心与状态覆盖层。
+ * 手绘墨线极简风：视频舞台保持黑底，悬浮层使用纸面/墨线/唯一亮蓝强调。
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -383,72 +391,98 @@ fun SessionScreen(
             )
         }
 
-        if (sessionState == FfiSessionState.CONNECTED && !errorMessage.isNullOrBlank()) {
-            Surface(
+        AnimatedVisibility(
+            visible = sessionState == FfiSessionState.CONNECTED && !errorMessage.isNullOrBlank(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 54.dp, start = 16.dp, end = 16.dp),
+            enter = fadeIn(tween(180)) + slideInVertically(tween(180, easing = FastOutSlowInEasing)) { -it / 3 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 3 },
+        ) {
+            Row(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 54.dp, start = 16.dp, end = 16.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = Color(0xE61C1A17),
-                border = BorderStroke(1.dp, tokens.statusDanger.copy(alpha = 0.55f)),
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = errorMessage.orEmpty(),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.statusDanger,
-                        modifier = Modifier.weight(1f, fill = false),
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.4.dp,
+                        radius = 16.dp,
+                        seed = 18,
                     )
-                    androidx.compose.material3.IconButton(
-                        onClick = { coreBridge.clearError() },
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "关闭提示",
-                            tint = Color(0xFFF2EFE8),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                InkIcon(
+                    icon = LucideIcons.CircleExclamationPoint,
+                    contentDescription = null,
+                    tint = tokens.accentPrimary,
+                    size = 18.dp,
+                )
+                Text(
+                    text = errorMessage.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textPrimary,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                InkIconButton(
+                    icon = LucideIcons.X,
+                    contentDescription = "关闭提示",
+                    onClick = { coreBridge.clearError() },
+                    tint = tokens.textPrimary,
+                    size = 32.dp,
+                )
             }
         }
 
         val agentMode = ownershipState?.mode
-        if (sessionState == FfiSessionState.CONNECTED &&
-            (agentMode == "builtin_agent" || agentMode == "external_agent")
+        AnimatedVisibility(
+            visible = sessionState == FfiSessionState.CONNECTED &&
+                (agentMode == "builtin_agent" || agentMode == "external_agent"),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp),
+            enter = fadeIn(tween(180)) + slideInVertically(tween(180, easing = FastOutSlowInEasing)) { -it / 3 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(140)) { -it / 3 },
         ) {
             AgentTakeoverBanner(
                 ownership = ownershipState,
                 agentTask = agentTask,
                 onTakeover = { coreBridge.requestHumanTakeover() },
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 64.dp),
             )
         }
 
         if (sessionState == FfiSessionState.CONNECTED && isZoomed) {
-            Surface(
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .padding(top = 8.dp, end = 12.dp)
                     .graphicsLayer { translationY = 54.dp.toPx() }
-                    .clickableReset { touchController.resetViewportTransform() },
-                shape = RoundedCornerShape(999.dp),
-                color = Color(0xCC141311),
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.dp,
+                        radius = 18.dp,
+                        seed = 22,
+                    )
+                    .clickableReset { touchController.resetViewportTransform() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
+                InkIcon(
+                    icon = LucideIcons.RotateCcw,
+                    contentDescription = null,
+                    tint = tokens.accentPrimary,
+                    size = 13.dp,
+                )
                 Text(
                     text = "缩放 ${String.format(Locale.US, "%.1f", zoomState.floatValue)}× · 点击复位",
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.textPrimary,
                 )
             }
         }
@@ -493,20 +527,55 @@ fun SessionScreen(
     if (showDisconnectDialog) {
         AlertDialog(
             onDismissRequest = { showDisconnectDialog = false },
-            title = { Text("断开远程连接") },
-            text = { Text("确定要结束与「$hostName」的远程控制会话吗？") },
+            containerColor = tokens.surface,
+            titleContentColor = tokens.textPrimary,
+            textContentColor = tokens.textSecondary,
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 0.dp,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    InkIcon(
+                        icon = LucideIcons.PhoneOff,
+                        contentDescription = null,
+                        tint = tokens.accentPrimary,
+                        size = 22.dp,
+                    )
+                    Text(
+                        text = "断开远程连接",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = tokens.textPrimary,
+                    )
+                }
+            },
+            text = {
+                Text(
+                    text = "确定要结束与「$hostName」的远程控制会话吗？",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.textSecondary,
+                )
+            },
             confirmButton = {
-                Button(
+                InkButton(
+                    text = "断开连接",
                     onClick = {
                         showDisconnectDialog = false
                         coreBridge.leaveSession()
                         onExitFullscreen()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = tokens.statusDanger),
-                ) { Text("断开连接") }
+                    icon = LucideIcons.PhoneOff,
+                    seed = 71,
+                )
             },
             dismissButton = {
-                TextButton(onClick = { showDisconnectDialog = false }) { Text("继续控制") }
+                InkButton(
+                    text = "继续控制",
+                    onClick = { showDisconnectDialog = false },
+                    style = InkButtonStyle.Secondary,
+                    seed = 72,
+                )
             },
         )
     }
@@ -543,11 +612,39 @@ private fun VirtualCursorArrow(
             path = arrowPath,
             color = CURSOR_STROKE_COLOR,
             style = Stroke(
-                width = (h * 0.085f).coerceIn(1.5f, 3.2f),
+                width = (h * 0.095f).coerceIn(1.8f, 3.4f),
                 cap = StrokeCap.Round,
                 join = StrokeJoin.Round,
             ),
         )
+    }
+}
+
+@Composable
+private fun HandProgressSpinner(modifier: Modifier = Modifier) {
+    val tokens = TelekinTheme.tokens
+    val transition = rememberInfiniteTransition(label = "session-spinner")
+    val angle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "session-spinner-angle",
+    )
+    Canvas(modifier = modifier.size(36.dp)) {
+        val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+        drawCircle(color = tokens.textPrimary.copy(alpha = 0.16f), style = stroke)
+        rotate(degrees = angle) {
+            drawArc(
+                color = tokens.accentPrimary,
+                startAngle = -80f,
+                sweepAngle = 220f,
+                useCenter = false,
+                style = stroke,
+            )
+        }
     }
 }
 
@@ -568,91 +665,95 @@ private fun SessionStateOverlayCard(
             .background(tokens.scrimBackdrop),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
+        Column(
             modifier = Modifier
                 .padding(horizontal = 24.dp)
-                .widthIn(min = 280.dp, max = 420.dp),
-            shape = RoundedCornerShape(18.dp),
-            color = tokens.surface,
-            border = BorderStroke(1.dp, tokens.borderSubtle),
-            shadowElevation = 6.dp,
+                .widthIn(min = 280.dp, max = 420.dp)
+                .inkSurface(
+                    fill = tokens.surface,
+                    borderColor = tokens.textPrimary,
+                    borderWidth = 2.6.dp,
+                    radius = 24.dp,
+                    seed = 44,
+                )
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                val failed = sessionState == FfiSessionState.FAILED ||
-                    sessionState == FfiSessionState.CLOSED ||
-                    sessionState == FfiSessionState.IDLE
-                if (failed) {
-                    Icon(
-                        imageVector = Icons.Rounded.ErrorOutline,
-                        contentDescription = null,
-                        tint = tokens.statusDanger,
-                        modifier = Modifier.size(36.dp),
+            val failed = sessionState == FfiSessionState.FAILED ||
+                sessionState == FfiSessionState.CLOSED ||
+                sessionState == FfiSessionState.IDLE
+            if (failed) {
+                InkIcon(
+                    icon = LucideIcons.TriangleExclamationPoint,
+                    contentDescription = null,
+                    tint = tokens.accentPrimary,
+                    size = 38.dp,
+                )
+                Text(
+                    text = "连接已断开",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = tokens.textPrimary,
+                )
+                Text(
+                    text = detail?.takeIf { it.isNotBlank() }
+                        ?: "与「$hostName」的连接已断开，请重试或返回。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.textSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    InkButton(
+                        text = "返回",
+                        onClick = onBack,
+                        icon = LucideIcons.ArrowLeft,
+                        style = InkButtonStyle.Secondary,
+                        seed = 61,
                     )
-                    Text(
-                        text = "连接已断开",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.textPrimary,
+                    InkButton(
+                        text = "重试连接",
+                        onClick = onRetry,
+                        icon = LucideIcons.RefreshCw,
+                        seed = 62,
                     )
-                    Text(
-                        text = detail?.takeIf { it.isNotBlank() }
-                            ?: "与「$hostName」的连接已断开，请重试或返回。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.textSecondary,
-                        textAlign = TextAlign.Center,
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedButton(onClick = onBack) { Text("返回") }
-                        Button(
-                            onClick = onRetry,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tokens.accentPrimary,
-                                contentColor = tokens.accentForeground,
-                            ),
-                        ) { Text("重试连接") }
-                    }
-                } else {
-                    val pendingConsent = sessionState == FfiSessionState.PENDING_CONSENT ||
-                        consentState?.status == FfiConsentStatus.PENDING
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(32.dp),
-                        strokeWidth = 3.dp,
-                        color = tokens.accentPrimary,
-                    )
-                    Text(
-                        text = when {
-                            pendingConsent -> "等待电脑端确认"
-                            sessionState == FfiSessionState.NEGOTIATING -> "正在协商媒体通道"
-                            sessionState == FfiSessionState.AUTHENTICATING -> "正在验证设备身份"
-                            else -> "正在连接 $hostName"
-                        },
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.textPrimary,
-                    )
-                    Text(
-                        text = if (pendingConsent) {
-                            detail?.takeIf { it.isNotBlank() }
-                                ?: "已在「${consentState?.hostName?.takeIf { it.isNotBlank() } ?: hostName}」弹出确认提示，请等待主机用户允许本次控制。"
-                        } else {
-                            detail?.takeIf { it.isNotBlank() }
-                                ?: "正在建立低延迟加密通道与硬件解码器..."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.textSecondary,
-                        textAlign = TextAlign.Center,
-                    )
-                    OutlinedButton(onClick = onCancel) { Text("取消连接") }
                 }
+            } else {
+                val pendingConsent = sessionState == FfiSessionState.PENDING_CONSENT ||
+                    consentState?.status == FfiConsentStatus.PENDING
+                HandProgressSpinner()
+                Text(
+                    text = when {
+                        pendingConsent -> "等待电脑端确认"
+                        sessionState == FfiSessionState.NEGOTIATING -> "正在协商媒体通道"
+                        sessionState == FfiSessionState.AUTHENTICATING -> "正在验证设备身份"
+                        else -> "正在连接 $hostName"
+                    },
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = tokens.textPrimary,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = if (pendingConsent) {
+                        detail?.takeIf { it.isNotBlank() }
+                            ?: "已在「${consentState?.hostName?.takeIf { it.isNotBlank() } ?: hostName}」弹出确认提示，请等待主机用户允许本次控制。"
+                    } else {
+                        detail?.takeIf { it.isNotBlank() }
+                            ?: "正在建立低延迟加密通道与硬件解码器..."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.textSecondary,
+                    textAlign = TextAlign.Center,
+                )
+                InkButton(
+                    text = "取消连接",
+                    onClick = onCancel,
+                    icon = LucideIcons.X,
+                    style = InkButtonStyle.Secondary,
+                    seed = 63,
+                )
             }
         }
     }
@@ -674,50 +775,50 @@ private fun AgentTakeoverBanner(
     }
     val showProgress = agentTask?.status == "running" && agentTask.source == mode &&
         (ownership.activeTaskId.isNullOrBlank() || agentTask.taskId == ownership.activeTaskId)
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xE61C1A17),
-        border = BorderStroke(1.dp, tokens.statusWarn.copy(alpha = 0.6f)),
-        shadowElevation = 4.dp,
+    Row(
+        modifier = modifier
+            .inkSurface(
+                fill = tokens.surface,
+                borderColor = tokens.textPrimary,
+                borderWidth = 2.3.dp,
+                radius = 20.dp,
+                seed = 33,
+            )
+            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Column {
+        InkIcon(
+            icon = LucideIcons.Bot,
+            contentDescription = null,
+            tint = tokens.accentPrimary,
+            size = 20.dp,
+        )
+        Column(modifier = Modifier.weight(1f, fill = false)) {
+            Text(
+                text = modeLabel,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = tokens.textPrimary,
+            )
+            if (showProgress && agentTask != null) {
+                val pct = agentTask.progressPercent.toInt().coerceIn(0, 100)
+                val phase = agentTask.currentPhase.takeIf { it.isNotBlank() }
                 Text(
-                    text = modeLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = tokens.statusWarn,
+                    text = "$pct%" + (phase?.let { " · $it" } ?: ""),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                    maxLines = 1,
                 )
-                if (showProgress && agentTask != null) {
-                    val pct = agentTask.progressPercent.toInt().coerceIn(0, 100)
-                    val phase = agentTask.currentPhase.takeIf { it.isNotBlank() }
-                    Text(
-                        text = "$pct%" + (phase?.let { " · $it" } ?: ""),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFF2EFE8),
-                        maxLines = 1,
-                    )
-                }
-            }
-            Button(
-                onClick = onTakeover,
-                shape = RoundedCornerShape(999.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = tokens.accentPrimary,
-                    contentColor = tokens.accentForeground,
-                ),
-            ) {
-                Icon(Icons.Rounded.PanTool, contentDescription = null, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.size(4.dp))
-                Text("立即接管控制权", style = MaterialTheme.typography.labelSmall)
             }
         }
+        InkButton(
+            text = "立即接管",
+            onClick = onTakeover,
+            icon = LucideIcons.Hand,
+            seed = 34,
+            modifier = Modifier.height(38.dp),
+        )
     }
 }
 

@@ -13,12 +13,16 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Semantic color tokens for the Android control UI（暖白/墨黑极简主题，与 Windows 端一致）。
+ * Semantic color tokens for the Android control UI.
+ *
+ * 手绘墨线极简风：米白纸面 #FCFBF9、粗墨线 #0A0A0A，唯一强调色亮蓝 #1E90FF
+ * 仅用于关键操作与视觉焦点；扁平无阴影、无渐变、无玻璃效果。
  */
 @Immutable
 data class TelekinTokens(
@@ -40,52 +44,52 @@ data class TelekinTokens(
 )
 
 val DarkTelekinTokens = TelekinTokens(
-    canvas = Color(0xFF141311),
-    surface = Color(0xFF1C1A17),
-    elevated = Color(0xFF26231F),
-    textPrimary = Color(0xFFF2EFE8),
-    textSecondary = Color(0xFFA29B90),
-    borderSubtle = Color(0xFF322E29),
-    accentPrimary = Color(0xFFF2EFE8),
-    statusOk = Color(0xFF4CD38A),
-    statusWarn = Color(0xFFF0B63A),
-    statusDanger = Color(0xFFF07A73),
-    accentForeground = Color(0xFF141311),
-    mediaStageBg = Color(0xFF0A0908),
-    shadowTint = Color(0x66000000),
-    scrimBackdrop = Color(0xA6141311),
+    canvas = Color(0xFF0A0A0A),
+    surface = Color(0xFF0F0E0D),
+    elevated = Color(0xFF1A1816),
+    textPrimary = Color(0xFFFCFBF9),
+    textSecondary = Color(0xFFB8B1A6),
+    borderSubtle = Color(0xFFFCFBF9),
+    accentPrimary = Color(0xFF1E90FF),
+    statusOk = Color(0xFF1E90FF),
+    statusWarn = Color(0xFFFCFBF9),
+    statusDanger = Color(0xFFFCFBF9),
+    accentForeground = Color(0xFF0A0A0A),
+    mediaStageBg = Color(0xFF050505),
+    shadowTint = Color(0x00000000),
+    scrimBackdrop = Color(0xCC000000),
     isDark = true,
 )
 
 val LightTelekinTokens = TelekinTokens(
-    canvas = Color(0xFFF2EFE8),
-    surface = Color(0xFFFBFAF6),
-    elevated = Color(0xFFF5F2EB),
-    textPrimary = Color(0xFF141311),
-    textSecondary = Color(0xFF827C72),
-    borderSubtle = Color(0xFFE5E0D6),
-    accentPrimary = Color(0xFF141311),
-    statusOk = Color(0xFF2FBF71),
-    statusWarn = Color(0xFFE5A00D),
-    statusDanger = Color(0xFFD54B45),
-    accentForeground = Color(0xFFFBFAF6),
-    mediaStageBg = Color(0xFF0B0A09),
-    shadowTint = Color(0x262A2316),
-    scrimBackdrop = Color(0x99141311),
+    canvas = Color(0xFFFCFBF9),
+    surface = Color(0xFFFCFBF9),
+    elevated = Color(0xFFF4F1EA),
+    textPrimary = Color(0xFF0A0A0A),
+    textSecondary = Color(0xFF6B655C),
+    borderSubtle = Color(0xFF0A0A0A),
+    accentPrimary = Color(0xFF1E90FF),
+    statusOk = Color(0xFF1E90FF),
+    statusWarn = Color(0xFF0A0A0A),
+    statusDanger = Color(0xFF0A0A0A),
+    accentForeground = Color(0xFF0A0A0A),
+    mediaStageBg = Color(0xFF0C0C0C),
+    shadowTint = Color(0x00000000),
+    scrimBackdrop = Color(0xB30A0A0A),
     isDark = false,
 )
 
 val DarkColorScheme = darkColorScheme(
     primary = DarkTelekinTokens.accentPrimary,
     onPrimary = DarkTelekinTokens.accentForeground,
-    primaryContainer = Color(0xFF322E29),
-    onPrimaryContainer = Color(0xFFF2EFE8),
-    secondary = DarkTelekinTokens.statusOk,
-    onSecondary = Color(0xFF0A2A18),
+    primaryContainer = Color(0xFF1A1816),
+    onPrimaryContainer = Color(0xFFFCFBF9),
+    secondary = DarkTelekinTokens.textPrimary,
+    onSecondary = Color(0xFF0A0A0A),
     secondaryContainer = DarkTelekinTokens.elevated,
     onSecondaryContainer = DarkTelekinTokens.textPrimary,
-    tertiary = DarkTelekinTokens.statusWarn,
-    onTertiary = Color(0xFF2A1C00),
+    tertiary = DarkTelekinTokens.accentPrimary,
+    onTertiary = Color(0xFF0A0A0A),
     background = DarkTelekinTokens.canvas,
     onBackground = DarkTelekinTokens.textPrimary,
     surface = DarkTelekinTokens.surface,
@@ -96,27 +100,27 @@ val DarkColorScheme = darkColorScheme(
     surfaceContainerLow = DarkTelekinTokens.surface,
     surfaceContainer = DarkTelekinTokens.surface,
     surfaceContainerHigh = DarkTelekinTokens.elevated,
-    surfaceContainerHighest = Color(0xFF322E29),
+    surfaceContainerHighest = DarkTelekinTokens.elevated,
     outline = DarkTelekinTokens.borderSubtle,
     outlineVariant = DarkTelekinTokens.borderSubtle,
-    error = DarkTelekinTokens.statusDanger,
-    onError = Color(0xFF2A0606),
-    errorContainer = Color(0xFF451A1A),
-    onErrorContainer = Color(0xFFFEE2E2),
+    error = DarkTelekinTokens.textPrimary,
+    onError = Color(0xFF0A0A0A),
+    errorContainer = Color(0xFF1A1816),
+    onErrorContainer = Color(0xFFFCFBF9),
     scrim = DarkTelekinTokens.scrimBackdrop,
 )
 
 val LightColorScheme = lightColorScheme(
     primary = LightTelekinTokens.accentPrimary,
     onPrimary = LightTelekinTokens.accentForeground,
-    primaryContainer = Color(0xFFE9E4DA),
-    onPrimaryContainer = Color(0xFF141311),
-    secondary = LightTelekinTokens.statusOk,
-    onSecondary = Color(0xFFFBFAF6),
+    primaryContainer = Color(0xFFE8F3FF),
+    onPrimaryContainer = Color(0xFF0A0A0A),
+    secondary = LightTelekinTokens.textPrimary,
+    onSecondary = LightTelekinTokens.surface,
     secondaryContainer = LightTelekinTokens.elevated,
     onSecondaryContainer = LightTelekinTokens.textPrimary,
-    tertiary = LightTelekinTokens.statusWarn,
-    onTertiary = Color(0xFFFBFAF6),
+    tertiary = LightTelekinTokens.accentPrimary,
+    onTertiary = Color(0xFF0A0A0A),
     background = LightTelekinTokens.canvas,
     onBackground = LightTelekinTokens.textPrimary,
     surface = LightTelekinTokens.surface,
@@ -127,60 +131,88 @@ val LightColorScheme = lightColorScheme(
     surfaceContainerLow = LightTelekinTokens.canvas,
     surfaceContainer = LightTelekinTokens.surface,
     surfaceContainerHigh = LightTelekinTokens.elevated,
-    surfaceContainerHighest = Color(0xFFE9E4DA),
+    surfaceContainerHighest = LightTelekinTokens.elevated,
     outline = LightTelekinTokens.borderSubtle,
     outlineVariant = LightTelekinTokens.borderSubtle,
-    error = LightTelekinTokens.statusDanger,
-    onError = Color(0xFFFBFAF6),
-    errorContainer = Color(0xFFFBE3E1),
-    onErrorContainer = Color(0xFF7F1D1D),
+    error = LightTelekinTokens.textPrimary,
+    onError = LightTelekinTokens.surface,
+    errorContainer = Color(0xFFF4F1EA),
+    onErrorContainer = Color(0xFF0A0A0A),
     scrim = LightTelekinTokens.scrimBackdrop,
 )
 
+private val HandTitleFamily = FontFamily.Cursive
+
 val TelekinTypography = Typography(
+    displayLarge = TextStyle(
+        fontFamily = HandTitleFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 40.sp,
+        lineHeight = 46.sp,
+        letterSpacing = 0.sp,
+    ),
     headlineMedium = TextStyle(
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 24.sp,
-        lineHeight = 32.sp,
-        letterSpacing = (-0.2).sp,
+        fontFamily = HandTitleFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 30.sp,
+        lineHeight = 36.sp,
+        letterSpacing = 0.sp,
+    ),
+    headlineSmall = TextStyle(
+        fontFamily = HandTitleFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 25.sp,
+        lineHeight = 31.sp,
+        letterSpacing = 0.sp,
     ),
     titleLarge = TextStyle(
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 19.sp,
+        fontWeight = FontWeight.Bold,
+        fontSize = 20.sp,
         lineHeight = 26.sp,
+        letterSpacing = 0.sp,
     ),
     titleMedium = TextStyle(
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 15.sp,
+        fontWeight = FontWeight.Bold,
+        fontSize = 16.sp,
         lineHeight = 22.sp,
     ),
     bodyLarge = TextStyle(
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
-        lineHeight = 22.sp,
+        lineHeight = 23.sp,
     ),
     bodyMedium = TextStyle(
         fontWeight = FontWeight.Normal,
-        fontSize = 13.sp,
-        lineHeight = 19.sp,
+        fontSize = 13.5.sp,
+        lineHeight = 20.sp,
+    ),
+    bodySmall = TextStyle(
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 18.sp,
     ),
     labelLarge = TextStyle(
-        fontWeight = FontWeight.Medium,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 19.sp,
+    ),
+    labelMedium = TextStyle(
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 12.5.sp,
+        lineHeight = 17.sp,
     ),
     labelSmall = TextStyle(
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
-        lineHeight = 14.sp,
+        lineHeight = 15.sp,
     ),
 )
 
 val TelekinShapes = Shapes(
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(12.dp),
-    large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    small = RoundedCornerShape(topStart = 10.dp, topEnd = 6.dp, bottomEnd = 11.dp, bottomStart = 7.dp),
+    medium = RoundedCornerShape(topStart = 16.dp, topEnd = 10.dp, bottomEnd = 18.dp, bottomStart = 12.dp),
+    large = RoundedCornerShape(topStart = 22.dp, topEnd = 14.dp, bottomEnd = 24.dp, bottomStart = 16.dp),
+    extraLarge = RoundedCornerShape(topStart = 28.dp, topEnd = 18.dp, bottomEnd = 30.dp, bottomStart = 20.dp),
 )
 
 val LocalTelekinTokens = staticCompositionLocalOf { LightTelekinTokens }

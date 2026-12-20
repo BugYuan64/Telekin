@@ -1,6 +1,6 @@
 [package]
 name = "telekin-windows-host"
-version = "0.12.1"
+version = "0.12.2"
 description = "Telekin Windows 被控端（二维码配对 + 极简状态壳）"
 authors = ["BugYuan64"]
 edition = "2024"
