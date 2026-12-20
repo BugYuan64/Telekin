@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -224,8 +225,12 @@ private fun TelekinRoot(
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var suppressHardwareKeys by rememberSaveable { mutableStateOf(false) }
 
+    // 主动断开后保留当前绑定并停留在主页面（显示已断开与重试），只有返回首页/离开会话才清除绑定。
     val sessionRoute = activeBinding != null && (
-        CoreBridge.isSessionActive(sessionState) || sessionState == FfiSessionState.FAILED
+        CoreBridge.isSessionActive(sessionState) ||
+            sessionState == FfiSessionState.FAILED ||
+            sessionState == FfiSessionState.CLOSED ||
+            sessionState == FfiSessionState.IDLE
         )
     val inFullscreen = sessionRoute && fullscreenSession && sessionState == FfiSessionState.CONNECTED
 
@@ -330,7 +335,8 @@ private fun InkBottomBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(tokens.surface),
+            .background(tokens.surface)
+            .navigationBarsPadding(),
     ) {
         SquiggleLine(
             modifier = Modifier

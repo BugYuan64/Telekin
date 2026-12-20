@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.Message
 import android.os.Process
 import android.os.SystemClock
@@ -436,7 +437,9 @@ private data class AttachSurfaceRequest(
 private data class DetachSurfaceRequest(
     val targetSurface: Surface?,
     val targetSurfaceId: Int?,
-    val latch: CountDownLatch,
+    val latch: CountDownLatch?,
+    val releaseSurface: Boolean = true,
+    val onDetached: (() -> Unit)? = null,
 )
 
 /**
@@ -467,10 +470,12 @@ class VideoDecoderController(
         handleWorkerMessage(msg)
         true
     }
+    private val mainHandler: Handler = Handler(Looper.getMainLooper())
 
     // Worker-thread-only state below.
     private var activeSurface: Surface? = null
     private var activeSurfaceId: Int? = null
+    private var pendingAttachRequest: AttachSurfaceRequest? = null
     private var desiredConfig: VideoDecoderConfig? = null
     private var configuredConfig: VideoDecoderConfig? = null
     private var codec: MediaCodec? = null
@@ -503,38 +508,41 @@ class VideoDecoderController(
     }
 
     /**
-     * Detaches the output [Surface] synchronously (bounded wait) so Android's `surfaceDestroyed`
-     * callback never tears down a surface still bound to [MediaCodec].
+     * Detaches the output [Surface] asynchronously (non-blocking for the UI thread).
+     *
+     * The decoder worker stops/releases any [MediaCodec] bound to [surface], optionally releases
+     * the [Surface] wrapper, then posts [onDetached] back to the main thread (used by TextureView
+     * to release its SurfaceTexture only after the codec has fully detached).
      *
      * When [surface] is non-null, only tears down the codec if [surface] matches the currently
      * bound surface (preventing a stale `surfaceDestroyed` or `onDispose` callback from detaching
      * a newly attached surface during rapid rotation). Passing `null` unconditionally detaches.
      */
-    fun detachSurface(surface: Surface? = null) {
-        if (released.get()) return
+    fun detachSurface(
+        surface: Surface? = null,
+        releaseSurface: Boolean = true,
+        onDetached: (() -> Unit)? = null,
+    ) {
+        if (released.get()) {
+            if (releaseSurface && surface != null) runCatching { surface.release() }
+            onDetached?.invoke()
+            return
+        }
         val targetId = surface?.let { System.identityHashCode(it) }
-        val latch = CountDownLatch(1)
         surfaceCoordinator.onDetachRequested(targetId)
         workerHandler.removeMessages(MSG_DRAIN)
-        val req = DetachSurfaceRequest(targetSurface = surface, targetSurfaceId = targetId, latch = latch)
+        val req = DetachSurfaceRequest(
+            targetSurface = surface,
+            targetSurfaceId = targetId,
+            latch = null,
+            releaseSurface = releaseSurface,
+            onDetached = onDetached,
+        )
         val msg = workerHandler.obtainMessage(MSG_DETACH_SURFACE, req)
-        if (workerHandler.sendMessageAtFrontOfQueue(msg)) {
-            try {
-                val completed = latch.await(SURFACE_DETACH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                if (!completed) {
-                    surfaceCoordinator.onDetachTimedOut(targetId)
-                    Log.e(
-                        TAG,
-                        "detachSurface timed out after ${SURFACE_DETACH_TIMEOUT_MS}ms; " +
-                            "invalidated surfaceId=$targetId so worker aborts any pending configure/render",
-                    )
-                }
-            } catch (_: InterruptedException) {
-                surfaceCoordinator.onDetachTimedOut(targetId)
-                Thread.currentThread().interrupt()
-            }
-        } else {
+        if (!workerHandler.sendMessageAtFrontOfQueue(msg)) {
             surfaceCoordinator.onDetachDispatchFailed()
+            if (releaseSurface && surface != null) runCatching { surface.release() }
+            onDetached?.invoke()
         }
     }
 
@@ -600,18 +608,8 @@ class VideoDecoderController(
         when (msg.what) {
             MSG_ATTACH_SURFACE -> {
                 val req = msg.obj as? AttachSurfaceRequest ?: return
-                if (!surfaceCoordinator.canCommitAttach(req.surfaceId, req.attachGeneration) ||
-                    !req.surface.isValid
-                ) {
-                    return
-                }
-                if (activeSurface !== req.surface) {
-                    activeSurface = req.surface
-                    activeSurfaceId = req.surfaceId
-                    surfaceCoordinator.markAttached(req.surfaceId)
-                    reconfigureIfReady(forceReconfigure = true)
-                    scheduleImmediateDrain()
-                }
+                pendingAttachRequest = null
+                tryCommitAttach(req)
             }
 
             MSG_DETACH_SURFACE -> {
@@ -629,6 +627,18 @@ class VideoDecoderController(
                 } finally {
                     surfaceCoordinator.onWorkerFinishDetach(released.get())
                     req?.latch?.countDown()
+                }
+                req?.let { detachReq ->
+                    if (detachReq.releaseSurface) {
+                        detachReq.targetSurface?.let { runCatching { it.release() } }
+                    }
+                    detachReq.onDetached?.let { cb -> mainHandler.post { runCatching { cb() } } }
+                }
+                // A new Surface may have arrived while the previous detach was still pending.
+                val pending = pendingAttachRequest
+                pendingAttachRequest = null
+                if (!released.get() && pending != null && !surfaceCoordinator.surfaceDetaching) {
+                    tryCommitAttach(pending)
                 }
                 if (!released.get() && !surfaceCoordinator.surfaceDetaching && activeSurface != null && !auQueue.isEmpty) {
                     scheduleImmediateDrain()
@@ -667,10 +677,30 @@ class VideoDecoderController(
             MSG_RELEASE -> {
                 activeSurface = null
                 activeSurfaceId = null
+                pendingAttachRequest = null
                 desiredConfig = null
                 stopAndReleaseCodec()
                 (msg.obj as? CountDownLatch)?.countDown()
             }
+        }
+    }
+
+    private fun tryCommitAttach(req: AttachSurfaceRequest) {
+        if (released.get()) return
+        if (!surfaceCoordinator.canCommitAttach(req.surfaceId, req.attachGeneration) ||
+            !req.surface.isValid
+        ) {
+            if (req.surface.isValid && surfaceCoordinator.desiredSurfaceIdentity() == req.surfaceId) {
+                pendingAttachRequest = req
+            }
+            return
+        }
+        if (activeSurface !== req.surface) {
+            activeSurface = req.surface
+            activeSurfaceId = req.surfaceId
+            surfaceCoordinator.markAttached(req.surfaceId)
+            reconfigureIfReady(forceReconfigure = true)
+            scheduleImmediateDrain()
         }
     }
 

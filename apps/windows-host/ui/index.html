@@ -877,6 +877,204 @@
       .brand-mark svg path, .brand-mark svg circle { opacity: 1; stroke-dashoffset: 0; }
       .brand-name::after { transform: none; opacity: 1; }
     }
+
+    /* ---------- Window frame, top-right controls & live pairing/control feedback ---------- */
+    html, body { height: 100%; }
+    body {
+      padding: 0;
+      border: 3px solid var(--ink);
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: flex-start;
+      overflow: hidden;
+    }
+    .topbar {
+      flex: none;
+      width: 100%;
+      height: 46px;
+      margin: 0;
+      padding: 0 0 0 16px;
+      justify-content: space-between;
+      border-bottom: 2.2px solid var(--ink);
+      background: var(--paper);
+    }
+    .topbar-actions {
+      margin-left: auto;
+      height: 100%;
+      display: flex;
+      align-items: stretch;
+      gap: 0;
+    }
+    .topbar-actions .icon-btn { border-radius: 0; }
+    #gearBtn {
+      width: 34px;
+      height: 34px;
+      align-self: center;
+      margin-right: 8px;
+      border: 2px solid var(--ink);
+      border-radius: 13px 10px 14px 11px / 11px 14px 10px 13px;
+      background: var(--paper);
+    }
+    #gearBtn:hover { background: var(--paper-deep); transform: rotate(-3deg); }
+    .win-btn {
+      width: 46px;
+      height: 100%;
+      border: none;
+      border-left: 2.2px solid var(--ink);
+      border-radius: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-size: 17px;
+    }
+    .win-btn:hover { background: var(--ink); color: var(--paper); transform: none; }
+    .win-btn:active { transform: scale(.94); }
+    .win-close:hover { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+    .app {
+      width: 100%;
+      max-width: none;
+      margin: 0;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px 18px 22px;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    .app main { width: 100%; max-width: 520px; margin: auto; }
+
+    /* Control duration view */
+    .control-card {
+      text-align: center;
+      padding: 34px 26px 28px;
+      transform: none;
+    }
+    .control-head {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 14px;
+      border: 2px solid var(--ink);
+      border-radius: 14px 10px 15px 11px / 11px 15px 10px 14px;
+      background: var(--paper-deep);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .control-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--blue);
+      border: 2px solid var(--ink);
+      animation: softPulse 1.4s ease-in-out infinite;
+    }
+    .control-controller {
+      margin-top: 18px;
+      font-family: var(--hand);
+      font-size: 26px;
+      font-weight: 700;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+    .control-timer {
+      margin-top: 4px;
+      font-family: var(--hand);
+      font-size: 62px;
+      line-height: 1.08;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: 1px;
+      font-variant-numeric: tabular-nums;
+    }
+    .control-caption { margin-top: 2px; font-size: 12px; color: var(--muted); letter-spacing: .4px; }
+    .control-note {
+      margin-top: 22px;
+      padding-top: 16px;
+      border-top: 1.6px dashed rgba(10, 10, 10, .25);
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+
+    /* Real-time QR scan/pairing feedback */
+    .qr-frame.scanned { border-color: var(--blue); animation: scanPulse 1.3s ease-in-out infinite; }
+    .qr-frame.scanned::after {
+      content: "";
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      top: 12px;
+      height: 3px;
+      border-radius: 2px;
+      background: var(--blue);
+      opacity: .85;
+      animation: scanSweep 1.55s ease-in-out infinite;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .qr-pill.scanned { border-color: var(--blue); background: rgba(30, 144, 255, .14); animation: pillPulse 1.3s ease-in-out infinite; }
+    .qr-pill.scanned .qr-pill-dot { background: var(--blue); animation: pulseDot .9s ease-in-out infinite; }
+    .qr-scan-feedback {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 11px;
+      margin: 0 0 10px;
+      border: 2px solid var(--blue);
+      border-radius: 14px 10px 15px 11px / 11px 15px 10px 14px;
+      background: rgba(30, 144, 255, .10);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+      animation: fadeUp .22s var(--ease) both;
+    }
+    .scan-pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--blue);
+      animation: pulseDot .9s ease-in-out infinite;
+      flex: none;
+    }
+    .qr-success.show .check-circle { animation: checkPop .34s var(--ease) both; }
+    @keyframes scanSweep {
+      0% { transform: translateY(0); opacity: .15; }
+      12% { opacity: .95; }
+      88% { opacity: .95; }
+      100% { transform: translateY(232px); opacity: .15; }
+    }
+    @keyframes scanPulse {
+      0%, 100% { border-color: var(--blue); }
+      50% { border-color: var(--ink); }
+    }
+    @keyframes pillPulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.04); }
+    }
+    @keyframes checkPop {
+      0% { transform: scale(.72); }
+      60% { transform: scale(1.08); }
+      100% { transform: scale(1); }
+    }
+    @media (max-width: 520px) {
+      body { padding: 0; }
+      .topbar { height: 44px; padding-left: 12px; }
+      .win-btn { width: 42px; }
+      .app { padding: 10px 12px 16px; align-items: flex-start; }
+      .app main { margin: 0 auto; }
+    }
+    @media (max-height: 640px) {
+      body { align-items: stretch; padding: 0; }
+      .app { align-items: flex-start; padding-top: 10px; padding-bottom: 14px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .qr-frame.scanned, .qr-frame.scanned::after, .qr-pill.scanned, .qr-pill.scanned .qr-pill-dot, .scan-pulse-dot, .control-dot { animation: none !important; }
+    }
+
   </style>
 </head>
 <body>
@@ -1046,8 +1244,7 @@
   <symbol id="i-star" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.12 2.12 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.12 2.12 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.12 2.12 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.12 2.12 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.12 2.12 0 0 0 1.597-1.16z"/></symbol>
   <symbol id="i-heart" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676a.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"/></symbol>
 </svg>
-  <div class="app">
-    <header class="topbar">
+  <header class="topbar">
       <div class="brand" aria-label="Telekin">
         <span class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><path pathLength="1" d="M16 3l3.1 9.7L28.8 16l-9.7 3.3L16 29l-3.1-9.7L3.2 16l9.7-3.3L16 3z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16" cy="16" r="2.2" fill="currentColor"/></svg>
@@ -1065,10 +1262,22 @@
           <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
         </button>
       </div>
-    </header>
+  </header>
 
+  <div class="app">
     <main>
-      <section class="hero-card" aria-label="设备状态">
+      <section class="hero-card control-card" id="controlCard" aria-label="远程控制状态" hidden>
+        <div class="control-head">
+          <span class="control-dot" aria-hidden="true"></span>
+          <span class="control-eyebrow">正在被操控</span>
+        </div>
+        <div class="control-controller" id="controlControllerName">手机</div>
+        <div class="control-timer" id="controlTimer">00:00</div>
+        <div class="control-caption">本次连接已操控时长</div>
+        <div class="control-note">手机正在远程控制这台电脑，结束后将自动返回待机页面。</div>
+      </section>
+
+      <section class="hero-card" id="mainCard" aria-label="设备状态">
         <div class="device-head">
           <div class="device-name" id="hostName">此电脑</div>
           <div class="device-status">
@@ -1139,6 +1348,11 @@
         <svg class="icon meta-icon" aria-hidden="true"><use href="#i-clock"></use></svg>
         <span id="qrCountdown">二维码等待生成</span>
         <span class="short-code" id="shortCodeLabel">主机短码 ----</span>
+      </div>
+
+      <div class="qr-scan-feedback" id="qrScanFeedback" hidden>
+        <span class="scan-pulse-dot" aria-hidden="true"></span>
+        <span id="qrScanFeedbackText">手机已扫描，等待你在弹窗中确认…</span>
       </div>
 
       <div class="qr-hint">
@@ -1289,6 +1503,8 @@
     let qrTimer = null;
     let qrSuccessTimer = null;
     let lastLifecycle = "";
+    let controlStartedAt = null;
+    let controlController = "";
     let lastQrToastUri = "";
     let promptResponding = false;
     let pollBusy = false;
@@ -1338,7 +1554,7 @@
       qrSuccessTimer = setTimeout(() => {
         $("qrSuccessOverlay").classList.remove("show");
         if (modal.classList.contains("show")) closeQrModal();
-      }, 1600);
+      }, 2200);
     }
 
     function renderStatus(next) {
@@ -1371,17 +1587,57 @@
       }
       lastLifecycle = status.lifecycle;
 
+      if (status.lifecycle === "controlling") {
+        const controllerName = status.active_controller_name || "";
+        if (controlStartedAt === null || controlController !== controllerName) {
+          controlStartedAt = Date.now();
+          controlController = controllerName;
+        }
+      } else {
+        controlStartedAt = null;
+        controlController = "";
+      }
+
       renderMain();
       renderQrModal();
       renderAbout();
+    }
+
+    function updateControlTimer() {
+      const el = $("controlTimer");
+      if (!el) return;
+      if (controlStartedAt === null) {
+        el.textContent = "00:00";
+        return;
+      }
+      const totalSec = Math.max(0, Math.floor((Date.now() - controlStartedAt) / 1000));
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const sec = totalSec % 60;
+      const pad = (v) => String(v).padStart(2, "0");
+      el.textContent = h > 0 ? `${pad(h)}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
     }
 
     function renderMain() {
       const running = serviceRunning();
       const lifecycle = status?.lifecycle || "stopped";
       const name = status?.display_name || "此电脑";
+      const controlling = lifecycle === "controlling";
       $("hostName").textContent = name;
       $("aboutHostName").textContent = name;
+
+      const controlCard = $("controlCard");
+      const mainCard = $("mainCard");
+      const statusLine = $("mainStatusLine");
+      if (controlCard && mainCard && statusLine) {
+        controlCard.hidden = !controlling;
+        mainCard.hidden = controlling;
+        statusLine.hidden = controlling;
+        if (controlling) {
+          $("controlControllerName").textContent = status?.active_controller_name || "已绑定手机";
+          updateControlTimer();
+        }
+      }
 
       let dotClass = "";
       let label = "正在读取状态...";
@@ -1517,6 +1773,9 @@
         pill.className = "qr-pill" + (state ? " " + state : "");
         pillText.textContent = text;
       };
+      const promptWaiting = !!promptId;
+      const scanFeedback = $("qrScanFeedback");
+      if (scanFeedback) scanFeedback.hidden = !(promptWaiting && online);
 
       $("shortCodeLabel").textContent = "主机短码 " + shortHostCode(status?.host_id);
 
@@ -1529,8 +1788,12 @@
           qrWrap.innerHTML = status.qr_svg;
           qrWrap.dataset.qrUri = qrUri;
         }
-        setPill(lifecycle === "controlling" ? "controlling" : "ready",
-          lifecycle === "controlling" ? "手机控制中" : "二维码已就绪");
+        if (promptWaiting) {
+          setPill("scanned", "手机已扫描 · 等待确认");
+        } else {
+          setPill(lifecycle === "controlling" ? "controlling" : "ready",
+            lifecycle === "controlling" ? "手机控制中" : "二维码已就绪");
+        }
       } else {
         qrWrap.dataset.qrUri = "";
         let title = "正在准备绑定码";
@@ -1552,7 +1815,8 @@
       }
 
       qrFrame.classList.toggle("loading", !online && !failed && !serviceRunning());
-      qrFrame.classList.toggle("ready", online && lifecycle !== "controlling");
+      qrFrame.classList.toggle("ready", online && lifecycle !== "controlling" && !promptWaiting);
+      qrFrame.classList.toggle("scanned", online && promptWaiting);
       qrFrame.classList.toggle("error", failed);
 
       updateQrCountdown();
@@ -1711,6 +1975,7 @@
       $("promptDeviceId").textContent = event.controller_id || "--";
       $("promptFingerprint").textContent = event.fingerprint || "--";
       $("promptModal").classList.add("show");
+      renderQrModal();
     }
 
     async function respond(decision) {
@@ -1727,9 +1992,16 @@
         $("promptModal").classList.remove("show");
         await refreshTrusted();
         await refreshStatus();
-        if (decision === "reject") toast("已拒绝该设备请求");
-        else if (decision === "always") toast("已信任该设备，后续自动连接", "success");
-        else toast("已允许本次连接，正在建立控制…", "success");
+        if (decision === "reject") {
+          renderQrModal();
+          toast("已拒绝该设备请求");
+        } else if (decision === "always") {
+          if ($("qrModal").classList.contains("show")) showQrSuccess(1, "已信任该设备");
+          toast("已信任该设备，后续自动连接", "success");
+        } else {
+          if ($("qrModal").classList.contains("show")) showQrSuccess(0, "已允许连接");
+          toast("已允许本次连接，正在建立控制…", "success");
+        }
       } catch (err) {
         promptResponding = false;
         buttons.forEach((btn) => { btn.disabled = false; });
@@ -2090,7 +2362,7 @@
       } catch (err) {
         console.warn("Tauri 事件监听注册失败，使用状态轮询兜底", err);
       }
-      qrTimer = setInterval(updateQrCountdown, 1000);
+      qrTimer = setInterval(() => { updateQrCountdown(); updateControlTimer(); }, 1000);
       setInterval(pollStatus, 1500);
       await boot();
     }

@@ -213,7 +213,13 @@ pub struct TelekinCoreClient {
 
 impl TelekinCoreClient {
     pub fn new(listener: Arc<dyn CoreListener>) -> CoreResult<Self> {
-        Self::new_with_worker_threads(listener, 2)
+        // WebRTC（ICE/DTLS/SRTP/SCTP）、信令、音视频 RTP 读取与 DataChannel 回调并发运行；
+        // 2 个 worker 线程在连接建立与首帧阶段容易互相饿死，这里按设备核心数提升到 4–8 线程。
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(4, 8);
+        Self::new_with_worker_threads(listener, workers)
     }
 
     pub fn new_with_worker_threads(listener: Arc<dyn CoreListener>, worker_threads: usize) -> CoreResult<Self> {

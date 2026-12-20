@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.bugyuan64.telekin.core.CoreBridge
 import com.bugyuan64.telekin.input.HapticCue
+import com.bugyuan64.telekin.input.MouseController
 import com.bugyuan64.telekin.input.NormalizedPoint
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.input.TouchActionListener
@@ -90,7 +91,6 @@ import uniffi.telekin_core.FfiConsentState
 import uniffi.telekin_core.FfiConsentStatus
 import uniffi.telekin_core.FfiControlOwnershipState
 import uniffi.telekin_core.FfiCursorShape
-import uniffi.telekin_core.FfiMouseButton
 import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
 
@@ -137,7 +137,7 @@ fun SessionScreen(
     var floatingMouseVisible by rememberSaveable { mutableStateOf(false) }
     var showDisconnectDialog by remember { mutableStateOf(false) }
 
-    val cursorPositionState = remember { mutableStateOf(NormalizedPoint(0.5f, 0.5f)) }
+    val cursorPosition by MouseController.cursor.collectAsState()
     val cursorHiddenState = remember { mutableStateOf(coreBridge.cursorHidden.value) }
     val zoomState = remember { mutableFloatStateOf(1f) }
     val panXState = remember { mutableFloatStateOf(0f) }
@@ -149,12 +149,12 @@ fun SessionScreen(
         TouchController(
             listener = object : TouchActionListener {
                 override fun onCursorMoved(position: NormalizedPoint) {
-                    cursorPositionState.value = position
+                    MouseController.setCursor(position.x, position.y)
                     lastLocalCursorMoveAtMs.longValue = SystemClock.elapsedRealtime()
                 }
 
                 override fun onPointerMove(x: Float, y: Float) {
-                    coreBridge.sendPointerMove(x.toDouble(), y.toDouble())
+                    MouseController.moveTo(x, y)
                 }
 
                 override fun onMouseButton(
@@ -163,16 +163,11 @@ fun SessionScreen(
                     x: Float,
                     y: Float,
                 ) {
-                    coreBridge.sendMouseButton(
-                        button = button.toFfi(),
-                        pressed = pressed,
-                        x = x.toDouble(),
-                        y = y.toDouble(),
-                    )
+                    MouseController.button(button, pressed, x, y)
                 }
 
                 override fun onMouseWheel(deltaX: Float, deltaY: Float) {
-                    coreBridge.sendMouseWheel(deltaX.toDouble(), deltaY.toDouble())
+                    MouseController.wheel(deltaX, deltaY)
                 }
 
                 override fun onViewportTransformChanged(zoom: Float, panX: Float, panY: Float) {
@@ -231,6 +226,7 @@ fun SessionScreen(
     }
 
     DisposableEffect(coreBridge, touchController) {
+        val mouseToken = MouseController.attach(coreBridge)
         coreBridge.onRemoteCursorCallback = { remote ->
             val hidden = !remote.visible || remote.shape == FfiCursorShape.HIDDEN
             if (cursorHiddenState.value != hidden) {
@@ -242,6 +238,8 @@ fun SessionScreen(
             }
         }
         onDispose {
+            MouseController.releaseAll()
+            MouseController.detach(mouseToken)
             coreBridge.onRemoteCursorCallback = null
             touchController.reset()
             onSuppressHardwareKeyboardChanged(false)
@@ -303,7 +301,7 @@ fun SessionScreen(
                     .align(Alignment.TopStart)
                     .graphicsLayer {
                         alpha = if (cursorHiddenState.value) 0f else 1f
-                        val pos = cursorPositionState.value
+                        val pos = cursorPosition
                         val z = zoomState.floatValue
                         val px = panXState.floatValue
                         val py = panYState.floatValue
@@ -320,13 +318,8 @@ fun SessionScreen(
         if (sessionState == FfiSessionState.CONNECTED && !keyboardOpen) {
             TrackpadMouseButtons(
                 onMouseButton = { button, pressed ->
-                    val cur = cursorPositionState.value
-                    coreBridge.sendMouseButton(
-                        button = button.toFfi(),
-                        pressed = pressed,
-                        x = cur.x.toDouble(),
-                        y = cur.y.toDouble(),
-                    )
+                    val cur = MouseController.currentCursor
+                    MouseController.button(button, pressed, cur.x, cur.y)
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -338,18 +331,13 @@ fun SessionScreen(
         if (sessionState == FfiSessionState.CONNECTED && floatingMouseVisible) {
             FloatingMouseOverlay(
                 onMouseButton = { button, pressed ->
-                    val cur = cursorPositionState.value
-                    coreBridge.sendMouseButton(
-                        button = button.toFfi(),
-                        pressed = pressed,
-                        x = cur.x.toDouble(),
-                        y = cur.y.toDouble(),
-                    )
+                    val cur = MouseController.currentCursor
+                    MouseController.button(button, pressed, cur.x, cur.y)
                 },
                 onScrollVertical = { rawDeltaY ->
                     val direction = if (prefs.naturalScroll) -1f else 1f
                     val scaled = rawDeltaY * prefs.wheelSpeed * direction
-                    coreBridge.sendMouseWheel(0.0, scaled.toDouble())
+                    MouseController.wheel(0.0f, scaled)
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -562,7 +550,7 @@ fun SessionScreen(
                     text = "断开连接",
                     onClick = {
                         showDisconnectDialog = false
-                        coreBridge.leaveSession()
+                        coreBridge.disconnect()
                         onExitFullscreen()
                     },
                     icon = LucideIcons.PhoneOff,
@@ -820,12 +808,6 @@ private fun AgentTakeoverBanner(
             modifier = Modifier.height(38.dp),
         )
     }
-}
-
-private fun PointerButton.toFfi(): FfiMouseButton = when (this) {
-    PointerButton.LEFT -> FfiMouseButton.LEFT
-    PointerButton.RIGHT -> FfiMouseButton.RIGHT
-    PointerButton.MIDDLE -> FfiMouseButton.MIDDLE
 }
 
 private const val REMOTE_CURSOR_SYNC_IDLE_MS = 450L

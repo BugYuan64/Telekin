@@ -87,6 +87,71 @@ const DISABLED_FEATURE_MESSAGE: &str = "主机已禁用输入（--disable-input�
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_UNSEQUENCED_CLIPBOARD_QUEUE: usize = 16;
 
+/// 进程级缓存：同一台主机在多次连接之间复用 GPU 策略与 FFmpeg 编码能力探测结果，
+/// 避免每次建立会话都重新启动 FFmpeg 探测进程而拉长首帧等待。
+struct CachedCodecProbe {
+    key: String,
+    gpu_policy: EvaluatedCodecPolicy,
+    codec_caps: HostCodecCapabilities,
+}
+
+static CODEC_PROBE_CACHE: SyncMutex<Option<CachedCodecProbe>> = SyncMutex::new(None);
+
+fn cached_codec_probe(
+    ffmpeg_path: &str,
+    policy_path: Option<&std::path::Path>,
+    extra_encoders: &[String],
+    extra_codecs: &[telekin_protocol::VideoCodec],
+) -> (EvaluatedCodecPolicy, HostCodecCapabilities) {
+    let key = format!(
+        "{ffmpeg_path}\x1f{policy_path:?}\x1f{extra_encoders:?}\x1f{extra_codecs:?}"
+    );
+    if let Ok(guard) = CODEC_PROBE_CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.key == key
+    {
+        return (cached.gpu_policy.clone(), cached.codec_caps.clone());
+    }
+    let policy = detect_and_evaluate_policy(policy_path, extra_encoders, extra_codecs);
+    let caps = probe_codec_capabilities_with_policy(ffmpeg_path, &policy);
+    if let Ok(mut guard) = CODEC_PROBE_CACHE.lock() {
+        *guard = Some(CachedCodecProbe {
+            key,
+            gpu_policy: policy.clone(),
+            codec_caps: caps.clone(),
+        });
+    }
+    (policy, caps)
+}
+
+/// 等待 WebRTC 媒体传输真正就绪后再启动采集/编码，避免首帧 IDR 在 DTLS/SRTP 建立前被丢弃。
+async fn wait_for_media_ready(
+    ready_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *ready_rx.borrow() {
+            return true;
+        }
+        if *shutdown_rx.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            changed = ready_rx.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct InboundClipboardState {
     highest_seq: u64,
@@ -281,6 +346,11 @@ impl CaptureControl {
     // 统一串行化 RTCP 和控制通道的重建决定，避免并发请求穿透冷却期或在自然 GOP 恢复前强杀编码器。
     fn request_keyframe(&self, tx: &watch::Sender<LiveStreamState>, force_initial: bool) {
         let mut state = self.keyframe_timing.lock().unwrap();
+        if state.last_idr_at.is_none() && state.wake_started_at.is_none() && !force_initial {
+            // 编码管线尚未产出首个 IDR（尚未启动或仍在预热）：只唤醒采集，不触发无意义的编码器重建。
+            self.force_capture_wake.store(true, Ordering::Relaxed);
+            return;
+        }
         let now = Instant::now();
         let last_idr_elapsed = state
             .last_idr_at
@@ -950,13 +1020,12 @@ impl HostRtcSession {
         let extra_encoders = config.disabled_encoders.clone();
         let extra_codecs = config.disabled_codecs.clone();
         let (gpu_policy, codec_caps) = tokio::task::spawn_blocking(move || {
-            let policy = detect_and_evaluate_policy(
+            cached_codec_probe(
+                &ffmpeg_path,
                 policy_path.as_deref(),
                 &extra_encoders,
                 &extra_codecs,
-            );
-            let caps = probe_codec_capabilities_with_policy(&ffmpeg_path, &policy);
-            (policy, caps)
+            )
         })
         .await
         .unwrap_or_default();
@@ -1121,6 +1190,7 @@ impl HostRtcSession {
             .map_err(|e| format!("挂载音频轨失败: {e}"))?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (media_ready_tx, media_ready_rx) = watch::channel(false);
         let initial_monitor = select_monitor(&monitors, config.monitor_index);
         let input = agent_hub.controller();
         let clipboard_bridge = agent_hub.clipboard_bridge();
@@ -1221,6 +1291,7 @@ impl HostRtcSession {
             let cfg_tx = stream_cfg_tx.clone();
             let rtc_failed_tx_for_pc = rtc_failed_tx.clone();
             let signaling_tx_for_pc = signaling_tx.clone();
+            let media_ready_tx_for_pc = media_ready_tx.clone();
             pc.on_peer_connection_state_change(Box::new(move |state| {
                 let sid = sid.clone();
                 let sd_tx = sd_tx.clone();
@@ -1230,11 +1301,13 @@ impl HostRtcSession {
                 let cfg_tx = cfg_tx.clone();
                 let rtc_failed_tx = rtc_failed_tx_for_pc.clone();
                 let signaling_tx = signaling_tx_for_pc.clone();
+                let media_ready_tx = media_ready_tx_for_pc.clone();
                 Box::pin(async move {
                     info!(session_id = %sid, state = ?state, "WebRTC 连接状态变更");
                     match state {
                         RTCPeerConnectionState::Connected => {
                             features.reconnect(&sd_tx);
+                            let _ = media_ready_tx.send(true);
                             features.capture.request_keyframe(&cfg_tx, true);
                         }
                         RTCPeerConnectionState::Disconnected => {
@@ -1246,6 +1319,7 @@ impl HostRtcSession {
                             input_ref.lock().await.human_release_all();
                         }
                         RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                            let _ = media_ready_tx.send(false);
                             {
                                 let mut controller = input_ref.lock().await;
                                 features.restore();
@@ -2323,6 +2397,7 @@ impl HostRtcSession {
             let live_rx = stream_cfg_rx.clone();
             let consent_approved = Arc::clone(&consent_approved);
             let consent_notify = Arc::clone(&consent_notify);
+            let media_ready_rx = media_ready_rx.clone();
             tokio::spawn(async move {
                 run_video_pipeline(
                     cfg_clone,
@@ -2336,6 +2411,7 @@ impl HostRtcSession {
                     },
                     live_rx,
                     sd_rx,
+                    media_ready_rx,
                     consent_approved,
                     consent_notify,
                 )
@@ -2352,6 +2428,7 @@ impl HostRtcSession {
             let sd_rx = shutdown_rx.clone();
             let consent_approved = Arc::clone(&consent_approved);
             let consent_notify = Arc::clone(&consent_notify);
+            let media_ready_rx = media_ready_rx.clone();
             tokio::spawn(async move {
                 run_audio_pipeline(
                     ffmpeg_path,
@@ -2359,6 +2436,7 @@ impl HostRtcSession {
                     counters_clone,
                     live_rx,
                     sd_rx,
+                    media_ready_rx,
                     consent_approved,
                     consent_notify,
                 )
@@ -2977,10 +3055,14 @@ async fn run_video_pipeline(
     routing: VideoRouting,
     mut live_rx: watch::Receiver<LiveStreamState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut media_ready_rx: watch::Receiver<bool>,
     consent_approved: Arc<AtomicBool>,
     consent_notify: Arc<Notify>,
 ) {
     if !wait_for_consent(&consent_approved, &consent_notify, &mut shutdown_rx).await {
+        return;
+    }
+    if !wait_for_media_ready(&mut media_ready_rx, &mut shutdown_rx).await {
         return;
     }
     let start = Instant::now();
@@ -3271,10 +3353,14 @@ async fn run_audio_pipeline(
     counters: Arc<TelemetryCounters>,
     mut live_rx: watch::Receiver<LiveStreamState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut media_ready_rx: watch::Receiver<bool>,
     consent_approved: Arc<AtomicBool>,
     consent_notify: Arc<Notify>,
 ) {
     if !wait_for_consent(&consent_approved, &consent_notify, &mut shutdown_rx).await {
+        return;
+    }
+    if !wait_for_media_ready(&mut media_ready_rx, &mut shutdown_rx).await {
         return;
     }
     while !*shutdown_rx.borrow() {

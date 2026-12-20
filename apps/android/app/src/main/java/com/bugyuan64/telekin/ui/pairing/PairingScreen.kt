@@ -19,6 +19,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -64,6 +65,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
@@ -90,6 +92,7 @@ import com.google.zxing.LuminanceSource
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.Executors
@@ -130,6 +133,7 @@ fun PairingScreen(
     }
     var permissionRequested by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var pairedBinding by remember { mutableStateOf<BoundHostInfo?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
     var hasFlash by remember { mutableStateOf(false) }
@@ -169,7 +173,11 @@ fun PairingScreen(
         scope.launch {
             val result = coreBridge.pairWithQr(raw)
             result.onSuccess { binding ->
-                onPaired(binding)
+                pairedBinding = binding
+                scope.launch {
+                    delay(720)
+                    onPaired(binding)
+                }
             }.onFailure { err ->
                 busy = false
                 busyFlag.set(false)
@@ -319,7 +327,7 @@ fun PairingScreen(
 
     val activeColor by animateColorAsState(
         targetValue = when {
-            busy -> tokens.accentPrimary
+            busy || pairedBinding != null -> tokens.accentPrimary
             else -> ScannerFrameColor
         },
         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
@@ -338,7 +346,7 @@ fun PairingScreen(
 
         QrScannerOverlay(
             activeColor = activeColor,
-            showBeam = !busy && errorText == null,
+            showBeam = pairedBinding == null && !busy && errorText == null,
             scanProgress = scanProgress,
             pulseAlpha = pulseAlpha,
             errorPulse = errorText != null,
@@ -400,8 +408,8 @@ fun PairingScreen(
             }
         }
 
-        // 识别成功、等待电脑确认时的中央反馈
-        if (busy) {
+        // 识别成功、等待电脑确认、绑定成功的中央实时反馈
+        if (busy || pairedBinding != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -409,27 +417,31 @@ fun PairingScreen(
                         fill = tokens.surface,
                         borderColor = tokens.textPrimary,
                         borderWidth = 2.6.dp,
-                        radius = 22.dp,
+                        radius = 24.dp,
                         seed = 21,
                     )
-                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                    .padding(horizontal = 26.dp, vertical = 22.dp),
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(30.dp),
-                        strokeWidth = 2.6.dp,
-                        color = tokens.accentPrimary,
-                        trackColor = tokens.textPrimary.copy(alpha = 0.12f),
-                    )
+                    if (pairedBinding != null) {
+                        PairingSuccessMark()
+                    } else {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(34.dp),
+                            strokeWidth = 2.8.dp,
+                            color = tokens.accentPrimary,
+                            trackColor = tokens.textPrimary.copy(alpha = 0.12f),
+                        )
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = "识别成功",
+                        text = if (pairedBinding != null) "绑定成功" else "已识别二维码",
                         style = MaterialTheme.typography.headlineSmall,
                         color = tokens.textPrimary,
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = "等待电脑端确认…",
+                        text = if (pairedBinding != null) "正在进入远程桌面主页面…" else "等待电脑端确认…",
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary,
                     )
@@ -456,7 +468,7 @@ fun PairingScreen(
             when {
                 busy -> Row(verticalAlignment = Alignment.CenterVertically) {
                     InkIcon(
-                        icon = LucideIcons.CircleCheck,
+                        icon = if (pairedBinding != null) LucideIcons.Check else LucideIcons.ScanLine,
                         contentDescription = null,
                         tint = tokens.accentPrimary,
                         size = 22.dp,
@@ -464,13 +476,17 @@ fun PairingScreen(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "已识别电脑端二维码",
+                            text = if (pairedBinding != null) "绑定成功" else "已识别电脑端二维码",
                             style = MaterialTheme.typography.titleMedium,
                             color = tokens.textPrimary,
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "请在电脑弹窗中点击「允许本次」或「始终信任」完成绑定",
+                            text = if (pairedBinding != null) {
+                                "已保存本机绑定信息，正在进入主页面…"
+                            } else {
+                                "请在电脑弹窗中点击「允许本次」或「始终信任」完成绑定"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.textSecondary,
                         )
@@ -535,6 +551,49 @@ fun PairingScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PairingSuccessMark() {
+    val tokens = TelekinTheme.tokens
+    var started by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { started = true }
+    val progress by animateFloatAsState(
+        targetValue = if (started) 1f else 0f,
+        animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "pair-success-check",
+    )
+    Canvas(
+        modifier = Modifier
+            .size(48.dp)
+            .graphicsLayer {
+                val scale = 0.9f + 0.1f * progress
+                scaleX = scale
+                scaleY = scale
+            },
+    ) {
+        val strokeWidth = 2.6.dp.toPx()
+        drawCircle(color = tokens.accentPrimary.copy(alpha = 0.94f))
+        drawCircle(
+            color = tokens.textPrimary,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        val p1 = Offset(size.width * 0.27f, size.height * 0.53f)
+        val p2 = Offset(size.width * 0.43f, size.height * 0.69f)
+        val p3 = Offset(size.width * 0.74f, size.height * 0.34f)
+        val first = (progress / 0.45f).coerceIn(0f, 1f)
+        val second = ((progress - 0.45f) / 0.55f).coerceIn(0f, 1f)
+        fun lerp(a: Offset, b: Offset, t: Float) = Offset(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        val checkWidth = 3.dp.toPx()
+        if (first > 0f) {
+            val end = lerp(p1, p2, first)
+            drawLine(tokens.textPrimary, p1, end, strokeWidth = checkWidth, cap = StrokeCap.Round)
+        }
+        if (second > 0f) {
+            val end = lerp(p2, p3, second)
+            drawLine(tokens.textPrimary, p2, end, strokeWidth = checkWidth, cap = StrokeCap.Round)
         }
     }
 }

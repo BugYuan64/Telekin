@@ -1,6 +1,10 @@
 package com.bugyuan64.telekin.ui.session
 
+import android.os.Build
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -10,49 +14,73 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.bugyuan64.telekin.core.CoreBridge
+import com.bugyuan64.telekin.input.HapticCue
+import com.bugyuan64.telekin.input.MouseController
+import com.bugyuan64.telekin.input.NormalizedPoint
+import com.bugyuan64.telekin.input.PointerButton
+import com.bugyuan64.telekin.input.TouchActionListener
+import com.bugyuan64.telekin.input.TouchController
 import com.bugyuan64.telekin.ui.theme.InkBadge
 import com.bugyuan64.telekin.ui.theme.InkButton
 import com.bugyuan64.telekin.ui.theme.InkButtonStyle
 import com.bugyuan64.telekin.ui.theme.InkCard
-import com.bugyuan64.telekin.ui.theme.InkDivider
 import com.bugyuan64.telekin.ui.theme.InkIcon
 import com.bugyuan64.telekin.ui.theme.InkIconButton
 import com.bugyuan64.telekin.ui.theme.InkReveal
-import com.bugyuan64.telekin.ui.theme.InkTitle
 import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
@@ -64,10 +92,12 @@ import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
 
 /**
- * 主页面：顶部显示电脑窗口（视频实时画面），点击窗口或按钮进入手机全屏横屏观看。
+ * 主页面（竖屏）：顶部实时电脑窗口 + 紧凑状态 + 全屏观看按钮 + 下方触摸板区域。
  *
- * 手绘墨线极简风：纸面 + 粗墨线卡片 + 唯一亮蓝强调，保持 RemoteVideoSurface 渲染不变。
+ * 触摸板底部左右两半分别为中键/右键（按住生效），触摸板内拖动移指针、轻点左键、长按左键拖拽、
+ * 双指滚动；所有鼠标操作统一经 [MouseController] 单例发送，与横屏全屏页共用同一套逻辑。
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun MainScreen(
     coreBridge: CoreBridge,
@@ -76,6 +106,8 @@ fun MainScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = TelekinTheme.tokens
+    val density = LocalDensity.current
+    val view = LocalView.current
     val binding by coreBridge.activeBinding.collectAsState()
     val hostInfo by coreBridge.hostInfo.collectAsState()
     val sessionState by coreBridge.sessionState.collectAsState()
@@ -86,6 +118,8 @@ fun MainScreen(
     val videoSize by coreBridge.videoSize.collectAsState()
     val streamOpts by coreBridge.currentStreamOptions.collectAsState()
     val consentState by coreBridge.consentState.collectAsState()
+    val prefs by coreBridge.prefsStore.state.collectAsState()
+    val cursorPosition by MouseController.cursor.collectAsState()
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "Windows 电脑"
     val connected = sessionState == FfiSessionState.CONNECTED
@@ -96,6 +130,89 @@ fun MainScreen(
         sessionState == FfiSessionState.CLOSED ||
         sessionState == FfiSessionState.IDLE
 
+    var touchpadSize by remember { mutableStateOf(IntSize.Zero) }
+
+    DisposableEffect(coreBridge) {
+        val token = MouseController.attach(coreBridge)
+        onDispose {
+            MouseController.releaseAll()
+            MouseController.detach(token)
+        }
+    }
+
+    val touchController = remember(coreBridge, view) {
+        TouchController(
+            listener = object : TouchActionListener {
+                override fun onCursorMoved(position: NormalizedPoint) {
+                    MouseController.setCursor(position.x, position.y)
+                }
+
+                override fun onPointerMove(x: Float, y: Float) {
+                    MouseController.moveTo(x, y)
+                }
+
+                override fun onMouseButton(
+                    button: PointerButton,
+                    pressed: Boolean,
+                    x: Float,
+                    y: Float,
+                ) {
+                    MouseController.button(button, pressed, x, y)
+                }
+
+                override fun onMouseWheel(deltaX: Float, deltaY: Float) {
+                    MouseController.wheel(deltaX, deltaY)
+                }
+
+                override fun onViewportTransformChanged(zoom: Float, panX: Float, panY: Float) = Unit
+
+                override fun onHaptic(cue: HapticCue) {
+                    val constant = when (cue) {
+                        HapticCue.TAP -> HapticFeedbackConstants.CLOCK_TICK
+                        HapticCue.LONG_PRESS_LEFT_HOLD -> HapticFeedbackConstants.LONG_PRESS
+                        HapticCue.DRAG_START -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            HapticFeedbackConstants.GESTURE_START
+                        } else {
+                            HapticFeedbackConstants.VIRTUAL_KEY
+                        }
+                        HapticCue.MIDDLE_CLICK -> HapticFeedbackConstants.CONTEXT_CLICK
+                    }
+                    view.performHapticFeedback(constant)
+                }
+            },
+            density = density.density,
+        )
+    }
+
+    LaunchedEffect(prefs, density.density) {
+        touchController.density = density.density
+        touchController.touchMode = prefs.touchMode
+        touchController.sensitivity = prefs.pointerSensitivity
+        touchController.wheelSpeed = prefs.wheelSpeed
+        touchController.naturalScroll = prefs.naturalScroll
+        touchController.adaptivePointerCurve = prefs.adaptivePointerCurve
+        touchController.inertialScroll = prefs.inertialScroll
+        touchController.hapticFeedback = prefs.hapticFeedback
+    }
+
+    LaunchedEffect(touchpadSize, videoSize) {
+        if (touchpadSize.width > 0 && touchpadSize.height > 0) {
+            touchController.updateViewportGeometry(
+                stageWidth = touchpadSize.width.toFloat(),
+                stageHeight = touchpadSize.height.toFloat(),
+                videoWidth = videoSize.first.takeIf { it > 0 } ?: 16,
+                videoHeight = videoSize.second.takeIf { it > 0 } ?: 9,
+            )
+        }
+    }
+
+    LaunchedEffect(connected) {
+        if (!connected) {
+            touchController.reset()
+            MouseController.releaseAll()
+        }
+    }
+
     BackHandler {
         coreBridge.leaveSession()
         onBackHome()
@@ -105,12 +222,14 @@ fun MainScreen(
         modifier = modifier
             .fillMaxSize()
             .background(tokens.canvas)
-            .paperDots(tokens.textPrimary, alpha = if (tokens.isDark) 0.05f else 0.07f),
+            .paperDots(tokens.textPrimary, alpha = if (tokens.isDark) 0.05f else 0.07f)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 10.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
+                .padding(start = 10.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -126,14 +245,14 @@ fun MainScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = hostName,
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = MaterialTheme.typography.headlineSmall.copy(fontSize = 22.sp, lineHeight = 26.sp),
                     color = tokens.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = when {
-                        connected -> "已连接 · 点击电脑窗口全屏横屏观看"
+                        connected -> "已连接 · 下方触摸板可操控鼠标"
                         pendingConsent -> "等待电脑端确认..."
                         connecting -> "正在连接电脑..."
                         else -> "未连接"
@@ -159,28 +278,27 @@ fun MainScreen(
             )
         }
 
-        // ===== 主页面上方：电脑窗口 =====
+        // ===== 上方电脑窗口：仅展示，点击不再进入全屏 =====
         InkReveal(index = 0) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
                     .inkSurface(
                         fill = tokens.mediaStageBg,
                         borderColor = tokens.textPrimary,
-                        borderWidth = 2.6.dp,
-                        radius = 22.dp,
+                        borderWidth = 2.4.dp,
+                        radius = 20.dp,
                         seed = 4,
                     )
-                    .padding(6.dp),
+                    .padding(5.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(15.dp))
-                        .background(Color.Black)
-                        .clickable(enabled = connected) { onEnterFullscreen() },
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black),
                 ) {
                     RemoteVideoSurface(coreBridge = coreBridge, modifier = Modifier.fillMaxSize())
 
@@ -194,7 +312,7 @@ fun MainScreen(
                             if (connecting) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                     HandSpinner()
-                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Spacer(modifier = Modifier.height(8.dp))
                                     Text(
                                         text = when {
                                             pendingConsent -> "等待电脑端确认..."
@@ -203,47 +321,50 @@ fun MainScreen(
                                             else -> "正在连接 $hostName ..."
                                         },
                                         color = Color(0xFFFCFBF9),
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodySmall,
                                         textAlign = TextAlign.Center,
                                     )
                                     if (!sessionDetail.isNullOrBlank()) {
-                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Spacer(modifier = Modifier.height(2.dp))
                                         Text(
                                             text = sessionDetail.orEmpty(),
                                             color = Color(0xFFB8B1A6),
                                             style = MaterialTheme.typography.labelSmall,
                                             textAlign = TextAlign.Center,
-                                            modifier = Modifier.padding(horizontal = 24.dp),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 18.dp),
                                         )
                                     }
                                 }
                             } else if (failed) {
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.padding(horizontal = 18.dp),
+                                    modifier = Modifier.padding(horizontal = 14.dp),
                                 ) {
                                     InkIcon(
                                         icon = LucideIcons.TriangleExclamationPoint,
                                         contentDescription = null,
                                         tint = tokens.accentPrimary,
-                                        size = 30.dp,
+                                        size = 24.dp,
                                     )
-                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Spacer(modifier = Modifier.height(4.dp))
                                     Text(
                                         text = "无法显示电脑窗口",
                                         color = Color(0xFFFCFBF9),
                                         style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
                                     )
-                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = sessionDetail ?: errorMessage ?: "连接已断开，请重试或返回首页。",
                                         color = Color(0xFFB8B1A6),
-                                        style = MaterialTheme.typography.bodySmall,
+                                        style = MaterialTheme.typography.labelSmall,
                                         textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         InkButton(
                                             text = "返回首页",
                                             onClick = {
@@ -264,194 +385,406 @@ fun MainScreen(
                                 }
                             }
                         }
-                    } else {
-                        InkBadge(
-                            text = "全屏横屏观看",
-                            icon = LucideIcons.Maximize2,
-                            accent = true,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(10.dp),
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!errorMessage.isNullOrBlank() && !failed) {
+                InkCard(
+                    seed = 21,
+                    color = tokens.elevated,
+                    borderWidth = 1.8.dp,
+                    contentPadding = PaddingValues(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        InkIcon(
+                            icon = LucideIcons.CircleExclamationPoint,
+                            contentDescription = null,
+                            tint = tokens.accentPrimary,
+                            size = 15.dp,
+                        )
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.textPrimary,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        InkIconButton(
+                            icon = LucideIcons.X,
+                            contentDescription = "关闭错误提示",
+                            onClick = { coreBridge.clearError() },
+                            tint = tokens.textSecondary,
+                            size = 28.dp,
                         )
                     }
                 }
             }
-        }
 
-        // ===== 下方信息与操作 =====
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (!errorMessage.isNullOrBlank() && !failed) {
-                InkReveal(index = 1) {
-                    InkCard(
-                        seed = 21,
-                        color = tokens.elevated,
-                        borderWidth = 2.dp,
-                        contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            InkIcon(
-                                icon = LucideIcons.CircleExclamationPoint,
-                                contentDescription = null,
-                                tint = tokens.accentPrimary,
-                                size = 18.dp,
-                            )
-                            Text(
-                                text = errorMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.textPrimary,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-            }
-
-            InkReveal(index = 1) {
-                InkTitle(
-                    text = "实时状态",
+            // ===== 紧凑实时状态 =====
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                InkIcon(
                     icon = LucideIcons.Activity,
-                    modifier = Modifier.fillMaxWidth(),
+                    contentDescription = null,
+                    tint = tokens.accentPrimary,
+                    size = 15.dp,
+                )
+                Text(
+                    text = "实时状态",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.textPrimary,
+                )
+                Spacer(modifier = Modifier.width(2.dp))
+                SquiggleLine(
+                    modifier = Modifier
+                        .width(46.dp)
+                        .height(5.dp),
+                    color = tokens.accentPrimary,
+                    strokeWidth = 1.8.dp,
+                    animate = false,
                 )
             }
-
-            InkReveal(index = 2) {
-                InkCard(
-                    seed = 32,
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            StatCell(
-                                icon = LucideIcons.Activity,
-                                label = "延迟",
-                                value = stats?.rttMs?.let { "${it}ms" } ?: "--",
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatCell(
-                                icon = LucideIcons.Zap,
-                                label = "帧率",
-                                value = "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)} FPS",
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatCell(
-                                icon = LucideIcons.Monitor,
-                                label = "分辨率",
-                                value = if (videoSize.first > 0) "${videoSize.first}×${videoSize.second}" else "--",
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            StatCell(
-                                icon = LucideIcons.SlidersHorizontal,
-                                label = "画质",
-                                value = buildString {
-                                    append(qualityTierLabel(streamOpts.qualityTier))
-                                    append(" · ")
-                                    append("${streamOpts.fps.toInt()}fps")
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatCell(
-                                icon = LucideIcons.Signal,
-                                label = "码率",
-                                value = String.format(Locale.US, "%.1f Mbps", streamOpts.bitrateKbps.toInt() / 1000.0),
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatCell(
-                                icon = LucideIcons.Network,
-                                label = "码流",
-                                value = stats?.icePath?.uppercase(Locale.ROOT)?.ifBlank { "--" } ?: "--",
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
+            InkCard(
+                seed = 32,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(8.dp),
+                radius = 18.dp,
+                borderWidth = 1.9.dp,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CompactStatCell(
+                            icon = LucideIcons.Activity,
+                            label = "延迟",
+                            value = stats?.rttMs?.let { "${it}ms" } ?: "--",
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactStatCell(
+                            icon = LucideIcons.Zap,
+                            label = "帧率",
+                            value = "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)} FPS",
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactStatCell(
+                            icon = LucideIcons.Monitor,
+                            label = "分辨率",
+                            value = if (videoSize.first > 0) "${videoSize.first}×${videoSize.second}" else "--",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CompactStatCell(
+                            icon = LucideIcons.SlidersHorizontal,
+                            label = "画质",
+                            value = buildString {
+                                append(qualityTierLabel(streamOpts.qualityTier))
+                                append(" · ")
+                                append("${streamOpts.fps.toInt()}fps")
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactStatCell(
+                            icon = LucideIcons.Signal,
+                            label = "码率",
+                            value = String.format(Locale.US, "%.1f Mbps", streamOpts.bitrateKbps.toInt() / 1000.0),
+                            modifier = Modifier.weight(1f),
+                        )
+                        CompactStatCell(
+                            icon = LucideIcons.Network,
+                            label = "码流",
+                            value = stats?.icePath?.uppercase(Locale.ROOT)?.ifBlank { "--" } ?: "--",
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
 
-            InkReveal(index = 3) {
-                InkButton(
-                    text = "手机全屏横屏观看",
-                    onClick = onEnterFullscreen,
-                    enabled = connected,
-                    icon = LucideIcons.Maximize2,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp),
-                    seed = 41,
-                )
-            }
+            InkButton(
+                text = "手机全屏横屏观看",
+                onClick = onEnterFullscreen,
+                enabled = connected,
+                icon = LucideIcons.Maximize2,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+                seed = 41,
+            )
 
-            InkReveal(index = 4) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    InkButton(
-                        text = "重新连接",
-                        onClick = { coreBridge.retryLastConnection() },
-                        enabled = !connecting,
-                        icon = LucideIcons.RefreshCw,
-                        style = InkButtonStyle.Secondary,
-                        modifier = Modifier.weight(1f),
-                        seed = 51,
+            // ===== 竖屏触摸板区域 =====
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .heightIn(min = 120.dp)
+                    .alpha(if (connected) 1f else 0.55f)
+                    .inkSurface(
+                        fill = tokens.surface,
+                        borderColor = tokens.textPrimary,
+                        borderWidth = 2.4.dp,
+                        radius = 22.dp,
+                        seed = 61,
+                    ),
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .onSizeChanged { touchpadSize = it }
+                            .pointerInteropFilter { event ->
+                                if (connected) touchController.onTouchEvent(event) else true
+                            },
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            if (connected) {
+                                val x = cursorPosition.x * size.width
+                                val y = cursorPosition.y * size.height
+                                val r = 5.5.dp.toPx()
+                                drawCircle(color = Color(0xFFFCFBF9), radius = r + 1.6.dp.toPx(), center = Offset(x, y))
+                                drawCircle(
+                                    color = Color(0xFF1E90FF),
+                                    radius = r,
+                                    center = Offset(x, y),
+                                )
+                                drawCircle(
+                                    color = Color(0xFF0A0A0A),
+                                    radius = r,
+                                    center = Offset(x, y),
+                                    style = Stroke(width = 1.8.dp.toPx()),
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 10.dp, start = 12.dp, end = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = if (connected) "触摸板" else "连接后可在此使用触摸板",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.textSecondary,
+                            )
+                            if (connected) {
+                                Text(
+                                    text = "拖动移指针 · 轻点左键 · 长按拖拽 · 双指滚动",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.textSecondary.copy(alpha = 0.72f),
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .background(tokens.textPrimary.copy(alpha = 0.22f)),
                     )
-                    InkButton(
-                        text = "断开并返回",
-                        onClick = {
-                            coreBridge.leaveSession()
-                            onBackHome()
-                        },
-                        icon = LucideIcons.PhoneOff,
-                        style = InkButtonStyle.Secondary,
-                        modifier = Modifier.weight(1f),
-                        seed = 52,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        TouchpadMouseButton(
+                            label = "中键",
+                            icon = LucideIcons.Mouse,
+                            button = PointerButton.MIDDLE,
+                            enabled = connected,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(tokens.textPrimary.copy(alpha = 0.22f)),
+                        )
+                        TouchpadMouseButton(
+                            label = "右键",
+                            icon = LucideIcons.MousePointer2,
+                            button = PointerButton.RIGHT,
+                            enabled = connected,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
 
-            InkReveal(index = 5) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    SquiggleLine(
-                        modifier = Modifier
-                            .fillMaxWidth(0.28f)
-                            .height(6.dp),
-                        color = tokens.accentPrimary,
-                    )
-                    Text(
-                        text = if (connected) {
-                            "提示：点击上方电脑窗口即可进入全屏横屏观看；全屏后可使用触控手势、虚拟鼠标键、PC 键盘，并在控制中心调整画质、编解码、帧率、显示器、传输文件、隐私屏与内置/外部 Agent 操控。"
-                        } else if (pendingConsent) {
-                            "扫码绑定后首次连接需要在 Windows 端点击允许本次或始终信任；确认后自动进入主页面。"
-                        } else {
-                            "正在建立电脑画面窗口；连接成功后上方将实时显示电脑桌面。"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = tokens.textSecondary,
-                    )
-                    InkDivider(color = tokens.textPrimary.copy(alpha = 0.16f))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                InkButton(
+                    text = "重新连接",
+                    onClick = { coreBridge.retryLastConnection() },
+                    enabled = !connecting,
+                    icon = LucideIcons.RefreshCw,
+                    style = InkButtonStyle.Secondary,
+                    modifier = Modifier.weight(1f),
+                    seed = 51,
+                )
+                InkButton(
+                    text = "断开并返回",
+                    onClick = {
+                        coreBridge.leaveSession()
+                        onBackHome()
+                    },
+                    icon = LucideIcons.PhoneOff,
+                    style = InkButtonStyle.Secondary,
+                    modifier = Modifier.weight(1f),
+                    seed = 52,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TouchpadMouseButton(
+    label: String,
+    icon: ImageVector,
+    button: PointerButton,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    var pressed by remember { mutableStateOf(false) }
+    val fill by animateColorAsState(
+        targetValue = if (pressed) tokens.accentPrimary else Color.Transparent,
+        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        label = "touchpad-btn-fill",
+    )
+    val fg by animateColorAsState(
+        targetValue = if (pressed) tokens.accentForeground else tokens.textPrimary,
+        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        label = "touchpad-btn-fg",
+    )
+    DisposableEffect(button, enabled) {
+        onDispose {
+            if (pressed) {
+                pressed = false
+                if (enabled) {
+                    val cur = MouseController.currentCursor
+                    MouseController.button(button, false, cur.x, cur.y)
                 }
             }
         }
+    }
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(fill)
+            .pointerInput(button, enabled) {
+                if (!enabled) return@pointerInput
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
+                    val cur = MouseController.currentCursor
+                    MouseController.button(button, true, cur.x, cur.y)
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        if (pressed) {
+                            pressed = false
+                            val end = MouseController.currentCursor
+                            MouseController.button(button, false, end.x, end.y)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InkIcon(
+                icon = icon,
+                contentDescription = null,
+                tint = fg,
+                size = 16.dp,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = fg,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactStatCell(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = TelekinTheme.tokens
+    Column(
+        modifier = modifier
+            .inkSurface(
+                fill = tokens.elevated,
+                borderColor = tokens.textPrimary.copy(alpha = 0.75f),
+                borderWidth = 1.5.dp,
+                radius = 11.dp,
+                seed = label.hashCode(),
+                wobble = 0.6.dp,
+            )
+            .padding(horizontal = 7.dp, vertical = 5.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            InkIcon(
+                icon = icon,
+                contentDescription = null,
+                tint = tokens.textSecondary,
+                size = 11.dp,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                color = tokens.textSecondary,
+                maxLines = 1,
+            )
+        }
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, lineHeight = 15.sp),
+            fontWeight = FontWeight.Bold,
+            color = tokens.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -468,12 +801,9 @@ private fun HandSpinner(modifier: Modifier = Modifier) {
         ),
         label = "hand-spinner-angle",
     )
-    Canvas(modifier = modifier.size(34.dp)) {
-        val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
-        drawCircle(
-            color = tokens.accentPrimary.copy(alpha = 0.25f),
-            style = stroke,
-        )
+    Canvas(modifier = modifier.size(30.dp)) {
+        val stroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
+        drawCircle(color = tokens.accentPrimary.copy(alpha = 0.25f), style = stroke)
         rotate(degrees = angle) {
             drawArc(
                 color = tokens.accentPrimary,
@@ -483,55 +813,6 @@ private fun HandSpinner(modifier: Modifier = Modifier) {
                 style = stroke,
             )
         }
-    }
-}
-
-@Composable
-private fun StatCell(
-    icon: ImageVector,
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-) {
-    val tokens = TelekinTheme.tokens
-    Column(
-        modifier = modifier
-            .inkSurface(
-                fill = tokens.elevated,
-                borderColor = tokens.textPrimary.copy(alpha = 0.85f),
-                borderWidth = 1.7.dp,
-                radius = 14.dp,
-                seed = label.hashCode(),
-                wobble = 0.7.dp,
-            )
-            .padding(horizontal = 9.dp, vertical = 8.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            InkIcon(
-                icon = icon,
-                contentDescription = null,
-                tint = tokens.textSecondary,
-                size = 12.dp,
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
-                maxLines = 1,
-            )
-        }
-        Spacer(modifier = Modifier.height(2.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = tokens.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 

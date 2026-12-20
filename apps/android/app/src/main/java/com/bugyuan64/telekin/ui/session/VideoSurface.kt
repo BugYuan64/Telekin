@@ -4,7 +4,6 @@ import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -25,16 +24,18 @@ fun RemoteVideoSurface(
 ) {
     val boundSurface = remember { AtomicReference<Surface?>(null) }
 
-    fun releaseBoundSurface() {
-        boundSurface.getAndSet(null)?.let { surface ->
-            runCatching { coreBridge.videoDecoder.detachSurface(surface) }
-            runCatching { surface.release() }
-        }
-    }
-
-    DisposableEffect(coreBridge) {
-        onDispose {
-            releaseBoundSurface()
+    fun detachCurrent(onDetached: (() -> Unit)? = null) {
+        val surface = boundSurface.getAndSet(null)
+        if (surface != null) {
+            runCatching {
+                coreBridge.videoDecoder.detachSurface(
+                    surface = surface,
+                    releaseSurface = true,
+                    onDetached = onDetached,
+                )
+            }.onFailure { onDetached?.invoke() }
+        } else {
+            onDetached?.invoke()
         }
     }
 
@@ -48,8 +49,8 @@ fun RemoteVideoSurface(
                         width: Int,
                         height: Int,
                     ) {
-                        // 替换旧 Surface 前先同步解绑解码器，避免 MediaCodec 仍绑定已释放 Surface。
-                        releaseBoundSurface()
+                        // Replace any previous Surface asynchronously, then attach the new one.
+                        detachCurrent()
                         val surface = Surface(surfaceTexture)
                         boundSurface.set(surface)
                         coreBridge.videoDecoder.attachSurface(surface)
@@ -62,8 +63,18 @@ fun RemoteVideoSurface(
                     ) = Unit
 
                     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-                        releaseBoundSurface()
-                        return true
+                        val surface = boundSurface.getAndSet(null)
+                        if (surface == null) return true
+                        // Keep SurfaceTexture alive until the decoder worker has detached the codec,
+                        // then release Surface (worker) and SurfaceTexture (main thread) in order.
+                        runCatching {
+                            coreBridge.videoDecoder.detachSurface(
+                                surface = surface,
+                                releaseSurface = true,
+                                onDetached = { runCatching { surfaceTexture.release() } },
+                            )
+                        }.onFailure { runCatching { surfaceTexture.release() } }
+                        return false
                     }
 
                     override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
