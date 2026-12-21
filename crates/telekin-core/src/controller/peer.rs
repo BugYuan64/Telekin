@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
@@ -500,12 +499,9 @@ impl ControllerPeer {
         registry = register_default_interceptors(registry, &mut media_engine)
             .map_err(|err| CoreError::WebRtc(format!("注册 WebRTC 拦截器失败: {err}")))?;
 
-        // 排除代理 Fake-IP (198.18.0.0/15) 与链路本地地址 (169.254.0.0/16)，避免收集无效候选。
+        // 过滤代理/虚拟网卡及 Fake-IP，启用 IPv4 + IPv6 UDP 收集。
         let mut setting_engine = SettingEngine::default();
-        setting_engine.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-            IpAddr::V4(ip) => !matches!(ip.octets(), [198, 18 | 19, ..] | [169, 254, ..]),
-            IpAddr::V6(_) => true,
-        }));
+        crate::net::configure_ice_setting_engine(&mut setting_engine);
 
         let api = APIBuilder::new()
             .with_setting_engine(setting_engine)
@@ -2049,19 +2045,39 @@ async fn detect_ice_path(pc: &RTCPeerConnection) -> &'static str {
     }
 }
 
+/// 根据选中的候选对判断实际传输路径：`relay`（TURN 中继）、`ipv6`（IPv6 直连）、
+/// `lan`（双方 IPv4 host 直连）、`p2p`（IPv4 打洞直连）。
+///
+/// RTCIceCandidatePair 的 Display 形如 `(local) udp host 10.0.0.2:5000 <-> (remote) udp srflx 1.2.3.4:6000`。
 fn classify_ice_pair_display(display: &str) -> &'static str {
+    fn candidate_view(part: &str) -> (Option<&str>, Option<&str>) {
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        let Some(index) = tokens
+            .iter()
+            .position(|token| *token == "udp" || *token == "tcp")
+        else {
+            return (None, None);
+        };
+        (tokens.get(index + 1).copied(), tokens.get(index + 2).copied())
+    }
+    fn is_ipv6_address(address: Option<&str>) -> bool {
+        address
+            .map(|value| value.matches(':').count() > 1)
+            .unwrap_or(false)
+    }
+
     let lower = display.to_ascii_lowercase();
     let (local_part, remote_part) = lower.split_once("<->").unwrap_or((lower.as_str(), ""));
-    if local_part.contains("relay") || remote_part.contains("relay") {
+    let (local_kind, local_address) = candidate_view(local_part);
+    let (remote_kind, remote_address) = candidate_view(remote_part);
+    if matches!(local_kind, Some("relay")) || matches!(remote_kind, Some("relay")) {
         "relay"
-    } else if local_part.contains("prflx") {
-        "prflx"
-    } else if local_part.contains("srflx") {
-        "srflx"
-    } else if local_part.contains("host") {
-        "host"
+    } else if is_ipv6_address(local_address) || is_ipv6_address(remote_address) {
+        "ipv6"
+    } else if matches!(local_kind, Some("host")) && matches!(remote_kind, Some("host")) {
+        "lan"
     } else {
-        "unknown"
+        "p2p"
     }
 }
 
@@ -2326,6 +2342,34 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use crate::types::NoopCoreListener;
+
+    #[test]
+    fn classifies_selected_ice_pair_path() {
+        assert_eq!(
+            classify_ice_pair_display("(local) udp host 10.0.0.2:5000 <-> (remote) udp host 10.0.0.3:6000"),
+            "lan"
+        );
+        assert_eq!(
+            classify_ice_pair_display("(local) udp host 10.0.0.2:5000 <-> (remote) udp srflx 203.0.113.9:6000 related 10.0.0.3:6000"),
+            "p2p"
+        );
+        assert_eq!(
+            classify_ice_pair_display("(local) udp srflx 203.0.113.8:5000 related 10.0.0.2:5000 <-> (remote) udp srflx 203.0.113.9:6000 related 10.0.0.3:6000"),
+            "p2p"
+        );
+        assert_eq!(
+            classify_ice_pair_display("(local) udp host [2408:8207::1]:5000 <-> (remote) udp host [2408:8207::2]:6000"),
+            "ipv6"
+        );
+        assert_eq!(
+            classify_ice_pair_display("(local) udp srflx 203.0.113.8:5000 related 10.0.0.2:5000 <-> (remote) udp relay 203.0.113.10:49160 related 10.0.0.3:6000"),
+            "relay"
+        );
+        assert_eq!(
+            classify_ice_pair_display("(local) udp relay 203.0.113.10:49160 related [2408:8207::1]:5000 <-> (remote) udp host [2408:8207::2]:6000"),
+            "relay"
+        );
+    }
 
     struct MockControlSink {
         open: AtomicBool,

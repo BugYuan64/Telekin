@@ -8,9 +8,9 @@
 use serde::{Deserialize, Serialize};
 use telekin_protocol::{
     AgentReportSnapshot, AgentTaskReport, AudioProcessingMode, ChromaSubsampling,
-    ClientDeviceSummary, ColorDepth, ConsentStatus, ControlOwnershipState, CursorShapeKind,
+    ColorDepth, ConsentStatus, ControlOwnershipState, CursorShapeKind,
     HostCapabilities, HostFeatureState, HostSummary, MediaTransportMode, MonitorInfo, QualityTier,
-    StreamConfig, UserProfile, VideoCodec, effective_bitrate_kbps,
+    StreamConfig, VideoCodec, effective_bitrate_kbps,
 };
 
 /// WebSocket 信令连接状态。
@@ -289,28 +289,6 @@ pub struct FileTransferSnapshot {
     pub error: Option<String>,
 }
 
-/// 账号登录/注册成功后的会话令牌与资料。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AuthSession {
-    pub access_token: String,
-    pub user: UserProfile,
-}
-
-/// 邮箱验证码申请响应（冷却秒数与有效期秒数）。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EmailCodeResult {
-    pub cooldown_secs: u64,
-    pub expires_in_secs: u64,
-}
-
-/// HTTP `/api/devices` 返回的设备摘要集合。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DevicesList {
-    pub hosts: Vec<HostSummary>,
-    pub client_devices: Vec<ClientDeviceSummary>,
-    pub active_host_id: Option<String>,
-}
-
 /// 本机控制端设备身份（Ed25519，由 Android Keystore 加密保存后传入内核）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerIdentity {
@@ -344,17 +322,6 @@ pub struct PairingResult {
 /// `telekin-core` 向上层（FFI / UI / 测试）推送异步事件的统一监听器接口。
 pub trait CoreListener: Send + Sync + 'static {
     fn on_signaling_state(&self, _state: SignalingState) {}
-
-    fn on_auth(&self, _user: Option<UserProfile>, _hosts: Vec<HostSummary>, _error: Option<String>) {
-    }
-
-    fn on_hosts_updated(
-        &self,
-        _hosts: Vec<HostSummary>,
-        _active_host_id: Option<String>,
-        _client_devices: Vec<ClientDeviceSummary>,
-    ) {
-    }
 
     fn on_session_state(
         &self,

@@ -139,7 +139,7 @@ data class EnforcedQualityResult(
 /**
  * Pure-Kotlin quality, codec, 4:4:4 true-color, and HDR10 compatibility validator and patch applier.
  *
- * Parity port of `apps/web/src/components/remote/QualitySemantics.ts`, extended with Android
+ * Shared quality semantics for the Android client, aligned with telekin-protocol quality presets and
  * local decoder capability checks (`DEVICE_CODEC_UNSUPPORTED`, `DEVICE_10BIT_UNSUPPORTED`).
  */
 object QualitySemantics {

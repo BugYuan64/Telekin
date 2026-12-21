@@ -1,4 +1,4 @@
-//! 高精度视频裸流二进制分片重组器（精确移植 `apps/web/src/media/MediaFrameAssembler.ts`）。
+//! 高精度视频裸流二进制分片重组器（Android 控制端高级媒体通道）。
 //!
 //! 职责：
 //! - 复用 `telekin_protocol::decode_media_chunk` 解析 24 字节小端帧头；
@@ -15,7 +15,7 @@ use telekin_protocol::{
 
 use crate::types::VideoAccessUnit;
 
-/// 同时允许缓冲的最大在途不完整帧数（与 `apps/web/src/media/MediaFrameAssembler.ts` 对齐）。
+/// 同时允许缓冲的最大在途不完整帧数（与协议分片发送端约定对齐）。
 pub const MAX_PENDING_FRAMES: usize = 6;
 
 /// 单个不完整帧允许的最大分片数上限，避免超大 `chunk_count` 触发巨额哈希表预分配。

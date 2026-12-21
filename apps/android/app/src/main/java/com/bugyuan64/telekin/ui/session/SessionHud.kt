@@ -250,8 +250,10 @@ private fun DiagRow(label: String, value: String) {
 
 private fun formatIcePathBadge(raw: String?): String {
     return when (raw?.lowercase()) {
-        "p2p", "lan" -> "P2P"
-        "turn" -> "TURN"
+        "p2p" -> "P2P"
+        "lan" -> "LAN"
+        "ipv6" -> "IPv6"
+        "relay", "turn" -> "TURN"
         null, "", "unknown" -> ""
         else -> raw
     }

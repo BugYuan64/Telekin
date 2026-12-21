@@ -22,6 +22,10 @@ object MouseController {
     private val _cursor = MutableStateFlow(NormalizedPoint(0.5f, 0.5f))
     val cursor: StateFlow<NormalizedPoint> = _cursor.asStateFlow()
 
+    private val _buttons = MutableStateFlow<Set<PointerButton>>(emptySet())
+    /** 当前处于按下状态的鼠标按键（供界面按钮图标与指针样式实时反馈）。 */
+    val buttons: StateFlow<Set<PointerButton>> = _buttons.asStateFlow()
+
     val currentCursor: NormalizedPoint
         get() = _cursor.value
 
@@ -33,6 +37,7 @@ object MouseController {
         activeToken = tokenCounter
         bridge = coreBridge
         heldButtons.clear()
+        _buttons.value = emptySet()
         _cursor.value = NormalizedPoint(0.5f, 0.5f)
         tokenCounter
     }
@@ -43,6 +48,7 @@ object MouseController {
             activeToken = null
             bridge = null
             heldButtons.clear()
+            _buttons.value = emptySet()
         }
     }
 
@@ -77,9 +83,11 @@ object MouseController {
         x: Float = currentCursor.x,
         y: Float = currentCursor.y,
     ) {
-        synchronized(lock) {
+        val snapshot = synchronized(lock) {
             if (pressed) heldButtons.add(button) else heldButtons.remove(button)
+            heldButtons.toSet()
         }
+        _buttons.value = snapshot
         bridge?.sendMouseButton(
             button = button.toFfi(),
             pressed = pressed,
@@ -112,6 +120,7 @@ object MouseController {
         val toRelease = synchronized(lock) {
             heldButtons.toList().also { heldButtons.clear() }
         }
+        _buttons.value = emptySet()
         if (toRelease.isEmpty()) return
         val cur = currentCursor
         val target = bridge ?: return

@@ -9,61 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::ice::IceServerConfig;
 
 
-/// 兼容旧调用方的账号资料类型（v3 无账号模式不再使用，仅保留类型定义供共享模型引用）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UserProfile {
-    pub user_id: String,
-    pub email: String,
-    pub display_name: String,
-    pub created_at_ms: u64,
-}
-
-/// 控制端设备类型（历史设备目录模型，保留类型兼容）。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceKind {
-    Desktop,
-    Mobile,
-    Tablet,
-}
-
-/// 控制端操作系统（历史设备目录模型）。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceOs {
-    Windows,
-    Macos,
-    Linux,
-    Android,
-    Ios,
-    Web,
-}
-
-/// 控制端设备信息（历史设备目录模型）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClientDeviceInfo {
-    pub device_id: String,
-    pub display_name: String,
-    pub device_kind: DeviceKind,
-    pub os: DeviceOs,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_host_id: Option<String>,
-}
-
-/// 控制端设备摘要（历史设备目录模型）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ClientDeviceSummary {
-    pub device_id: String,
-    pub display_name: String,
-    pub device_kind: DeviceKind,
-    pub os: DeviceOs,
-    pub online: bool,
-    pub bound_at_ms: u64,
-    pub last_seen_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub linked_host_id: Option<String>,
-}
-
 /// 被控端单个显示器信息。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MonitorInfo {

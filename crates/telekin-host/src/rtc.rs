@@ -12,7 +12,6 @@
 //! 通过 Tokio 调度采集、编码和数据通道任务。上层信令负责账号认证、会话路由和重连。
 
 use std::collections::{HashSet, VecDeque};
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::{Duration, Instant};
@@ -996,7 +995,6 @@ pub struct HostRtcSession {
     /// 信令服务分配的会话标识，用于匹配 SDP、ICE 和结束通知。
     pub session_id: String,
     pc: Arc<RTCPeerConnection>,
-    rtc_failed: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
     input: Arc<Mutex<DesktopController>>,
 }
@@ -1127,12 +1125,9 @@ impl HostRtcSession {
         registry = register_default_interceptors(registry, &mut media_engine)
             .map_err(|e| format!("注册 WebRTC 拦截器失败: {e}"))?;
 
-        // 排除 Fake-IP TUN 和 IPv4 链路本地地址，避免发布不可达的候选。
+        // 过滤 Fake-IP / 虚拟代理网卡候选并启用 IPv4 + IPv6 UDP 收集；不修改系统代理或路由。
         let mut setting_engine = SettingEngine::default();
-        setting_engine.set_ip_filter(Box::new(|ip: IpAddr| match ip {
-            IpAddr::V4(ip) => !matches!(ip.octets(), [198, 18 | 19, ..] | [169, 254, ..]),
-            IpAddr::V6(_) => true,
-        }));
+        crate::net::configure_ice_setting_engine(&mut setting_engine);
         let api = APIBuilder::new()
             .with_setting_engine(setting_engine)
             .with_media_engine(media_engine)
@@ -1281,7 +1276,6 @@ impl HostRtcSession {
         }
 
         // 2. 暂时断线时释放人工输入；连接失败或关闭时结束推流并恢复显示设置。
-        let (rtc_failed_tx, rtc_failed) = watch::channel(false);
         {
             let sid = session_id.clone();
             let sd_tx = shutdown_tx.clone();
@@ -1289,7 +1283,6 @@ impl HostRtcSession {
             let file_receiver_ref = Arc::clone(&file_receiver);
             let features = Arc::clone(&features);
             let cfg_tx = stream_cfg_tx.clone();
-            let rtc_failed_tx_for_pc = rtc_failed_tx.clone();
             let signaling_tx_for_pc = signaling_tx.clone();
             let media_ready_tx_for_pc = media_ready_tx.clone();
             pc.on_peer_connection_state_change(Box::new(move |state| {
@@ -1299,7 +1292,6 @@ impl HostRtcSession {
                 let file_receiver_ref = Arc::clone(&file_receiver_ref);
                 let features = Arc::clone(&features);
                 let cfg_tx = cfg_tx.clone();
-                let rtc_failed_tx = rtc_failed_tx_for_pc.clone();
                 let signaling_tx = signaling_tx_for_pc.clone();
                 let media_ready_tx = media_ready_tx_for_pc.clone();
                 Box::pin(async move {
@@ -1343,7 +1335,6 @@ impl HostRtcSession {
                                         let _ = signaling_tx.send(close).await;
                                     });
                                 }
-                                rtc_failed_tx.send_replace(true);
                             }
                         }
                         _ => {}
@@ -1369,7 +1360,6 @@ impl HostRtcSession {
             let signaling_tx = signaling_tx.clone();
             let sd_tx = shutdown_tx.clone();
             let mut sd_rx = shutdown_rx.clone();
-            let rtc_failed_tx = rtc_failed_tx.clone();
 
             tokio::spawn(async move {
                 let (reply_tx, reply_rx) = oneshot::channel::<HostConsentDecision>();
@@ -1465,7 +1455,6 @@ impl HostRtcSession {
                             let _ = signaling_tx.send(close).await;
                         }
                         let _ = sd_tx.send(true);
-                        rtc_failed_tx.send_replace(true);
                     }
                 }
             });
@@ -2649,7 +2638,6 @@ impl HostRtcSession {
             },
             session_id,
             pc,
-            rtc_failed,
             shutdown_tx,
             input,
         })
@@ -2658,14 +2646,6 @@ impl HostRtcSession {
     /// 返回会话关闭信号（Failed/Closed 或 shutdown 后为 true）。
     pub fn subscribe_closed(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
-    }
-
-    /// 等待 RTC 失败以通知信令循环清理当前会话。
-    pub(crate) async fn wait_for_failure(&mut self) {
-        // `wait_for` 可在 select! 分支取消后安全重试。
-        if self.rtc_failed.wait_for(|failed| *failed).await.is_err() {
-            std::future::pending::<()>().await;
-        }
     }
 
     /// 为嵌入式宿主组件提供与 RTC 人类输入共用的桌面权威入口。

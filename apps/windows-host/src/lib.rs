@@ -77,11 +77,6 @@ fn build_config(settings: &HostSettings) -> Result<HostConfig, String> {
         .map_err(|_| "内置信令地址无效".to_string())?;
     Ok(HostConfig {
         signaling_url,
-        email: None,
-        password: None,
-        register_if_missing: false,
-        access_token: None,
-        token_file: telekin_host::config::state_dir().join("host-session.json"),
         host_id: telekin_host::config::default_host_id_for_machine(),
         display_name: telekin_host::config::default_display_name(),
         fps: 30,

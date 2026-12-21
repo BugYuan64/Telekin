@@ -219,6 +219,7 @@ private fun TelekinRoot(
     val initializing by coreBridge.initializing.collectAsState()
     val activeBinding by coreBridge.activeBinding.collectAsState()
     val sessionState by coreBridge.sessionState.collectAsState()
+    val frameReady by coreBridge.frameReady.collectAsState()
 
     var showPairing by rememberSaveable { mutableStateOf(false) }
     var fullscreenSession by rememberSaveable { mutableStateOf(false) }
@@ -250,8 +251,8 @@ private fun TelekinRoot(
     LaunchedEffect(inFullscreen, sessionRoute, prefs.darkTheme) {
         onWindowModeChanged(inFullscreen, sessionRoute, prefs.darkTheme)
     }
-    LaunchedEffect(sessionState, suppressHardwareKeys) {
-        onHardwareKeyboardStateChanged(sessionState == FfiSessionState.CONNECTED, suppressHardwareKeys)
+    LaunchedEffect(sessionState, frameReady, suppressHardwareKeys) {
+        onHardwareKeyboardStateChanged(sessionState == FfiSessionState.CONNECTED && frameReady, suppressHardwareKeys)
     }
 
     TelekinTheme(darkTheme = prefs.darkTheme) {

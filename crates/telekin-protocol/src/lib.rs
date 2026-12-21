@@ -7,14 +7,14 @@
 //! - `agent`：二合一观测、三方控制权与任务总结契约；
 //! - `ipc`：`telekin-host` 与 `telekin-mcp` 之间的本机 IPC 通信契约；
 //! - `media_frame`：4:4:4 / HDR10 / HEVC / AV1 二进制分片帧格式；
-//! - `quality` / `ice` / `auth`：画质策略、ICE 配置与通用校验。
+//! - `quality` / `ice` / `net`：画质策略、ICE 配置与候选过滤。
 
 pub mod agent;
-pub mod auth;
 pub mod control;
 pub mod ice;
 pub mod ipc;
 pub mod media_frame;
+pub mod net;
 pub mod pairing;
 pub mod quality;
 pub mod signaling;
@@ -35,10 +35,6 @@ pub use agent::{
     action_requires_observation, map_observation_point_to_native, recommend_observation_channel,
     validate_agent_request, validate_builtin_task_request, validate_point_in_bounds,
 };
-pub use auth::{
-    AuthValidationError, hash_token_digest, normalize_email, validate_email, validate_host_id,
-    validate_password,
-};
 pub use control::{
     AudioDeviceInfo, AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling,
     ClipboardSource, ColorDepth, ConsentStatus, ControlMessage, CursorShapeKind,
@@ -50,6 +46,7 @@ pub use control::{
     clamp_normalized_coord, sanitize_touch_points,
 };
 pub use ice::{IceServerConfig, default_ice_servers};
+pub use net::{is_usable_interface, is_usable_ip};
 pub use ipc::{DEFAULT_WINDOWS_IPC_PIPE, HostIpcRequest, HostIpcResponse, MAX_IPC_LINE_BYTES};
 pub use media_frame::{
     DEFAULT_MEDIA_CHUNK_PAYLOAD, MEDIA_FLAG_HDR10, MEDIA_FLAG_KEYFRAME, MEDIA_FLAG_YUV444,
@@ -62,7 +59,7 @@ pub use pairing::{
     auth_proof_sig_message, ed25519_public_key_from_private, ed25519_sign, ed25519_verify,
     generate_ed25519_keypair, host_authorized_sig_message, host_hello_sig_message, now_unix_ms,
     pair_accepted_sig_message, public_key_fingerprint, random_token_b64, sha256_hex,
-    validate_device_id, validate_public_key_b64, validate_signaling_url,
+    validate_device_id, validate_host_id, validate_public_key_b64, validate_signaling_url,
 };
 pub use quality::{
     QUALITY_BITRATE_MAX_KBPS, QUALITY_BITRATE_MIN_KBPS, QUALITY_BITRATE_ROUND_STEP_KBPS,
@@ -71,7 +68,4 @@ pub use quality::{
     QUALITY_PROTOCOL_FPS_MIN, QUALITY_REFERENCE_FPS, QUALITY_SCHEMA_VERSION, QualityTier,
     effective_bitrate_kbps, quality_fps_factor,
 };
-pub use signaling::{
-    ClientDeviceInfo, ClientDeviceSummary, DeviceKind, DeviceOs, ErrorCode, HostCapabilities,
-    HostSummary, MonitorInfo, SignalingMessage, UserProfile,
-};
+pub use signaling::{ErrorCode, HostCapabilities, HostSummary, MonitorInfo, SignalingMessage};

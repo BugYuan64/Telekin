@@ -1075,6 +1075,207 @@
       .qr-frame.scanned, .qr-frame.scanned::after, .qr-pill.scanned, .qr-pill.scanned .qr-pill-dot, .scan-pulse-dot, .control-dot { animation: none !important; }
     }
 
+
+    /* ---------- Main bound-device list & detail modal ---------- */
+    .app { align-items: flex-start; }
+    .app main { margin: auto; }
+    .bound-card {
+      margin-top: 14px;
+      padding: 14px 16px 12px;
+      border: 2.2px solid var(--ink);
+      border-radius: 20px 15px 21px 16px / 16px 21px 15px 20px;
+      background: var(--paper);
+      animation: fadeUp .3s var(--ease) .16s both;
+    }
+    .bound-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 8px;
+    }
+    .bound-card-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .bound-card-title .icon { color: var(--blue); font-size: 16px; }
+    .bound-count-pill {
+      min-width: 26px;
+      padding: 1px 8px;
+      text-align: center;
+      border: 1.8px solid var(--ink);
+      border-radius: 10px 7px 11px 8px / 8px 11px 7px 10px;
+      background: var(--paper-deep);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+    .bound-list { display: flex; flex-direction: column; gap: 6px; }
+    .main-device-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 8px;
+      border: 1.8px solid var(--ink);
+      border-radius: 14px 10px 15px 11px / 11px 15px 10px 14px;
+      background: var(--paper-deep);
+      color: var(--ink);
+      cursor: pointer;
+      text-align: left;
+      transition: transform .16s var(--ease), background .15s ease;
+      animation: none;
+    }
+    .main-device-item:hover { background: var(--paper); transform: translateY(-1px) rotate(-.25deg); }
+    .main-device-item:active { transform: scale(.98); }
+    .main-device-item .device-avatar { width: 34px; height: 34px; font-size: 13px; background: var(--paper); }
+    .main-device-item .info { flex: 1; min-width: 0; }
+    .main-device-item .name { font-size: 13px; font-weight: 700; color: var(--ink); overflow-wrap: anywhere; }
+    .main-device-item .meta { margin-top: 1px; font-size: 10.5px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
+    .main-device-item .chevron { color: var(--muted); font-size: 16px; flex: none; }
+    .bound-card .empty-note { padding: 11px 8px; }
+
+    /* Device detail modal */
+    .device-detail-card { max-width: 430px; }
+    .device-detail-hero {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 0 14px;
+    }
+    .device-detail-avatar {
+      width: 54px;
+      height: 54px;
+      display: grid;
+      place-items: center;
+      border: 2.4px solid var(--ink);
+      border-radius: 18px 13px 19px 14px / 14px 19px 13px 18px;
+      background: var(--blue);
+      color: var(--ink);
+      font-family: var(--hand);
+      font-size: 24px;
+      font-weight: 700;
+      transform: rotate(-2deg);
+    }
+    .device-detail-name {
+      margin-top: 8px;
+      font-family: var(--hand);
+      font-size: 25px;
+      font-weight: 700;
+      color: var(--ink);
+      text-align: center;
+      overflow-wrap: anywhere;
+    }
+    .device-detail-status {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+    .device-detail-rows { margin-bottom: 12px; }
+
+    @media (max-width: 520px) {
+      .bound-card { margin-top: 12px; padding: 12px 12px 10px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .bound-card { animation: none !important; }
+    }
+
+
+    /* ---------- Main page minimal frame: keep only outer window border ---------- */
+    .topbar { border-bottom: none; padding-right: 6px; }
+    .topbar-actions { gap: 4px; }
+    #gearBtn {
+      border: none;
+      background: transparent;
+      border-radius: 10px;
+      width: 36px;
+      height: 36px;
+    }
+    #gearBtn:hover { background: var(--paper-deep); transform: none; }
+    .win-btn, .win-btn:hover {
+      border: none;
+      background: transparent;
+      border-radius: 10px;
+      width: 38px;
+      height: 36px;
+      align-self: center;
+      color: var(--ink);
+    }
+    .win-btn:hover { background: var(--paper-deep); color: var(--ink); transform: none; }
+    .win-close:hover { background: var(--ink); color: var(--paper); }
+    .icon-btn:hover { border-color: transparent; background: var(--paper-deep); transform: none; }
+    .modal-close { border: none; background: transparent; }
+    .modal-close:hover { background: var(--paper-deep); color: var(--ink); transform: none; }
+    .modal-close:active { transform: scale(.92); }
+
+    .hero-card {
+      border: 1px solid rgba(10, 10, 10, .16);
+      border-radius: 22px 16px 24px 15px / 16px 23px 15px 22px;
+      transform: none;
+    }
+    .hero-card::before { display: none; }
+    .device-status {
+      border: none;
+      background: transparent;
+      padding: 2px 0;
+      transform: none;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .allow-row {
+      border-top: 1px solid rgba(10, 10, 10, .12);
+      border-bottom: 1px solid rgba(10, 10, 10, .12);
+    }
+    .primary-btn {
+      border: none;
+      border-radius: 16px 12px 18px 13px / 13px 18px 12px 16px;
+    }
+    .under-card {
+      border: none;
+      background: transparent;
+      padding: 6px 4px;
+      margin-top: 10px;
+    }
+    .bound-card {
+      border: 1px solid rgba(10, 10, 10, .14);
+      border-radius: 18px 13px 19px 14px / 14px 19px 13px 18px;
+      background: transparent;
+      padding: 12px 14px 8px;
+    }
+    .bound-card-head { border-bottom: 1px solid rgba(10, 10, 10, .10); }
+    .bound-count-pill {
+      border: none;
+      background: transparent;
+      padding: 0 2px;
+      color: var(--muted);
+      min-width: 0;
+    }
+    .main-device-item {
+      border: none;
+      border-bottom: 1px solid rgba(10, 10, 10, .10);
+      border-radius: 10px;
+      background: transparent;
+      padding: 8px 4px;
+    }
+    .main-device-item:last-child { border-bottom: none; }
+    .main-device-item:hover { background: var(--paper-deep); transform: none; }
+    .main-device-item .device-avatar {
+      border: none;
+      background: var(--paper-deep);
+      border-radius: 10px;
+    }
+    .bound-card .empty-note { border: none; background: transparent; padding: 10px 4px; }
+
+    /* Device detail modal: keep structure light as well */
+    .device-detail-card { border-width: 1.6px; }
+    .device-detail-avatar { border: none; }
+    .device-detail-rows { border: 1px solid rgba(10, 10, 10, .14); }
+
   </style>
 </head>
 <body>
@@ -1279,7 +1480,7 @@
 
       <section class="hero-card" id="mainCard" aria-label="设备状态">
         <div class="device-head">
-          <div class="device-name" id="hostName">此电脑</div>
+          <div class="device-name" id="hostName">你好，此电脑</div>
           <div class="device-status">
             <span id="deviceStatusDot" class="status-dot"></span>
             <span id="deviceStatusText">正在读取状态...</span>
@@ -1308,6 +1509,19 @@
         <span class="sep" id="statusSep" hidden>·</span>
         <span id="activeSummary"></span>
       </div>
+
+      <section class="bound-card" id="mainDevicesCard" aria-label="已绑定设备">
+        <div class="bound-card-head">
+          <div class="bound-card-title">
+            <svg class="icon" aria-hidden="true"><use href="#i-smartphone"></use></svg>
+            已绑定设备
+          </div>
+          <span class="bound-count-pill" id="mainBoundCount">0</span>
+        </div>
+        <div class="bound-list" id="mainTrustedList">
+          <div class="empty-note">暂无已绑定手机</div>
+        </div>
+      </section>
     </main>
   </div>
 
@@ -1479,6 +1693,34 @@
     </div>
   </div>
 
+  <!-- 已绑定设备详情弹窗 -->
+  <div id="deviceModal" class="overlay" role="dialog" aria-modal="true" aria-labelledby="deviceModalTitle">
+    <div class="modal-card device-detail-card">
+      <div class="modal-head">
+        <div class="modal-title" id="deviceModalTitle">
+          <svg class="icon" aria-hidden="true"><use href="#i-smartphone"></use></svg>
+          设备详情
+        </div>
+        <button id="deviceModalClose" class="modal-close" type="button" aria-label="关闭设备详情">
+          <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+        </button>
+      </div>
+      <div class="device-detail-hero">
+        <span class="device-detail-avatar" id="deviceDetailAvatar">?</span>
+        <div class="device-detail-name" id="deviceDetailName">--</div>
+        <div class="device-detail-status" id="deviceDetailStatus">已绑定</div>
+      </div>
+      <div class="prompt-detail device-detail-rows">
+        <div class="prompt-row"><span class="k">设备名称</span><span class="v" id="deviceDetailFieldName">--</span></div>
+        <div class="prompt-row"><span class="k">设备标识</span><span class="v mono" id="deviceDetailId">--</span></div>
+        <div class="prompt-row"><span class="k">公钥指纹</span><span class="v mono" id="deviceDetailFingerprint">--</span></div>
+        <div class="prompt-row"><span class="k">绑定时间</span><span class="v" id="deviceDetailPairedAt">--</span></div>
+        <div class="prompt-row"><span class="k">连接状态</span><span class="v" id="deviceDetailConnState">--</span></div>
+      </div>
+      <div class="prompt-note">该设备已通过本机信任列表授权；可在右上角设置中管理或移除绑定设备。</div>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script>
@@ -1623,16 +1865,18 @@
       const lifecycle = status?.lifecycle || "stopped";
       const name = status?.display_name || "此电脑";
       const controlling = lifecycle === "controlling";
-      $("hostName").textContent = name;
+      $("hostName").textContent = `你好，${name}`;
       $("aboutHostName").textContent = name;
 
       const controlCard = $("controlCard");
       const mainCard = $("mainCard");
       const statusLine = $("mainStatusLine");
+      const devicesCard = $("mainDevicesCard");
       if (controlCard && mainCard && statusLine) {
         controlCard.hidden = !controlling;
         mainCard.hidden = controlling;
         statusLine.hidden = controlling;
+        if (devicesCard) devicesCard.hidden = controlling;
         if (controlling) {
           $("controlControllerName").textContent = status?.active_controller_name || "已绑定手机";
           updateControlTimer();
@@ -2019,10 +2263,85 @@
       renderTrusted();
     }
 
+    function formatPairedAt(ms) {
+      const value = Number(ms);
+      if (!Number.isFinite(value) || value <= 0) return "--";
+      try {
+        return new Date(value).toLocaleString("zh-CN", {
+          year: "numeric", month: "2-digit", day: "2-digit",
+          hour: "2-digit", minute: "2-digit", hour12: false,
+        });
+      } catch (_) {
+        return new Date(value).toLocaleString();
+      }
+    }
+
+    function renderMainTrusted() {
+      const wrap = $("mainTrustedList");
+      const countEl = $("mainBoundCount");
+      if (!wrap || !countEl) return;
+      const count = trusted.length;
+      countEl.textContent = String(count);
+      if (count === 0) {
+        wrap.innerHTML = '<div class="empty-note">暂无已绑定手机，点击「绑定设备」让手机扫码绑定。</div>';
+        return;
+      }
+      wrap.innerHTML = "";
+      for (const item of trusted) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "device-item main-device-item";
+        const initial = (item.controller_name || "?").trim().slice(0, 1).toUpperCase() || "?";
+        const avatar = document.createElement("div");
+        avatar.className = "device-avatar";
+        avatar.textContent = initial;
+        const info = document.createElement("div");
+        info.className = "info";
+        const name = document.createElement("div");
+        name.className = "name";
+        name.textContent = item.controller_name || "Android 手机";
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.textContent = `${item.controller_id || "--"} · 指纹 ${item.fingerprint || "--"}`;
+        info.appendChild(name);
+        info.appendChild(meta);
+        const chevron = document.createElement("span");
+        chevron.className = "chevron";
+        chevron.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg>';
+        row.appendChild(avatar);
+        row.appendChild(info);
+        row.appendChild(chevron);
+        row.addEventListener("click", () => openDeviceDetail(item.controller_id));
+        wrap.appendChild(row);
+      }
+    }
+
+    function openDeviceDetail(controllerId) {
+      const item = trusted.find((entry) => entry.controller_id === controllerId);
+      if (!item) return;
+      const name = item.controller_name || "Android 手机";
+      $("deviceDetailAvatar").textContent = name.trim().slice(0, 1).toUpperCase() || "?";
+      $("deviceDetailName").textContent = name;
+      $("deviceDetailFieldName").textContent = name;
+      $("deviceDetailId").textContent = item.controller_id || "--";
+      $("deviceDetailFingerprint").textContent = item.fingerprint || "--";
+      $("deviceDetailPairedAt").textContent = formatPairedAt(item.paired_at_ms);
+      const controllingName = status?.lifecycle === "controlling" ? (status.active_controller_name || "") : "";
+      const isControlling = controllingName && controllingName === name;
+      $("deviceDetailConnState").textContent = isControlling ? "正在控制本机" : "已绑定 · 未连接";
+      $("deviceDetailStatus").textContent = isControlling ? "正在控制本机" : "已绑定设备";
+      $("deviceModal").classList.add("show");
+    }
+
+    function closeDeviceDetail() {
+      $("deviceModal").classList.remove("show");
+    }
+
     function renderTrusted() {
       const count = trusted.length;
       $("boundCount").textContent = String(count);
       $("revokeAllBtn").hidden = count === 0;
+      renderMainTrusted();
       const wrap = $("trustedList");
       if (count === 0) {
         wrap.innerHTML = '<div class="empty-note">暂无已绑定手机。点击主界面的「绑定设备」让手机扫码绑定。</div>';
@@ -2287,6 +2606,8 @@
 
     // Events
     $("gearBtn").addEventListener("click", openSheet);
+    $("deviceModalClose").addEventListener("click", closeDeviceDetail);
+    $("deviceModal").addEventListener("click", (e) => { if (e.target === $("deviceModal")) closeDeviceDetail(); });
     $("sheetClose").addEventListener("click", closeSheet);
     $("sheetModal").addEventListener("click", (e) => { if (e.target === $("sheetModal")) closeSheet(); });
 
@@ -2314,6 +2635,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       if ($("promptModal").classList.contains("show")) return;
+      if ($("deviceModal").classList.contains("show")) { closeDeviceDetail(); return; }
       if ($("qrModal").classList.contains("show")) closeQrModal();
       else if ($("sheetModal").classList.contains("show")) closeSheet();
     });

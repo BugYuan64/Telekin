@@ -221,6 +221,13 @@ class CoreBridge(context: Context) {
     private val _cursorHidden = MutableStateFlow(false)
     val cursorHidden: StateFlow<Boolean> = _cursorHidden.asStateFlow()
 
+    private val _cursorShape = MutableStateFlow(FfiCursorShape.DEFAULT)
+    val cursorShape: StateFlow<FfiCursorShape> = _cursorShape.asStateFlow()
+
+    /** 当前 Surface 是否已经渲染出至少一帧；画面出现前键鼠输入一律禁用。 */
+    private val _frameReady = MutableStateFlow(false)
+    val frameReady: StateFlow<Boolean> = _frameReady.asStateFlow()
+
     private val _renderedFps = MutableStateFlow(0)
     val renderedFps: StateFlow<Int> = _renderedFps.asStateFlow()
 
@@ -283,6 +290,7 @@ class CoreBridge(context: Context) {
         onDecoderConfigFallback = { codecMime, hdr10, yuv444, reason ->
             handleDecoderConfigFallback(codecMime, hdr10, yuv444, reason)
         },
+        onFrameAvailabilityChanged = { ready -> _frameReady.value = ready },
     )
 
     val audioPlayer: AudioPlayer = AudioPlayer(
@@ -320,6 +328,7 @@ class CoreBridge(context: Context) {
                     videoDecoder.auQueue.clear()
                     audioPlayer.setVoiceAec(false, appContext)
                     _renderedFps.value = 0
+                    _frameReady.value = false
                 }
                 FfiSessionState.IDLE, FfiSessionState.CLOSED -> {
                     resetSessionEphemeralState(clearHostId = false)
@@ -372,6 +381,9 @@ class CoreBridge(context: Context) {
             val hidden = !cursor.visible || cursor.shape == FfiCursorShape.HIDDEN
             if (_cursorHidden.value != hidden) {
                 _cursorHidden.value = hidden
+            }
+            if (_cursorShape.value != cursor.shape) {
+                _cursorShape.value = cursor.shape
             }
         }
 
@@ -546,6 +558,7 @@ class CoreBridge(context: Context) {
         _agentTask.value = null
         _agentRecentTasks.value = emptyList()
         _sessionState.value = FfiSessionState.CONNECTING
+        _frameReady.value = false
         syncSessionForegroundService(FfiSessionState.CONNECTING)
 
         bridgeScope.launch {
@@ -975,6 +988,7 @@ class CoreBridge(context: Context) {
     }
 
     fun sendPointerMove(x: Double, y: Double) {
+        if (!_frameReady.value) return
         val client = clientRef ?: return
         inputScope.launch {
             runCatching { client.sendPointerMove(x.coerceIn(0.0, 1.0), y.coerceIn(0.0, 1.0)) }
@@ -982,6 +996,7 @@ class CoreBridge(context: Context) {
     }
 
     fun sendPointerRelative(dx: Double, dy: Double) {
+        if (!_frameReady.value) return
         val client = clientRef ?: return
         if (!dx.isFinite() || !dy.isFinite()) return
         inputScope.launch { runCatching { client.sendPointerRelative(dx, dy) } }
@@ -993,6 +1008,7 @@ class CoreBridge(context: Context) {
         x: Double? = null,
         y: Double? = null,
     ) {
+        if (pressed && !_frameReady.value) return
         val client = clientRef ?: return
         inputScope.launch {
             runCatching {
@@ -1007,23 +1023,27 @@ class CoreBridge(context: Context) {
     }
 
     fun sendMouseWheel(deltaX: Double, deltaY: Double) {
+        if (!_frameReady.value) return
         val client = clientRef ?: return
         inputScope.launch { runCatching { client.sendMouseWheel(deltaX, deltaY) } }
     }
 
     fun sendKey(code: String, pressed: Boolean) {
+        if (pressed && !_frameReady.value) return
         val client = clientRef ?: return
         if (code.isBlank()) return
         inputScope.launch { runCatching { client.sendKey(code, pressed) } }
     }
 
     fun sendShortcut(codes: List<String>) {
+        if (!_frameReady.value) return
         val client = clientRef ?: return
         if (codes.isEmpty()) return
         inputScope.launch { runCatching { client.sendShortcut(codes) } }
     }
 
     fun sendText(text: String) {
+        if (!_frameReady.value) return
         val client = clientRef ?: return
         if (text.isEmpty()) return
         inputScope.launch { runCatching { client.sendText(text) } }
@@ -1149,6 +1169,8 @@ class CoreBridge(context: Context) {
         _renderedFps.value = 0
         _videoSize.value = 0 to 0
         _cursorHidden.value = false
+        _cursorShape.value = FfiCursorShape.DEFAULT
+        _frameReady.value = false
         _remoteClipboard.value = ""
         videoDecoder.auQueue.clear()
         audioPlayer.setVoiceAec(false, appContext)

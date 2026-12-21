@@ -20,6 +20,7 @@ pub mod identity;
 pub mod input;
 pub mod ipc_server;
 pub mod media_transport;
+pub mod net;
 pub mod observation_image;
 pub mod rtc;
 pub mod service;

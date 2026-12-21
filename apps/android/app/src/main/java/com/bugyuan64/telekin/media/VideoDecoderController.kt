@@ -455,6 +455,7 @@ class VideoDecoderController(
     private val onRenderedFps: (Int) -> Unit,
     private val onError: ((String) -> Unit)? = null,
     private val onDecoderConfigFallback: ((codecMime: String, hdr10: Boolean, yuv444: Boolean, reason: String) -> Unit)? = null,
+    private val onFrameAvailabilityChanged: ((Boolean) -> Unit)? = null,
 ) {
     val auQueue: VideoAuQueue = VideoAuQueue()
 
@@ -491,7 +492,14 @@ class VideoDecoderController(
     private var renderedSinceConfigure: Int = 0
     private var stallReported: Boolean = false
     private var drainTicksRemaining: Int = 0
+    private var frameAvailable: Boolean = false
     private val bufferInfo = MediaCodec.BufferInfo()
+
+    private fun setFrameAvailable(available: Boolean) {
+        if (frameAvailable == available) return
+        frameAvailable = available
+        onFrameAvailabilityChanged?.invoke(available)
+    }
 
     init {
         workerHandler.sendEmptyMessageDelayed(MSG_FPS_TICK, FPS_REPORT_INTERVAL_MS)
@@ -897,6 +905,7 @@ class VideoDecoderController(
                         if (render) {
                             renderedFramesInWindow++
                             renderedSinceConfigure++
+                            if (renderedSinceConfigure == 1) setFrameAvailable(true)
                         }
                         drained++
                     }
@@ -1190,6 +1199,7 @@ class VideoDecoderController(
     }
 
     private fun stopAndReleaseCodec() {
+        setFrameAvailable(false)
         configuredAtMs = 0L
         fedSinceConfigure = 0
         renderedSinceConfigure = 0

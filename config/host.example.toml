@@ -48,8 +48,5 @@ disable_ipc = false
 # disabled_encoders = ["amf"]
 # disabled_codecs = ["h265"]
 
-# 兼容旧版登录字段保留为空；新架构使用二维码 + Ed25519 设备签名，无需账号。
-# email / password / access_token / token_file 等保持默认即可。
-
 # 调试开关：启用后发送合成动画测试画面，不捕获物理屏幕
 test_pattern = false

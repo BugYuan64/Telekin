@@ -4,7 +4,7 @@
 //! - 绕开浏览器原生 WebRTC RTP 管线对 8-bit 4:2:0 的硬限制，复用现有 P2P/TURN
 //!   加密 WebRTC DataChannel (`media_raw`) 传输高精度编码帧；
 //! - 定义固定 24 字节小端序帧头，将单帧按安全 SCTP MTU（默认 14 KiB）切片并支持确定性解包；
-//! - 保持纯 Rust 零外部依赖，便于与前端 `apps/web/src/media/MediaFrameAssembler.ts` 逐字节对齐。
+//! - 保持纯 Rust 零外部依赖，供主机发送端与 Android 控制端重组器逐字节对齐。
 
 use crate::control::{ChromaSubsampling, ColorDepth, VideoCodec};
 

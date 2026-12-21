@@ -1,4 +1,6 @@
 # Telekin 低内存 VPS 轻量生产镜像（本地交叉编译静态 musl 二进制，零持久化信令服务）
+# 生产 VPS 布局：/home/ubuntu/telekin/{Dockerfile,compose.yaml,bin/telekin-signaling,config/...}
+# 本地模板部署可参考 README「信令服务端」；compose 示例默认使用 Dockerfile.server 多阶段构建。
 FROM alpine:latest
 
 RUN addgroup -g 1000 -S telekin \

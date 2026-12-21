@@ -553,6 +553,11 @@ private fun QualitySwitchRow(
                 color = tokens.textSecondary,
             )
         }
-        InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        Box(
+            modifier = Modifier.width(58.dp),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        }
     }
 }

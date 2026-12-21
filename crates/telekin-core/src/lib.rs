@@ -11,6 +11,7 @@ pub mod controller;
 pub mod error;
 pub mod input;
 pub mod media;
+pub mod net;
 pub mod session;
 pub mod types;
 
@@ -31,21 +32,19 @@ pub use media::{
 };
 pub use session::{TelekinCoreClient, filter_stream_options_with_caps};
 pub use types::{
-    AudioOpusPacket, AuthSession, BoundHost, ClipboardSnapshot, ConsentSnapshot,
-    ControllerIdentity, CoreListener, CursorSnapshot, DevicesList, EmailCodeResult,
-    FileTransferSnapshot, FileTransferStatus, NoopCoreListener, PairingResult, SessionState,
-    SessionStats, SignalingState, StreamOptions, TouchMode, VideoAccessUnit,
-    VideoCodecCapability, VideoConfig,
+    AudioOpusPacket, BoundHost, ClipboardSnapshot, ConsentSnapshot, ControllerIdentity,
+    CoreListener, CursorSnapshot, FileTransferSnapshot, FileTransferStatus, NoopCoreListener,
+    PairingResult, SessionState, SessionStats, SignalingState, StreamOptions, TouchMode,
+    VideoAccessUnit, VideoCodecCapability, VideoConfig,
 };
 
 pub use telekin_protocol::{
     AgentReportSnapshot, AgentStepRecord, AgentTaskReport, AgentTaskStatus, BuiltinAgentTaskRequest,
-    AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClientDeviceInfo,
-    ClientDeviceSummary, ColorDepth, ConsentStatus, ControlOwnershipMode, ControlOwnershipState,
-    CursorShapeKind, DeviceKind, DeviceOs, ErrorCode, FILE_CHANNEL_LABEL, FileConflictPolicy,
-    HostCapabilities, HostFeatureState, HostSummary, IceServerConfig, MEDIA_CHANNEL_LABEL,
-    MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode, MonitorInfo, MouseButtonKind,
-    POINTER_CHANNEL_LABEL, PrivacyScreenMode, QualityTier, SignalingMessage, StreamConfig,
-    TouchEventPhase, TouchPoint, UserProfile, VideoCodec, effective_bitrate_kbps,
+    AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ColorDepth, ConsentStatus,
+    ControlOwnershipMode, ControlOwnershipState, CursorShapeKind, ErrorCode, FILE_CHANNEL_LABEL,
+    FileConflictPolicy, HostCapabilities, HostFeatureState, HostSummary, IceServerConfig,
+    MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode, MonitorInfo,
+    MouseButtonKind, POINTER_CHANNEL_LABEL, PrivacyScreenMode, QualityTier, SignalingMessage,
+    StreamConfig, TouchEventPhase, TouchPoint, VideoCodec, effective_bitrate_kbps,
     quality_fps_factor,
 };

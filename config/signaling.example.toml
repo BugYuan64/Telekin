@@ -7,17 +7,24 @@ listen_addr = "0.0.0.0:9000"
 # 无需 data_dir / database_url / mail / static_dir 等配置。
 
 # ICE (STUN / TURN) 服务器列表
-[[ice_servers]]
-urls = [
-    "stun:stun.l.google.com:19302",
-    "stun:stun.cloudflare.com:3478",
-]
+# 全部 STUN/TURN URL 会并发探测，任一地址不可达都会等到约 5 秒超时；
+# 生产部署优先只配置自建 coturn 的 STUN/TURN，避免堆叠不可达的公共服务器。
 
-# 如需公网蜂窝网络稳定兜底，请取消注释并填入自建 TURN 服务器
+# 自建 STUN（与 coturn 的 listening-port=3478 配套）
+[[ice_servers]]
+urls = ["stun:<TURN_HOST>:3478"]
+
+# 可选：自建 STUN 不可用时的公共 STUN 兜底（按需取消注释）
 # [[ice_servers]]
 # urls = [
-#     "turn:<TURN_HOST>:3478?transport=udp",
-#     "turn:<TURN_HOST>:3478?transport=tcp",
+#     "stun:stun.miwifi.com:3478",
+#     "stun:stun.cloudflare.com:3478",
 # ]
-# username = "<TURN_USERNAME>"
-# credential = "<TURN_CREDENTIAL>"
+
+# 自建 TURN（对称型 NAT / 蜂窝网络兜底）
+# 当前 WebRTC 客户端只支持 TURN/UDP，不支持 TURN/TCP 或 TURN/TLS，请勿配置 ?transport=tcp 或 turns:
+# 客户端会同时收集 IPv4 + IPv6 UDP 候选；IPv6 直连无需 STUN 支持 AAAA，但 TURN relay 目前为 IPv4-only
+[[ice_servers]]
+urls = ["turn:<TURN_HOST>:3478?transport=udp"]
+username = "<TURN_USERNAME>"
+credential = "<TURN_CREDENTIAL>"

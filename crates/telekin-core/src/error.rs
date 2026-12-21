@@ -33,7 +33,7 @@ pub fn error_code_str(code: ErrorCode) -> &'static str {
 /// Telekin 控制器核心错误枚举。
 #[derive(Debug, Error)]
 pub enum CoreError {
-    /// 账号注册、登录、令牌校验或鉴权失败。
+    /// 设备签名/鉴权校验或信令授权失败。
     #[error("认证错误: {message}")]
     Auth {
         code: Option<ErrorCode>,

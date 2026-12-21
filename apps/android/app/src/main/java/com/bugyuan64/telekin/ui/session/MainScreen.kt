@@ -120,12 +120,15 @@ fun MainScreen(
     val consentState by coreBridge.consentState.collectAsState()
     val prefs by coreBridge.prefsStore.state.collectAsState()
     val cursorPosition by MouseController.cursor.collectAsState()
+    val pressedButtons by MouseController.buttons.collectAsState()
+    val frameReady by coreBridge.frameReady.collectAsState()
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "Windows 电脑"
     val connected = sessionState == FfiSessionState.CONNECTED
     val pendingConsent = sessionState == FfiSessionState.PENDING_CONSENT ||
         consentState?.status == FfiConsentStatus.PENDING
     val connecting = CoreBridge.isSessionActive(sessionState) && !connected
+    val inputEnabled = connected && frameReady
     val failed = sessionState == FfiSessionState.FAILED ||
         sessionState == FfiSessionState.CLOSED ||
         sessionState == FfiSessionState.IDLE
@@ -252,6 +255,7 @@ fun MainScreen(
                 )
                 Text(
                     text = when {
+                        connected && !frameReady -> "已连接 · 正在加载画面..."
                         connected -> "已连接 · 下方触摸板可操控鼠标"
                         pendingConsent -> "等待电脑端确认..."
                         connecting -> "正在连接电脑..."
@@ -385,6 +389,15 @@ fun MainScreen(
                                 }
                             }
                         }
+                    } else if (!frameReady) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xCC0A0A0A)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            FrameLoadingOverlay(compact = true, showCard = false, darkBackground = true)
+                        }
                     }
                 }
             }
@@ -516,7 +529,14 @@ fun MainScreen(
                         CompactStatCell(
                             icon = LucideIcons.Network,
                             label = "码流",
-                            value = stats?.icePath?.uppercase(Locale.ROOT)?.ifBlank { "--" } ?: "--",
+                            value = when (stats?.icePath?.lowercase(Locale.ROOT)) {
+                                "p2p" -> "P2P"
+                                "lan" -> "LAN"
+                                "ipv6" -> "IPv6"
+                                "relay", "turn" -> "TURN"
+                                null, "", "unknown" -> "--"
+                                else -> stats?.icePath?.uppercase(Locale.ROOT) ?: "--"
+                            },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -540,7 +560,7 @@ fun MainScreen(
                     .fillMaxWidth()
                     .weight(1f)
                     .heightIn(min = 120.dp)
-                    .alpha(if (connected) 1f else 0.55f)
+                    .alpha(if (inputEnabled) 1f else 0.55f)
                     .inkSurface(
                         fill = tokens.surface,
                         borderColor = tokens.textPrimary,
@@ -556,14 +576,15 @@ fun MainScreen(
                             .weight(1f)
                             .onSizeChanged { touchpadSize = it }
                             .pointerInteropFilter { event ->
-                                if (connected) touchController.onTouchEvent(event) else true
+                                if (inputEnabled) touchController.onTouchEvent(event) else true
                             },
                     ) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            if (connected) {
+                            if (inputEnabled) {
                                 val x = cursorPosition.x * size.width
                                 val y = cursorPosition.y * size.height
                                 val r = 5.5.dp.toPx()
+                                val pressed = pressedButtons.isNotEmpty()
                                 drawCircle(color = Color(0xFFFCFBF9), radius = r + 1.6.dp.toPx(), center = Offset(x, y))
                                 drawCircle(
                                     color = Color(0xFF1E90FF),
@@ -576,6 +597,14 @@ fun MainScreen(
                                     center = Offset(x, y),
                                     style = Stroke(width = 1.8.dp.toPx()),
                                 )
+                                if (pressed) {
+                                    drawCircle(
+                                        color = Color(0xFF1E90FF),
+                                        radius = r + 4.5.dp.toPx(),
+                                        center = Offset(x, y),
+                                        style = Stroke(width = 2.dp.toPx()),
+                                    )
+                                }
                             }
                         }
                         Column(
@@ -586,14 +615,22 @@ fun MainScreen(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
-                                text = if (connected) "触摸板" else "连接后可在此使用触摸板",
+                                text = when {
+                                    !connected -> "连接后可在此使用触摸板"
+                                    !frameReady -> "正在加载画面"
+                                    else -> "触摸板"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = tokens.textSecondary,
                             )
                             if (connected) {
                                 Text(
-                                    text = "拖动移指针 · 轻点左键 · 长按拖拽 · 双指滚动",
+                                    text = if (!frameReady) {
+                                        "画面出现前键鼠操作暂不可用"
+                                    } else {
+                                        "拖动移指针 · 轻点左键 · 长按拖拽 · 双指滚动"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = tokens.textSecondary.copy(alpha = 0.72f),
                                     textAlign = TextAlign.Center,
@@ -616,7 +653,7 @@ fun MainScreen(
                             label = "中键",
                             icon = LucideIcons.Mouse,
                             button = PointerButton.MIDDLE,
-                            enabled = connected,
+                            enabled = inputEnabled,
                             modifier = Modifier.weight(1f),
                         )
                         Box(
@@ -627,9 +664,9 @@ fun MainScreen(
                         )
                         TouchpadMouseButton(
                             label = "右键",
-                            icon = LucideIcons.MousePointer2,
+                            icon = LucideIcons.MouseRight,
                             button = PointerButton.RIGHT,
-                            enabled = connected,
+                            enabled = inputEnabled,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -725,7 +762,7 @@ private fun TouchpadMouseButton(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             InkIcon(
-                icon = icon,
+                icon = if (pressed) LucideIcons.MousePointerClick else icon,
                 contentDescription = null,
                 tint = fg,
                 size = 16.dp,

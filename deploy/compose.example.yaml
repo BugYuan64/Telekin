@@ -1,5 +1,8 @@
 # Telekin 零持久化信令/配对服务 Docker Compose 非秘密模板
-# 复制为 compose.yaml 并在同目录准备 ./config/signaling.toml（及可选 ./config/turnserver.conf）
+# 在仓库根目录复制为 compose.yaml 后使用（build.context 为仓库根目录）：
+#   cp deploy/compose.example.yaml compose.yaml
+#   cp config/signaling.example.toml config/signaling.toml   # 填入真实配置，已 gitignore
+#   docker compose up -d --build
 # 服务端不保存任何账号/设备/配对文件，无需 data 卷。
 
 name: telekin

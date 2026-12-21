@@ -4,32 +4,5 @@
     <string name="notification_channel_session_desc">保持 Telekin 远程连接在后台活跃</string>
     <string name="notification_session_title">Telekin 远程控制中</string>
     <string name="notification_action_disconnect">断开连接</string>
-
-    <!-- Session service & lifecycle -->
-    <string name="notification_session_timeout">后台会话已超时断开</string>
-    <string name="notification_session_disconnected">远程会话已断开</string>
     <string name="service_timeout_detail">后台远程会话已达到最长保活时间并安全断开</string>
-    <string name="action_disconnect">断开连接</string>
-    <string name="action_reconnect">重新连接</string>
-    <string name="action_cancel">取消</string>
-
-    <!-- Network & credential security errors -->
-    <string name="error_cleartext_not_permitted">出于安全限制，不允许使用明文连接，请使用 HTTPS / WSS 地址</string>
-    <string name="error_tls_handshake_failed">安全连接校验失败，请检查服务器证书或网络环境</string>
-    <string name="error_secure_storage_unavailable">设备安全密钥库暂不可用，登录凭据仅保存在当前会话内存中</string>
-    <string name="error_server_session_mismatch">目标服务器地址已变更，请重新登录当前服务器</string>
-    <string name="error_service_timeout">后台会话服务已超时，连接已自动关闭</string>
-
-    <!-- Authentication labels -->
-    <string name="auth_label_login">登录</string>
-    <string name="auth_label_register">注册</string>
-    <string name="auth_label_logout">退出登录</string>
-    <string name="auth_label_email">邮箱</string>
-    <string name="auth_label_password">密码</string>
-    <string name="auth_label_verification_code">验证码</string>
-    <string name="auth_label_display_name">昵称</string>
-    <string name="auth_label_server_url">信令服务器地址</string>
-    <string name="auth_error_missing_credentials">请输入邮箱和密码</string>
-    <string name="auth_error_login_failed">登录失败</string>
-    <string name="auth_error_register_failed">注册失败</string>
 </resources>

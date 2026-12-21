@@ -257,13 +257,30 @@ private fun FloatingMouseButton(
             .semantics { contentDescription = "$label 鼠标按键" },
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = fg,
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            InkIcon(
+                icon = if (pressed) LucideIcons.MousePointerClick else mouseButtonIcon(button),
+                contentDescription = null,
+                tint = fg,
+                size = 15.dp,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = fg,
+            )
+        }
     }
+}
+
+private fun mouseButtonIcon(button: PointerButton): androidx.compose.ui.graphics.vector.ImageVector = when (button) {
+    PointerButton.LEFT -> LucideIcons.MouseLeft
+    PointerButton.RIGHT -> LucideIcons.MouseRight
+    PointerButton.MIDDLE -> LucideIcons.Mouse
 }
 
 private const val SCROLL_TRACK_GAIN = 2.4f

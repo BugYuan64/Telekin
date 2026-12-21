@@ -13,7 +13,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.12.3"
+version = "0.12.4"
 edition = "2024"
 license = "MIT"
 
@@ -33,7 +33,6 @@ futures-util = "0.3"
 base64 = "0.22"
 rand = { version = "0.8", features = ["getrandom"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-qrcode = "0.14"
 
 [profile.release]
 # 保持默认 unwind 以确保 telekin-ffi 边界 catch_unwind 安全，同时启用 thin LTO 与符号剥离缩减 Android .so 体积。

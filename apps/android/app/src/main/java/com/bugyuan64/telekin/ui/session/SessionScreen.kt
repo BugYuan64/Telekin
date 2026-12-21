@@ -127,8 +127,12 @@ fun SessionScreen(
     val featureState by coreBridge.featureState.collectAsState()
     val ownershipState by coreBridge.ownershipState.collectAsState()
     val agentTask by coreBridge.agentTask.collectAsState()
+    val frameReady by coreBridge.frameReady.collectAsState()
+    val cursorShape by coreBridge.cursorShape.collectAsState()
+    val pressedButtons by MouseController.buttons.collectAsState()
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "远程电脑"
+    val inputEnabled = sessionState == FfiSessionState.CONNECTED && frameReady
 
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
@@ -250,6 +254,13 @@ fun SessionScreen(
         onSuppressHardwareKeyboardChanged(drawerOpen || keyboardOpen)
     }
 
+    LaunchedEffect(inputEnabled) {
+        if (!inputEnabled) {
+            keyboardOpen = false
+            MouseController.releaseAll()
+        }
+    }
+
     BackHandler {
         when {
             drawerOpen -> drawerOpen = false
@@ -285,7 +296,7 @@ fun SessionScreen(
             RemoteVideoSurface(coreBridge = coreBridge, modifier = Modifier.fillMaxSize())
         }
 
-        if (sessionState == FfiSessionState.CONNECTED) {
+        if (inputEnabled) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -294,7 +305,9 @@ fun SessionScreen(
         }
 
         if (sessionState == FfiSessionState.CONNECTED && stageSize.width > 0 && stageSize.height > 0) {
-            VirtualCursorArrow(
+            VirtualCursorIndicator(
+                shape = cursorShape,
+                pressedButtons = pressedButtons,
                 widthDp = cursorWidthDp,
                 heightDp = cursorHeightDp,
                 modifier = Modifier
@@ -315,7 +328,18 @@ fun SessionScreen(
             )
         }
 
-        if (sessionState == FfiSessionState.CONNECTED && !keyboardOpen) {
+        if (sessionState == FfiSessionState.CONNECTED && !frameReady) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(tokens.scrimBackdrop),
+                contentAlignment = Alignment.Center,
+            ) {
+                FrameLoadingOverlay(showCard = true)
+            }
+        }
+
+        if (inputEnabled && !keyboardOpen) {
             TrackpadMouseButtons(
                 onMouseButton = { button, pressed ->
                     val cur = MouseController.currentCursor
@@ -328,7 +352,7 @@ fun SessionScreen(
             )
         }
 
-        if (sessionState == FfiSessionState.CONNECTED && floatingMouseVisible) {
+        if (inputEnabled && floatingMouseVisible) {
             FloatingMouseOverlay(
                 onMouseButton = { button, pressed ->
                     val cur = MouseController.currentCursor
@@ -475,7 +499,7 @@ fun SessionScreen(
             }
         }
 
-        if (sessionState == FfiSessionState.CONNECTED && keyboardOpen) {
+        if (inputEnabled && keyboardOpen) {
             PcKeyboardOverlay(
                 onKey = { code, pressed -> coreBridge.sendKey(code, pressed) },
                 onSendText = { text -> coreBridge.sendText(text) },
@@ -575,38 +599,6 @@ private fun Modifier.clickableReset(onClick: () -> Unit): Modifier =
         if (event.action == android.view.MotionEvent.ACTION_UP) onClick()
         true
     })
-
-@Composable
-private fun VirtualCursorArrow(
-    widthDp: Float,
-    heightDp: Float,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(modifier = modifier.size(width = widthDp.dp, height = heightDp.dp)) {
-        val w = size.width
-        val h = size.height
-        val arrowPath = Path().apply {
-            moveTo(0f, 0f)
-            lineTo(0f, h * 0.88f)
-            lineTo(w * 0.28f, h * 0.67f)
-            lineTo(w * 0.47f, h * 0.98f)
-            lineTo(w * 0.65f, h * 0.90f)
-            lineTo(w * 0.46f, h * 0.59f)
-            lineTo(w * 0.88f, h * 0.57f)
-            close()
-        }
-        drawPath(path = arrowPath, color = CURSOR_FILL_COLOR, style = Fill)
-        drawPath(
-            path = arrowPath,
-            color = CURSOR_STROKE_COLOR,
-            style = Stroke(
-                width = (h * 0.095f).coerceIn(1.8f, 3.4f),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round,
-            ),
-        )
-    }
-}
 
 @Composable
 private fun HandProgressSpinner(modifier: Modifier = Modifier) {

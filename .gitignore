@@ -2,7 +2,6 @@
 /target/
 **/target/
 apps/windows-host/target/
-Cargo.lock
 
 # Tauri generated mobile projects (built cleanly in CI or via tauri android init)
 apps/windows-host/gen/
@@ -18,23 +17,25 @@ apps/android/app/src/main/jniLibs/
 *.jks
 *.p12
 
-# Node / Web
-node_modules/
-**/node_modules/
-*.tsbuildinfo
-
 # Local config & secrets (keep *.example.* templates tracked)
 *.local.toml
 *.local.json
+/config/host.toml
+/config/signaling.toml
+/config/turnserver.conf
+/compose.yaml
 .env
 .env.*
 !.env.example
 
-# Logs & temporary artifacts
+# Logs, local tooling & release scratch artifacts
 *.log
 /tmp/
 /.tmp/
 /.codex-briefs/
+/.playwright-mcp/
+/release-assets/
+/release-notes.md
 
 # IDE & OS
 .vscode/

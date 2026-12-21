@@ -148,7 +148,6 @@ impl HostRunOptions {
 struct ActiveSession {
     session: HostRtcSession,
     closed_rx: watch::Receiver<bool>,
-    controller_id: String,
 }
 
 /// 运行被控端信令主循环；直到 `options.shutdown` 变为 true 后返回。
@@ -158,6 +157,9 @@ pub async fn run_host_agent(
     resolved_encoder: ResolvedEncoder,
     mut options: HostRunOptions,
 ) {
+    // 统一由被控端运行时确保 Windows UDP 入站放行规则，覆盖桌面壳、服务与 CLI。
+    // 无管理员权限时静默失败，不阻塞启动；仅在 Windows 生效。
+    let _ = crate::net::ensure_self_firewall_rule();
     let state_dir = crate::config::state_dir();
     let mut identity = match HostIdentity::load_or_create(&state_dir, &config.display_name) {
         Ok(identity) => identity,
@@ -228,9 +230,6 @@ pub async fn run_host_agent(
                     backoff_secs = (backoff_secs * 2).min(8);
                 }
             }
-            ConnectionExit::ReconnectImmediately => {
-                backoff_secs = 1;
-            }
         }
     }
     let _ = agent_hub.cancel_builtin_task(None).await;
@@ -247,7 +246,6 @@ pub async fn run_host_agent(
 enum ConnectionExit {
     Stopped,
     Retryable(String),
-    ReconnectImmediately,
 }
 
 fn make_qr(identity: &HostIdentity, config: &HostConfig) -> Result<PairingQr, String> {
@@ -391,7 +389,6 @@ async fn run_connection(
             _ = options.shutdown.changed() => {
                 if *options.shutdown.borrow() {
                     cleanup_session(&mut active_session).await;
-                    active_closed = None;
                     writer.abort();
                     return ConnectionExit::Stopped;
                 }
@@ -772,11 +769,7 @@ async fn run_connection(
                             Ok(session) => {
                                 let closed_rx = session.subscribe_closed();
                                 active_closed = Some(closed_rx.clone());
-                                active_session = Some(ActiveSession {
-                                    session,
-                                    closed_rx,
-                                    controller_id: controller_id.clone(),
-                                });
+                                active_session = Some(ActiveSession { session, closed_rx });
                                 (options.on_status)(HostAgentStatus::Controlling {
                                     host_id: identity.host_id.clone(),
                                     controller_id,

@@ -8,7 +8,6 @@ description = "Platform-independent Telekin remote desktop controller core (WebS
 [dependencies]
 bytes = "1.10"
 futures-util.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 serde.workspace = true
 serde_json.workspace = true
 telekin-protocol = { path = "../telekin-protocol" }
@@ -19,6 +18,7 @@ tokio-util = "0.7"
 tracing.workspace = true
 uuid.workspace = true
 webrtc = "0.12"
+webrtc-ice = "0.12"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }

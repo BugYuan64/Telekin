@@ -2,6 +2,7 @@ package com.bugyuan64.telekin.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -253,7 +254,7 @@ fun SettingsScreen(
                 InfoRow("协议版本", "v3（二维码配对 / 设备签名鉴权 / Agent 三方控制权）")
                 InkDivider(color = tokens.textPrimary.copy(alpha = 0.14f))
                 Text(
-                    text = "Telekin 远程控制安卓端：扫码绑定 Windows 电脑，主页面顶部实时显示电脑窗口，点击即可全屏横屏控制；控制中心保留完整画质/编解码/帧率、显示器、剪贴板/文件、隐私屏/SAS 与内置/外部 Agent 操控面板。",
+                    text = "Telekin 远程控制安卓端：扫码绑定 Windows 电脑，主页面顶部实时显示电脑窗口（仅展示，点击下方按钮进入全屏横屏控制）；首帧到达前禁用键鼠输入并显示加载状态；控制中心保留完整画质/编解码/帧率、显示器、剪贴板/文件、隐私屏/SAS 与内置/外部 Agent 操控面板。",
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.textSecondary,
                 )
@@ -338,7 +339,12 @@ private fun SwitchRow(
                 color = tokens.textSecondary,
             )
         }
-        InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        Box(
+            modifier = Modifier.width(58.dp),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        }
     }
 }
 
