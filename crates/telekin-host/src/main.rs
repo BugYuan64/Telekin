@@ -147,6 +147,9 @@ fn log_status(status: HostAgentStatus) {
         HostAgentStatus::Controlling { controller_name, .. } => {
             println!("[Telekin] 手机 {controller_name} 已连接");
         }
+        HostAgentStatus::AlreadyBound {
+            controller_name, ..
+        } => info!(%controller_name, "该设备已绑定，已复用现有绑定"),
         HostAgentStatus::Connecting => info!("正在连接信令服务..."),
         HostAgentStatus::Stopped => info!("被控端已停止"),
         HostAgentStatus::Error { message } => warn!(%message, "被控端异常"),

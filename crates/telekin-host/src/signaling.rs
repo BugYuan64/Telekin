@@ -96,6 +96,11 @@ pub enum HostAgentStatus {
         controller_id: String,
         controller_name: String,
     },
+    /// 已绑定的手机重新扫描二维码：主机自动复用现有绑定并通知界面显示“该设备已绑定”。
+    AlreadyBound {
+        controller_id: String,
+        controller_name: String,
+    },
     Error {
         message: String,
     },
@@ -136,6 +141,9 @@ impl HostRunOptions {
                     controller_name,
                     ..
                 } => info!(%host_id, %controller_name, "手机已连接控制"),
+                HostAgentStatus::AlreadyBound {
+                    controller_name, ..
+                } => info!(%controller_name, "已绑定手机重复请求配对，已复用现有绑定"),
                 HostAgentStatus::Connecting => info!("正在连接信令服务..."),
                 HostAgentStatus::Stopped => info!("被控端已停止"),
                 HostAgentStatus::Error { message } => error!(%message, "被控端异常"),
@@ -246,6 +254,44 @@ pub async fn run_host_agent(
 enum ConnectionExit {
     Stopped,
     Retryable(String),
+}
+
+/// 构造并向信令服务发送配对确认（含主机签名），供首次配对与已绑定设备复用路径共用。
+fn send_pair_accepted(
+    out_tx: &mpsc::Sender<SignalingMessage>,
+    identity: &HostIdentity,
+    controller_id: &str,
+    controller_public_key: &str,
+    monitors: &[MonitorInfo],
+    capabilities: &HostCapabilities,
+    ice_servers: &[IceServerConfig],
+) -> bool {
+    let ts = now_unix_ms();
+    let host_signature = match ed25519_sign(
+        &identity.host_private_key,
+        &pair_accepted_sig_message(
+            &identity.host_id,
+            controller_id,
+            controller_public_key,
+            ts,
+        ),
+    ) {
+        Ok(sig) => sig,
+        Err(err) => {
+            warn!(%err, "主机配对签名失败");
+            return false;
+        }
+    };
+    let _ = out_tx.try_send(SignalingMessage::PairAccepted {
+        host_id: identity.host_id.clone(),
+        controller_id: controller_id.to_string(),
+        host_signature,
+        timestamp_ms: ts,
+        monitors: monitors.to_vec(),
+        capabilities: capabilities.clone(),
+        ice_servers: ice_servers.to_vec(),
+    });
+    true
 }
 
 fn make_qr(identity: &HostIdentity, config: &HostConfig) -> Result<PairingQr, String> {
@@ -526,6 +572,39 @@ async fn run_connection(
                             });
                             continue;
                         }
+                        let already_bound = trusted
+                            .find(&controller_id)
+                            .is_some_and(|entry| entry.controller_public_key == controller_public_key)
+                            || session_allowed
+                                .get(&controller_id)
+                                .is_some_and(|(_, public_key)| public_key == &controller_public_key);
+                        if already_bound {
+                            // 该手机已在本机绑定列表中：不再重复弹出配对确认，自动复用现有信任关系。
+                            let _ = send_pair_accepted(
+                                &out_tx,
+                                identity,
+                                &controller_id,
+                                &controller_public_key,
+                                monitors,
+                                capabilities,
+                                &ice_servers,
+                            );
+                            (options.on_status)(HostAgentStatus::AlreadyBound {
+                                controller_id: controller_id.clone(),
+                                controller_name: controller_name.clone(),
+                            });
+                            if let Ok(qr) = make_qr(identity, config) {
+                                current_qr = Some(qr);
+                                emit_online(
+                                    options,
+                                    config,
+                                    identity,
+                                    current_qr.as_ref().unwrap(),
+                                    trusted,
+                                );
+                            }
+                            continue;
+                        }
                         let fingerprint = public_key_fingerprint(&controller_public_key).unwrap_or_default();
                         let decision = ask_prompt(
                             options,
@@ -566,31 +645,17 @@ async fn run_connection(
                                         (controller_name.clone(), controller_public_key.clone()),
                                     );
                                 }
-                                let ts = now_unix_ms();
-                                let host_signature = match ed25519_sign(
-                                    &identity.host_private_key,
-                                    &pair_accepted_sig_message(
-                                        &identity.host_id,
-                                        &controller_id,
-                                        &controller_public_key,
-                                        ts,
-                                    ),
+                                if !send_pair_accepted(
+                                    &out_tx,
+                                    identity,
+                                    &controller_id,
+                                    &controller_public_key,
+                                    monitors,
+                                    capabilities,
+                                    &ice_servers,
                                 ) {
-                                    Ok(sig) => sig,
-                                    Err(err) => {
-                                        warn!(%err, "主机配对签名失败");
-                                        continue;
-                                    }
-                                };
-                                let _ = out_tx.try_send(SignalingMessage::PairAccepted {
-                                    host_id: identity.host_id.clone(),
-                                    controller_id: controller_id.clone(),
-                                    host_signature,
-                                    timestamp_ms: ts,
-                                    monitors: monitors.to_vec(),
-                                    capabilities: capabilities.clone(),
-                                    ice_servers: ice_servers.clone(),
-                                });
+                                    continue;
+                                }
                                 // 配对码一次性消费后立即刷新，防止截图复用
                                 if let Ok(qr) = make_qr(identity, config) {
                                     current_qr = Some(qr);

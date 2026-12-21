@@ -98,6 +98,28 @@ fun FfiVideoCodec.toPref(): StreamCodecPreference = when (this) {
     FfiVideoCodec.AV1 -> StreamCodecPreference.AV1
 }
 
+/** 扫码配对结果：区分首次绑定与目标电脑已存在于本机绑定列表。 */
+data class PairWithQrOutcome(
+    val binding: BoundHostInfo,
+    val alreadyBound: Boolean,
+)
+
+private fun hostIdFromQrUri(qrUri: String): String? {
+    val trimmed = qrUri.trim()
+    val prefix = "telekin://pair?d="
+    if (!trimmed.startsWith(prefix)) return null
+    return runCatching {
+        val encoded = trimmed.substring(prefix.length)
+        val bytes = android.util.Base64.decode(
+            encoded,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+        )
+        org.json.JSONObject(String(bytes, Charsets.UTF_8))
+            .optString("hid")
+            .takeIf { it.isNotBlank() }
+    }.getOrNull()
+}
+
 fun FfiVideoCodec.toMimeType(): String = when (this) {
     FfiVideoCodec.H264 -> MIME_VIDEO_AVC
     FfiVideoCodec.H265 -> MIME_VIDEO_HEVC
@@ -527,8 +549,18 @@ class CoreBridge(context: Context) {
         caps
     }
 
-    suspend fun pairWithQr(qrUri: String): Result<BoundHostInfo> = withContext(Dispatchers.IO) {
+    suspend fun pairWithQr(qrUri: String): Result<PairWithQrOutcome> = withContext(Dispatchers.IO) {
         _errorMessage.value = null
+        val existingByQr = hostIdFromQrUri(qrUri)?.let { hostId ->
+            _bindings.value.firstOrNull { it.hostId == hostId }
+                ?: pairingStore.loadBindings().firstOrNull { it.hostId == hostId }
+        }
+        if (existingByQr != null) {
+            // 本机已经绑定该电脑：不再向电脑端重复发起配对请求，直接提示已绑定。
+            _bindings.value = pairingStore.loadBindings()
+            _signalingState.value = FfiSignalingState.DISCONNECTED
+            return@withContext Result.success(PairWithQrOutcome(existingByQr, alreadyBound = true))
+        }
         _signalingState.value = FfiSignalingState.CONNECTING
         try {
             val client = ensureClient()
@@ -537,7 +569,7 @@ class CoreBridge(context: Context) {
             _signalingState.value = FfiSignalingState.DISCONNECTED
             val binding = pairingStore.addBinding(result)
             _bindings.value = pairingStore.loadBindings()
-            Result.success(binding)
+            Result.success(PairWithQrOutcome(binding, alreadyBound = false))
         } catch (t: Throwable) {
             _signalingState.value = FfiSignalingState.ERROR
             val msg = formatThrowable(t, "扫码配对失败")
@@ -887,6 +919,13 @@ class CoreBridge(context: Context) {
 
     fun requestKeyframe() {
         bridgeScope.launch { runCatching { clientRef?.requestKeyframe() } }
+    }
+
+    /** 加载首帧超时兜底：重建解码器并请求新的关键帧。 */
+    fun recoverVideoPipeline() {
+        if (!isSessionActive(_sessionState.value)) return
+        videoDecoder.forceRecover()
+        requestKeyframe()
     }
 
     fun setPrivacyScreen(enabled: Boolean) {

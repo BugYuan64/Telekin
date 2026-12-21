@@ -195,6 +195,12 @@ struct TrustedControllerDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct PairingAlreadyBoundEvent {
+    controller_id: String,
+    controller_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct PairingPromptEvent {
     request_id: String,
     kind: String,
@@ -365,6 +371,18 @@ impl HostManager {
                         s.host_id = Some(host_id);
                         s.active_controller_name = Some(controller_name);
                     });
+                }
+                HostAgentStatus::AlreadyBound {
+                    controller_id,
+                    controller_name,
+                } => {
+                    inner_status.emit(
+                        "host-pairing-already-bound",
+                        PairingAlreadyBoundEvent {
+                            controller_id,
+                            controller_name,
+                        },
+                    );
                 }
                 HostAgentStatus::Error { message } => {
                     inner_status.update_status(|s| {

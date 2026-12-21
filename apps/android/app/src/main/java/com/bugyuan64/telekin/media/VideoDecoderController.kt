@@ -487,6 +487,7 @@ class VideoDecoderController(
     private var renderedFramesInWindow: Int = 0
     private var fpsWindowStartMs: Long = SystemClock.elapsedRealtime()
     private var preferSoftwareCodec: Boolean = false
+    private var disableLowLatencyHints: Boolean = false
     private var configuredAtMs: Long = 0L
     private var fedSinceConfigure: Int = 0
     private var renderedSinceConfigure: Int = 0
@@ -595,6 +596,12 @@ class VideoDecoderController(
         }
     }
 
+    /** 控制端加载超时兜底：强制重建解码器并立即请求新的关键帧。 */
+    fun forceRecover() {
+        if (released.get()) return
+        workerHandler.obtainMessage(MSG_FORCE_RECOVER).sendToTarget()
+    }
+
     fun release() {
         if (!released.compareAndSet(false, true)) return
         surfaceCoordinator.onRelease()
@@ -682,6 +689,23 @@ class VideoDecoderController(
                 }
             }
 
+            MSG_FORCE_RECOVER -> {
+                Log.i(
+                    TAG,
+                    "forceRecover surface=${activeSurface != null} config=${desiredConfig != null} codec=${codec != null} fed=$fedSinceConfigure rendered=$renderedSinceConfigure",
+                )
+                stopAndReleaseCodec()
+                recoveryTracker.markWaitingForKeyframe()
+                stallReported = false
+                disableLowLatencyHints = false
+                reconfigureIfReady(forceReconfigure = true)
+                if (codec == null) {
+                    lastKeyframeRequestAtMs = 0L
+                    requestKeyframeThrottled()
+                }
+                if (!auQueue.isEmpty) scheduleImmediateDrain()
+            }
+
             MSG_RELEASE -> {
                 activeSurface = null
                 activeSurfaceId = null
@@ -708,6 +732,11 @@ class VideoDecoderController(
             activeSurfaceId = req.surfaceId
             surfaceCoordinator.markAttached(req.surfaceId)
             reconfigureIfReady(forceReconfigure = true)
+            // Surface 挂接后若尚未配置解码器，立即请求关键帧以提前唤醒主机编码器。
+            if (codec == null) {
+                lastKeyframeRequestAtMs = 0L
+                requestKeyframeThrottled()
+            }
             scheduleImmediateDrain()
         }
     }
@@ -905,7 +934,13 @@ class VideoDecoderController(
                         if (render) {
                             renderedFramesInWindow++
                             renderedSinceConfigure++
-                            if (renderedSinceConfigure == 1) setFrameAvailable(true)
+                            if (renderedSinceConfigure == 1) {
+                                Log.i(
+                                    TAG,
+                                    "first frame rendered after ${SystemClock.elapsedRealtime() - configuredAtMs}ms (software=$preferSoftwareCodec)",
+                                )
+                                setFrameAvailable(true)
+                            }
                         }
                         drained++
                     }
@@ -1008,7 +1043,12 @@ class VideoDecoderController(
                 runCatching { created.release() }
                 return
             }
-            var configuredOk = configureCodec(created, cfg, surface, enableLowLatencyHints = !isSoftware)
+            var configuredOk = configureCodec(
+                created,
+                cfg,
+                surface,
+                enableLowLatencyHints = !isSoftware && !disableLowLatencyHints,
+            )
             if (!configuredOk && !released.get() && !surfaceCoordinator.surfaceDetaching &&
                 surface.isValid && surfaceCoordinator.isSurfaceValidForCodec(surfaceId)
             ) {
@@ -1058,6 +1098,11 @@ class VideoDecoderController(
                 lastReportedHeight = cfg.height
                 onVideoSizeChanged(cfg.width, cfg.height)
             }
+            Log.i(
+                TAG,
+                "decoder configured mime=${cfg.codecMime} size=${cfg.width}x${cfg.height} software=$selectedSoftware",
+            )
+            lastKeyframeRequestAtMs = 0L
             requestKeyframeThrottled()
         } catch (t: Throwable) {
             runCatching { created.release() }
@@ -1085,6 +1130,12 @@ class VideoDecoderController(
         return try {
             val (formatWidth, formatHeight) = alignedVideoSize(mediaCodec, cfg)
             val format = MediaFormat.createVideoFormat(cfg.codecMime, formatWidth, formatHeight)
+            // 部分硬件解码器默认输入缓冲过小，高分辨率首帧 IDR 会直接入队失败；预留充裕上限。
+            val suggestedInputBytes = cfg.width.toLong() * cfg.height.toLong()
+            format.setInteger(
+                MediaFormat.KEY_MAX_INPUT_SIZE,
+                suggestedInputBytes.coerceIn(2L * 1024L * 1024L, 16L * 1024L * 1024L).toInt(),
+            )
             when {
                 cfg.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) -> {
                     if (cfg.sps.isNotEmpty()) {
@@ -1178,6 +1229,21 @@ class VideoDecoderController(
         if (now - configuredAtMs < DECODE_STALL_TIMEOUT_MS) return
         val cfg = desiredConfig ?: return
         if (!preferSoftwareCodec) {
+            if (!disableLowLatencyHints) {
+                Log.w(
+                    TAG,
+                    "No frames rendered after $fedSinceConfigure queued inputs; retry hardware decoder without low-latency hints",
+                )
+                disableLowLatencyHints = true
+                stopAndReleaseCodec()
+                recoveryTracker.markWaitingForKeyframe()
+                reconfigureIfReady(forceReconfigure = true)
+                if (codec != null) {
+                    lastKeyframeRequestAtMs = 0L
+                    requestKeyframeThrottled()
+                    return
+                }
+            }
             val swName = softwareDecoderName(cfg.codecMime)
             if (swName != null) {
                 Log.w(TAG, "No frames rendered after $fedSinceConfigure queued inputs; switching to software decoder $swName")
@@ -1293,13 +1359,14 @@ class VideoDecoderController(
         private const val MSG_DRAIN = 4
         private const val MSG_FPS_TICK = 5
         private const val MSG_RELEASE = 6
+        private const val MSG_FORCE_RECOVER = 7
 
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
         private const val MAX_OUTPUT_DRAIN_PER_TICK = 8
         private const val SHORT_DRAIN_DELAY_MS = 4L
         private const val SHORT_DRAIN_RETRY_DELAY_MS = 12L
         private const val KEYFRAME_REQUEST_COOLDOWN_MS = 1_000L
-        private const val DECODE_STALL_TIMEOUT_MS = 3_000L
+        private const val DECODE_STALL_TIMEOUT_MS = 2_000L
         private const val FPS_REPORT_INTERVAL_MS = 1_000L
         private const val SURFACE_DETACH_TIMEOUT_MS = 2_000L
         private const val RELEASE_TIMEOUT_MS = 800L

@@ -47,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -128,6 +129,7 @@ fun SessionScreen(
     val ownershipState by coreBridge.ownershipState.collectAsState()
     val agentTask by coreBridge.agentTask.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
+    var loadingSeconds by remember { mutableStateOf(0) }
     val cursorShape by coreBridge.cursorShape.collectAsState()
     val pressedButtons by MouseController.buttons.collectAsState()
 
@@ -254,6 +256,18 @@ fun SessionScreen(
         onSuppressHardwareKeyboardChanged(drawerOpen || keyboardOpen)
     }
 
+    LaunchedEffect(sessionState, frameReady) {
+        loadingSeconds = 0
+        if (sessionState != FfiSessionState.CONNECTED || frameReady) return@LaunchedEffect
+        while (!coreBridge.frameReady.value) {
+            delay(1000)
+            loadingSeconds += 1
+            if (loadingSeconds == 5 || loadingSeconds == 12) {
+                coreBridge.recoverVideoPipeline()
+            }
+        }
+    }
+
     LaunchedEffect(inputEnabled) {
         if (!inputEnabled) {
             keyboardOpen = false
@@ -335,7 +349,15 @@ fun SessionScreen(
                     .background(tokens.scrimBackdrop),
                 contentAlignment = Alignment.Center,
             ) {
-                FrameLoadingOverlay(showCard = true)
+                FrameLoadingOverlay(
+                    showCard = true,
+                    detail = when {
+                        !errorMessage.isNullOrBlank() && loadingSeconds >= 3 -> errorMessage
+                        loadingSeconds >= 5 -> "已等待 ${loadingSeconds}s · 正在自动重试解码器"
+                        loadingSeconds >= 2 -> "正在接收首帧 · ${loadingSeconds}s"
+                        else -> null
+                    },
+                )
             }
         }
 

@@ -45,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -122,6 +123,7 @@ fun MainScreen(
     val cursorPosition by MouseController.cursor.collectAsState()
     val pressedButtons by MouseController.buttons.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
+    var loadingSeconds by remember { mutableStateOf(0) }
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "Windows 电脑"
     val connected = sessionState == FfiSessionState.CONNECTED
@@ -213,6 +215,18 @@ fun MainScreen(
         if (!connected) {
             touchController.reset()
             MouseController.releaseAll()
+        }
+    }
+
+    LaunchedEffect(connected, frameReady) {
+        loadingSeconds = 0
+        if (!connected || frameReady) return@LaunchedEffect
+        while (!coreBridge.frameReady.value) {
+            delay(1000)
+            loadingSeconds += 1
+            if (loadingSeconds == 5 || loadingSeconds == 12) {
+                coreBridge.recoverVideoPipeline()
+            }
         }
     }
 
@@ -396,7 +410,17 @@ fun MainScreen(
                                 .background(Color(0xCC0A0A0A)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            FrameLoadingOverlay(compact = true, showCard = false, darkBackground = true)
+                            FrameLoadingOverlay(
+                                compact = true,
+                                showCard = false,
+                                darkBackground = true,
+                                detail = when {
+                                    !errorMessage.isNullOrBlank() && loadingSeconds >= 3 -> errorMessage
+                                    loadingSeconds >= 5 -> "已等待 ${loadingSeconds}s · 正在自动重试解码器"
+                                    loadingSeconds >= 2 -> "正在接收首帧 · ${loadingSeconds}s"
+                                    else -> null
+                                },
+                            )
                         }
                     }
                 }

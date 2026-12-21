@@ -45,6 +45,7 @@ fun FrameLoadingOverlay(
     compact: Boolean = false,
     showCard: Boolean = true,
     darkBackground: Boolean = false,
+    detail: String? = null,
 ) {
     val tokens = TelekinTheme.tokens
     val primaryText = if (darkBackground) Color(0xFFFCFBF9) else tokens.textPrimary
@@ -73,6 +74,15 @@ fun FrameLoadingOverlay(
                 Text(
                     text = "画面出现前键鼠操作已暂时禁用",
                     style = MaterialTheme.typography.bodySmall,
+                    color = secondaryText,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            if (!detail.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(if (compact) 3.dp else 8.dp))
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.labelSmall,
                     color = secondaryText,
                     textAlign = TextAlign.Center,
                 )

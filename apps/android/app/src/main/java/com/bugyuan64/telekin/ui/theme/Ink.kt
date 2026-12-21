@@ -393,7 +393,7 @@ fun InkSwitch(
         }
         Box(
             modifier = Modifier
-                .offset(x = thumbOffset, y = 4.dp)
+                .offset(x = thumbOffset)
                 .size(22.dp)
                 .drawBehind {
                     drawCircle(tokens.surface)

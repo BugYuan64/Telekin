@@ -134,6 +134,7 @@ fun PairingScreen(
     var permissionRequested by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var pairedBinding by remember { mutableStateOf<BoundHostInfo?>(null) }
+    var alreadyBound by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
     var hasFlash by remember { mutableStateOf(false) }
@@ -168,15 +169,17 @@ fun PairingScreen(
         if (busyFlag.get() || !handled.compareAndSet(false, true)) return
         busyFlag.set(true)
         busy = true
+        alreadyBound = false
         errorText = null
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         scope.launch {
             val result = coreBridge.pairWithQr(raw)
-            result.onSuccess { binding ->
-                pairedBinding = binding
+            result.onSuccess { outcome ->
+                alreadyBound = outcome.alreadyBound
+                pairedBinding = outcome.binding
                 scope.launch {
-                    delay(720)
-                    onPaired(binding)
+                    delay(if (outcome.alreadyBound) 1100 else 720)
+                    onPaired(outcome.binding)
                 }
             }.onFailure { err ->
                 busy = false
@@ -435,13 +438,21 @@ fun PairingScreen(
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = if (pairedBinding != null) "绑定成功" else "已识别二维码",
+                        text = when {
+                            alreadyBound -> "该设备已绑定"
+                            pairedBinding != null -> "绑定成功"
+                            else -> "已识别二维码"
+                        },
                         style = MaterialTheme.typography.headlineSmall,
                         color = tokens.textPrimary,
                     )
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = if (pairedBinding != null) "正在进入远程桌面主页面…" else "等待电脑端确认…",
+                        text = when {
+                            alreadyBound -> "本机已保存该电脑的绑定信息，无需重复绑定"
+                            pairedBinding != null -> "正在进入远程桌面主页面…"
+                            else -> "等待电脑端确认…"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = tokens.textSecondary,
                     )
@@ -476,16 +487,20 @@ fun PairingScreen(
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = if (pairedBinding != null) "绑定成功" else "已识别电脑端二维码",
+                            text = when {
+                                alreadyBound -> "该设备已绑定"
+                                pairedBinding != null -> "绑定成功"
+                                else -> "已识别电脑端二维码"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             color = tokens.textPrimary,
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (pairedBinding != null) {
-                                "已保存本机绑定信息，正在进入主页面…"
-                            } else {
-                                "请在电脑弹窗中点击「允许本次」或「始终信任」完成绑定"
+                            text = when {
+                                alreadyBound -> "该电脑已在本机绑定列表中，正在进入主页面…"
+                                pairedBinding != null -> "已保存本机绑定信息，正在进入主页面…"
+                                else -> "请在电脑弹窗中点击「允许本次」或「始终信任」完成绑定"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.textSecondary,

@@ -347,7 +347,8 @@ class TelekinSessionService : LifecycleService() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_stat_telekin)
+            .setColor(0xFF1E8FFF.toInt())
             .setContentTitle(title)
             .setContentText(body)
             .setContentIntent(contentPendingIntent)

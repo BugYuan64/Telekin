@@ -3045,6 +3045,8 @@ async fn run_video_pipeline(
     if !wait_for_media_ready(&mut media_ready_rx, &mut shutdown_rx).await {
         return;
     }
+    // 首次建连若硬件编码器长时间不出首帧，自动回退 libx264，避免控制端长期停在加载画面。
+    let mut active_encoder = resolved_encoder;
     let start = Instant::now();
     let mut frame_id = 0u32;
     let (commands, receiver) = std::sync::mpsc::channel::<CaptureCommand>();
@@ -3132,7 +3134,7 @@ async fn run_video_pipeline(
         let quality_level = state.effective_quality_level();
         let (encoder_pipe, mut au_rx) = match VideoEncoder::spawn_with_profile_input_and_quality(
             &config.ffmpeg_path,
-            resolved_encoder,
+            active_encoder,
             params,
             profile,
             &routing.features.codec_caps,
@@ -3154,6 +3156,10 @@ async fn run_video_pipeline(
                         current.generation = current.generation.wrapping_add(1);
                         true
                     });
+                } else if active_encoder != ResolvedEncoder::X264 {
+                    warn!(error = %err, encoder = active_encoder.label(), "编码器启动失败，回退 libx264");
+                    active_encoder = ResolvedEncoder::X264;
+                    continue;
                 } else {
                     warn!(error = %err, "启动 H.264 编码子管线失败，1 秒后重试");
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -3165,7 +3171,7 @@ async fn run_video_pipeline(
         // 与 spawn_with_profile_input_and_quality 共用编码器选择逻辑，避免单独推测高级配置的标签。
         let (label, _, _) = build_profile_ffmpeg_args_with_quality(
             profile,
-            resolved_encoder,
+            active_encoder,
             &routing.features.codec_caps,
             params.fps,
             params.bitrate_kbps,
@@ -3189,9 +3195,17 @@ async fn run_video_pipeline(
         let mut encoder_ended = false;
         let mut raw_needs_keyframe = true;
         let mut preset_health = EncoderPresetHealthTracker::default();
+        let mut saw_encoded_unit = false;
+        let mut first_frame_timed_out = false;
+        let first_frame_deadline = tokio::time::sleep(Duration::from_secs(4));
+        tokio::pin!(first_frame_deadline);
 
         loop {
             tokio::select! {
+                _ = &mut first_frame_deadline, if !saw_encoded_unit => {
+                    first_frame_timed_out = true;
+                    break;
+                }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
                         break;
@@ -3208,6 +3222,7 @@ async fn run_video_pipeline(
                         encoder_ended = true;
                         break;
                     };
+                    saw_encoded_unit = true;
                     if unit.is_keyframe {
                         routing.features.capture.record_idr();
                     } else if unit.produced_at.elapsed() > MAX_DELTA_FRAME_AGE {
@@ -3296,6 +3311,22 @@ async fn run_video_pipeline(
         drop(au_rx);
 
         counters.set_encoder(String::new());
+        if first_frame_timed_out && !*shutdown_rx.borrow() {
+            if profile != VideoEncodeProfile::default() {
+                warn!(?profile, "高级编码首帧超时，回退到 H.264");
+                routing.fallback(&state).await;
+            } else if active_encoder != ResolvedEncoder::X264 {
+                warn!(
+                    encoder = active_encoder.label(),
+                    "编码器 4 秒内未输出首帧，自动回退 libx264"
+                );
+                active_encoder = ResolvedEncoder::X264;
+            } else {
+                warn!("libx264 首帧超时，重建编码管线");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            continue;
+        }
         if encoder_ended && !*shutdown_rx.borrow() {
             let failed = capture_failed.load(Ordering::Relaxed);
             if failed {
