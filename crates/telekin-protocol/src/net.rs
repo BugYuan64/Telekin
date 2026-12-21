@@ -80,6 +80,67 @@ pub fn is_usable_interface(name: &str) -> bool {
         .any(|fragment| lower.contains(fragment))
 }
 
+/// 仅匹配代理 TUN / VPN / 隧道类网卡（不含 Hyper-V/VMware 等普通虚拟机虚拟网卡）。
+///
+/// 当系统存在真实物理网卡时，这些代理网卡的候选应被过滤；当系统只有唯一一块
+/// 虚拟机网卡（例如 CI 运行器或虚拟机）时，仍允许其作为连通路径。
+pub fn is_proxy_or_tunnel_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "meta tunnel",
+        "meta-tun",
+        "tun",
+        "tap",
+        "utun",
+        "ppp",
+        "wg",
+        "wintun",
+        "clash",
+        "mihomo",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "sing-box",
+        "singbox",
+        "openvpn",
+        "anyconnect",
+        "npcap",
+        "loopback",
+        "vpn",
+    ];
+    if BLOCKED_PREFIXES
+        .iter()
+        .any(|prefix| lower == *prefix || lower.starts_with(prefix))
+    {
+        return true;
+    }
+    if lower == "meta" || lower.starts_with("meta ") {
+        return true;
+    }
+    const BLOCKED_FRAGMENTS: &[&str] = &[
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "openvpn",
+        "anyconnect",
+        "vpn",
+        "proxy",
+        "tunnel",
+        "tap-windows",
+    ];
+    BLOCKED_FRAGMENTS
+        .iter()
+        .any(|fragment| lower.contains(fragment))
+}
+
 /// 过滤 Fake-IP / 链路本地 / 回环 / 组播 / 非全局 IPv6 地址。
 pub fn is_usable_ip(ip: IpAddr) -> bool {
     match ip {
@@ -132,6 +193,33 @@ mod tests {
             "Cisco AnyConnect Virtual Miniport Adapter",
         ] {
             assert!(!is_usable_interface(name), "expected filtered: {name}");
+        }
+    }
+
+    #[test]
+    fn distinguishes_proxy_tunnels_from_generic_vm_adapters() {
+        for name in [
+            "Meta",
+            "Meta Tunnel",
+            "Wintun",
+            "tun0",
+            "Clash",
+            "Tailscale",
+            "ZeroTier One",
+            "TAP-Windows Adapter V9",
+            "Cisco AnyConnect Virtual Miniport Adapter",
+        ] {
+            assert!(is_proxy_or_tunnel_interface(name), "expected proxy/tunnel: {name}");
+        }
+        for name in [
+            "WLAN",
+            "Ethernet",
+            "vEthernet (FSE HostVnic)",
+            "Hyper-V Virtual Ethernet Adapter",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            "VirtualBox Host-Only Ethernet Adapter",
+        ] {
+            assert!(!is_proxy_or_tunnel_interface(name), "expected non-tunnel: {name}");
         }
     }
 

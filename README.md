@@ -20,7 +20,7 @@ Telekin 是一个 **Android 控制 Windows 桌面** 的远程桌面工程：内�
 - **服务端零持久化（东京 VPS 可选部署）**：`telekin-signaling` 仅提供 `GET /api/health` 与 `GET /ws`，只在内存维护在线主机/会话/挑战状态并转发信令；无账号、无邮件、无数据库、无设备目录、无静态前端。重启后两端凭本地身份自动重连。
 - **连接与网络（代理零修改）**：
   - ICE 仅收集 **UDP4 + UDP6** 候选并禁用 loopback 候选；过滤回环、未指定、链路本地、组播/广播、`0.0.0.0/8` 与 Fake-IP `198.18.0.0/15`，IPv6 仅保留全局单播 `2000::/3`（排除 ULA 与链路本地）。
-  - 虚拟/代理网卡过滤：Android/Unix 按接口名屏蔽常见 TUN/TAP/WireGuard/PPP/容器/虚拟机/代理网卡；Windows 被控端通过 `GetAdaptersAddresses` 按网卡名称、描述和类型屏蔽对应 IP。只影响 Telekin 自身的 ICE 候选，不修改系统代理、TUN 或路由表。
+  - 虚拟/代理网卡过滤：Android/Unix 按接口名屏蔽常见 TUN/TAP/WireGuard/PPP/容器/虚拟机/代理网卡；Windows 被控端通过 `GetAdaptersAddresses` 按网卡名称、描述和类型屏蔽对应 IP：存在真实物理网卡时过滤全部虚拟/代理网卡，若系统只有虚拟网卡（虚拟机或 CI 运行器）则只过滤代理/TUN/VPN 隧道，避免误伤唯一连通路径。只影响 Telekin 自身的 ICE 候选，不修改系统代理、TUN 或路由表。
   - 线路显示：`TURN` 中继 > `IPv6` 直连 > 同网段 `LAN` > IPv4 `P2P` 打洞。
   - Windows 被控端启动时尝试为当前可执行文件添加名为 `Telekin Host (UDP)` 的 UDP 入站允许规则；无管理员权限时静默失败，首次监听可能触发 Windows Defender 询问（桌面壳、服务与 CLI 均覆盖）。
   - 当前 `webrtc-ice 0.12` 仅支持 TURN over UDP（`turn:...?transport=udp`），不支持 TURN/TCP 或 TURN/TLS；TUN 全路由 + 严格对称 NAT 环境下不保证直连，会自动回退 TURN 中继。

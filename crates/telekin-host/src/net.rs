@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 
-use telekin_protocol::{is_usable_interface, is_usable_ip};
+use telekin_protocol::{is_proxy_or_tunnel_interface, is_usable_interface, is_usable_ip};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc_ice::network_type::NetworkType;
 
@@ -104,29 +104,55 @@ fn blocked_adapter_ips() -> Vec<IpAddr> {
         return Vec::new();
     }
 
-    let mut blocked = Vec::new();
+    struct AdapterEntry {
+        ips: Vec<IpAddr>,
+        broad_virtual: bool,
+        hard_virtual: bool,
+    }
+
+    let mut entries = Vec::new();
     let mut current = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     unsafe {
         while !current.is_null() {
             let adapter = &*current;
             let friendly = read_wide(adapter.FriendlyName);
             let description = read_wide(adapter.Description);
-            let is_virtual = matches!(
+            let if_type_blocked = matches!(
                 adapter.IfType,
                 IF_TYPE_PPP | IF_TYPE_SOFTWARE_LOOPBACK | IF_TYPE_TUNNEL
-            ) || adapter.TunnelType.0 != 0
+            ) || adapter.TunnelType.0 != 0;
+            let hard_virtual = if_type_blocked
+                || is_proxy_or_tunnel_interface(&friendly)
+                || is_proxy_or_tunnel_interface(&description);
+            let broad_virtual = if_type_blocked
                 || !is_usable_interface(&friendly)
                 || !is_usable_interface(&description);
-            if is_virtual {
-                let mut unicast = adapter.FirstUnicastAddress;
-                while !unicast.is_null() {
-                    if let Some(ip) = read_ip((*unicast).Address.lpSockaddr) {
-                        blocked.push(ip);
-                    }
-                    unicast = (*unicast).Next;
+            let mut ips = Vec::new();
+            let mut unicast = adapter.FirstUnicastAddress;
+            while !unicast.is_null() {
+                if let Some(ip) = read_ip((*unicast).Address.lpSockaddr) {
+                    ips.push(ip);
                 }
+                unicast = (*unicast).Next;
             }
+            entries.push(AdapterEntry {
+                ips,
+                broad_virtual,
+                hard_virtual,
+            });
             current = adapter.Next;
+        }
+    }
+
+    // 存在真实物理网卡时过滤所有虚拟/代理网卡；若系统只有虚拟网卡（虚拟机或 CI 运行器），
+    // 只过滤代理/TUN/VPN 隧道，避免把唯一的连通网卡误过滤。
+    let has_usable_physical = entries
+        .iter()
+        .any(|entry| !entry.broad_virtual && !entry.ips.is_empty());
+    let mut blocked = Vec::new();
+    for entry in entries {
+        if entry.hard_virtual || (has_usable_physical && entry.broad_virtual) {
+            blocked.extend(entry.ips);
         }
     }
     blocked

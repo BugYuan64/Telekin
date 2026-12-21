@@ -46,7 +46,7 @@ pub use control::{
     clamp_normalized_coord, sanitize_touch_points,
 };
 pub use ice::{IceServerConfig, default_ice_servers};
-pub use net::{is_usable_interface, is_usable_ip};
+pub use net::{is_proxy_or_tunnel_interface, is_usable_interface, is_usable_ip};
 pub use ipc::{DEFAULT_WINDOWS_IPC_PIPE, HostIpcRequest, HostIpcResponse, MAX_IPC_LINE_BYTES};
 pub use media_frame::{
     DEFAULT_MEDIA_CHUNK_PAYLOAD, MEDIA_FLAG_HDR10, MEDIA_FLAG_KEYFRAME, MEDIA_FLAG_YUV444,
