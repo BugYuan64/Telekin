@@ -50,13 +50,14 @@ jobs:
           grep -Fq "v$VER" 项目最终架构.md
 
       - name: Verify FFmpeg binary hash matches notice
-        shell: pwsh
+        shell: bash
         run: |
-          $ff = "apps/windows-host/resources/ffmpeg.exe"
-          if (-not (Test-Path $ff)) { throw "Missing bundled FFmpeg resource: $ff" }
-          $expected = "cad774d72c8bcae2189c29eedd3321a747533b9df30a08764920685517e994ca"
-          $actual = (Get-FileHash $ff -Algorithm SHA256).Hash.ToLower()
-          if ($actual -ne $expected) { throw "ffmpeg.exe SHA256 mismatch: $actual" }
+          set -euo pipefail
+          ff="apps/windows-host/resources/ffmpeg.exe"
+          expected="cad774d72c8bcae2189c29eedd3321a747533b9df30a08764920685517e994ca"
+          if [ ! -f "$ff" ]; then echo "Missing bundled FFmpeg resource: $ff" >&2; exit 1; fi
+          actual="$(sha256sum "$ff" | awk '{print $1}')"
+          if [ "$actual" != "$expected" ]; then echo "ffmpeg.exe SHA256 mismatch: $actual" >&2; exit 1; fi
 
   build-windows:
     name: Build Windows Host (Tauri minimal shell)
