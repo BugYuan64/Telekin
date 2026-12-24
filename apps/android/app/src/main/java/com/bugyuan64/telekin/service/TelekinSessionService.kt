@@ -1,11 +1,13 @@
 package com.bugyuan64.telekin.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -218,16 +220,29 @@ class TelekinSessionService : LifecycleService() {
             rttMs = coreBridge.stats.value?.rttMs?.toInt(),
             fps = coreBridge.renderedFps.value,
         )
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
+        val serviceType = foregroundServiceType()
         return try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
             isForeground = true
             true
         } catch (t: Throwable) {
+            // 若麦克风 FGS 类型因后台/权限时序被拒，降级为 dataSync 维持会话。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                serviceType != ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            ) {
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    )
+                    isForeground = true
+                    return true
+                } catch (fallback: Throwable) {
+                    Log.w(TAG, "Foreground dataSync fallback failed", fallback)
+                }
+            }
             Log.e(TAG, "Unable to enter foreground service state", t)
             isForeground = false
             stopWakeLockRenewal()
@@ -236,6 +251,20 @@ class TelekinSessionService : LifecycleService() {
             stopSelf()
             false
         }
+    }
+
+    private fun foregroundServiceType(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        var serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        val micEnabled = coreBridge.prefsStore.micUplinkEnabled
+        if (micGranted && micEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            serviceType = serviceType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        return serviceType
     }
 
     private fun satisfyForegroundContractForImmediateStop() {
@@ -515,6 +544,20 @@ class TelekinSessionService : LifecycleService() {
                 Log.e(TAG, "Unable to start TelekinSessionService", t)
                 onFailure?.invoke(t)
                 false
+            }
+        }
+
+        /** 重新进入前台并刷新 FGS 类型（麦克风权限/开关变化后调用）。 */
+        fun refresh(context: Context) {
+            if (!isRunning.get()) return
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, TelekinSessionService::class.java).apply {
+                action = ACTION_START
+            }
+            try {
+                ContextCompat.startForegroundService(appCtx, intent)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Unable to refresh TelekinSessionService", t)
             }
         }
 

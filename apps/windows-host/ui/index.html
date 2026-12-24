@@ -1735,6 +1735,7 @@
     let caps = null;
     let trusted = [];
     let promptId = null;
+    let serviceManagedWorker = false;
     let appVersion = "";
     let trustedSnapshotReady = false;
     let lastTrustedCount = 0;
@@ -1775,7 +1776,8 @@
     }
 
     function serviceRunning() {
-      return !!(caps && caps.service_running);
+      // 服务在用户会话中拉起本 worker 时，由本界面负责运行被控端。
+      return !serviceManagedWorker && !!(caps && caps.service_running);
     }
 
     function shortHostCode(hostId) {
@@ -2225,10 +2227,15 @@
         btn.disabled = false;
       });
       const isReconnect = event.kind === "reconnect";
-      $("promptTitle").textContent = isReconnect ? "已绑定手机请求重新连接" : "新手机请求配对";
-      $("promptSub").textContent = isReconnect
-        ? "请确认是否允许该设备重新连接本机"
-        : "请确认是否允许该设备绑定并控制本机";
+      const isSessionConsent = event.kind === "session_consent";
+      $("promptTitle").textContent = isSessionConsent
+        ? "手机请求接入当前会话"
+        : (isReconnect ? "已绑定手机请求重新连接" : "新手机请求配对");
+      $("promptSub").textContent = isSessionConsent
+        ? "请确认是否允许该设备接入本机桌面"
+        : (isReconnect
+          ? "请确认是否允许该设备重新连接本机"
+          : "请确认是否允许该设备绑定并控制本机");
       $("promptDeviceName").textContent = event.controller_name || "--";
       $("promptDeviceId").textContent = event.controller_id || "--";
       $("promptFingerprint").textContent = event.fingerprint || "--";
@@ -2584,6 +2591,7 @@
       try {
         const platform = await invoke("get_runtime_platform");
         appVersion = platform.app_version || "";
+        serviceManagedWorker = !!platform.service_managed;
         renderAbout();
 
         settings = normalizeSettings(await invoke("get_host_settings"));

@@ -126,6 +126,11 @@ class AudioPlayer(
         }
     }
 
+    /** 会话结束/重连时清空待播放队列，避免旧会话音频跨会话播放。 */
+    fun resetSession() {
+        synchronized(queueLock) { packetQueue.clear() }
+    }
+
     fun release() {
         if (!released.compareAndSet(false, true)) return
         synchronized(queueLock) { packetQueue.clear() }

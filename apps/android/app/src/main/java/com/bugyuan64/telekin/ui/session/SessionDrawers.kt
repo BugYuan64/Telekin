@@ -1,5 +1,6 @@
 package com.bugyuan64.telekin.ui.session
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -426,6 +427,16 @@ private fun OpsTabContent(
 @Composable
 private fun DisplayTabContent(coreBridge: CoreBridge) {
     val tokens = TelekinTheme.tokens
+    val context = LocalContext.current
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            coreBridge.setMicUplinkEnabled(true)
+        } else {
+            coreBridge.setMicUplinkEnabled(false)
+        }
+    }
     val streamOpts by coreBridge.currentStreamOptions.collectAsState()
     val hostInfo by coreBridge.hostInfo.collectAsState()
     val featureState by coreBridge.featureState.collectAsState()
@@ -505,6 +516,22 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
         subtitle = "开启语音降噪与动态限幅（非真 AEC）",
         checked = prefs.voiceAec,
         onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
+    )
+    DrawerSwitchRow(
+        title = "麦克风上行",
+        subtitle = if (prefs.micUplinkEnabled) {
+            "手机麦克风 16kHz 单声道实时发送到电脑播放"
+        } else {
+            "授权麦克风后把手机声音实时发送到电脑"
+        },
+        checked = prefs.micUplinkEnabled,
+        onCheckedChange = { enabled ->
+            if (enabled && !coreBridge.hasMicPermission()) {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            } else {
+                coreBridge.setMicUplinkEnabled(enabled)
+            }
+        },
     )
     DrawerSwitchRow(
         title = "静音被控端扬声器",

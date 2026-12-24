@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.12.7)'
+        description: 'Release tag name (e.g. v0.12.8)'
         required: true
-        default: 'v0.12.7'
+        default: 'v0.12.8'
 
 permissions:
   contents: write
@@ -366,13 +366,11 @@ jobs:
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### 使用说明
-          ### v0.12.7 更新
-          - **安全加固**：信令认证绑定控制端公钥，修复同 controller_id 不同公钥抢占会话；ControllerUnbind 需完成设备签名认证；主机吊销/解绑主动关闭会话；SDP Offer/Answer 增加设备 Ed25519 签名校验；收紧信令 URL 校验与 HostHello 时间戳窗口；WebSocket 帧/消息上限 256 KiB。
-          - **连接恢复**：修复 ICE Restart 候选与 Offer/Answer 顺序竞争，Restart 期间缓存本地候选并按序回放；主机暂存过早到达的远端候选；Renegotiation 失败不再直接关闭会话；连接握手支持取消，不再产生幽灵会话；HostBusy 自动重试；网络切换改为默认网络验证回调 + trailing debounce。
-          - **媒体与解码**：media_raw 关键帧使用 2500ms 空闲超时、16 MiB 预算与有序交付/关键帧屏障，丢帧自动请求关键帧；Android 首配 CSD 为空时等待关键帧参数集，运行期解码失败触发高级格式降级，接入 Surface detach 超时；宿主机按实际探测到的 HEVC/AV1 编码器选择后端，FPS 变更重建编码器。
-          - **控制通道**：超过 SCTP 上限的 control JSON 自动分片重组，修复剪贴板富文本/图片、Agent 报告快照、光标位图等大消息失败问题。
-          - **其他**：整合 Android 会话 epoch / 断开任务协调、触控与键鼠释放、扫码配对可取消、API Key 不落盘、Keystore 失败不再删除数据；Windows 被控端强制 allow_remote、IPC 观察遵循外部 Agent 策略、安装器改为 perMachine；Opus pre_skip 修正为 120；TURN 配置校验与模板端口扩展至 49160-49360。
-
+          ### v0.12.8 更新
+          - **架构级安全与部署**：会话级 `require_consent` 本机确认（Tauri/CLI 弹窗按公钥信任）；Windows 服务 Session 0 检测并在活动用户会话启动/看护 `--service-worker`（隐藏窗口，托盘可按需显示）；Named Pipe 创建时通过 `SECURITY_ATTRIBUTES` 设置显式 DACL；Tauri 移除 webview 任意 `ffmpeg_path` 执行面；安装器改为 perMachine。
+          - **麦克风上行**：Android 新增 `RECORD_AUDIO` 运行时权限与 `FOREGROUND_SERVICE_MICROPHONE` 前台服务类型，16kHz 单声道 16-bit PCM 20ms 帧经 `mic_up` DataChannel 发往 Windows，由被控端 `waveOut` 默认输出播放；Android 采集端尽力启用平台 `AcousticEchoCanceler`/`NoiseSuppressor`。
+          - **画质与体验**：Android 新增“实验性 10-bit HDR10”开关（关闭强制 SDR）；质量/码率滑块拖动结束才提交；会话切换清理音频队列并输出 A/V 首帧基线日志；AEC 文案与真实能力对齐。
+          - **连接与媒体**：SDP Offer/Answer 设备签名校验、ICE Restart 候选顺序修复、media_raw 关键帧空闲超时与有序交付、控制通道大消息分片、Android 会话纪元与解码器重置、编码器按实际后端探测，以及此前 v0.12.7 的安全与稳定性修复。
           - **Windows 被控端**：直接安装即可使用，安装包已内置裁剪静态版 FFmpeg，无需单独安装 FFmpeg 或配置路径。无边框暖白极简窗口仅保留最外层 3px 墨线边框，内部用淡细线分隔、按钮图标不套圆圈；顶部可拖动，右上角自定义最小化/关闭到托盘；主界面显示「你好，<电脑名>」、设备状态、已绑定设备列表（点击查看详情）、「允许远程连接」开关与「绑定设备」按钮。点击「绑定设备」弹出二维码，手机扫码后实时显示扫描/等待确认反馈，并在电脑弹窗选择「允许本次 / 始终信任 / 拒绝」。被控时显示「正在被操控」与实时操控时长；已绑定手机、Windows 服务/Agent 接入与高级文件目录收在右上角齿轮设置 →「系统与 Agent」中。
           - **Android 控制端**：首次打开点击「扫码绑定」扫描电脑二维码；暖白/墨黑主题、矩形二维码锁定框与扫描光束、识别成功/失败反馈与手电筒补光；绑定信息仅保存在手机本机。首页点击已绑定电脑的「进入」，主页面顶部实时显示电脑窗口（仅展示，不响应点击），点击「手机全屏横屏观看」按钮进入全屏横屏控制；连接后首帧到达前显示加载动效并禁用键鼠/触控板输入，首帧渲染后恢复；全屏虚拟光标同步 PC 光标形态与按键按下反馈；全屏采用触控板手势（拖动移指针、轻点左键、长按左键按住、双指缩放/滚动、三指中键、右下角右键/中键按钮）。
           - **服务端（自建）**：信令服务零持久化，仅内存路由；不需要账号、邮件、数据库或网页控制端。横跨不同网络需在云防火墙放行 UDP 3478 与 TURN 中继端口 UDP 49160-49360（客户端使用 TURN over UDP，不支持 TURN/TCP/TLS）。客户端优先 LAN/IPv6/P2P 直连并自动回退 TURN；虚拟网卡/Fake-IP 候选被只读过滤，不修改系统代理/TUN；Windows 被控端启动时尝试自动添加自身 UDP 入站防火墙规则（无管理员权限时静默失败）。虚拟显示器/虚拟 HID 驱动位于仓库 \`drivers/\`，需单独用 WDK 编译签名，不随安装包分发。

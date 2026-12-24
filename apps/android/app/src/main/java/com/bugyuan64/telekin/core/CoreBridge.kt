@@ -1,6 +1,8 @@
 package com.bugyuan64.telekin.core
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
@@ -12,6 +14,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.content.ContextCompat
 import com.bugyuan64.telekin.BuildConfig
 import com.bugyuan64.telekin.data.BoundHostInfo
 import com.bugyuan64.telekin.data.ControllerIdentity
@@ -24,6 +27,7 @@ import com.bugyuan64.telekin.media.LocalVideoCodecCap
 import com.bugyuan64.telekin.media.MIME_VIDEO_AV1
 import com.bugyuan64.telekin.media.MIME_VIDEO_AVC
 import com.bugyuan64.telekin.media.MIME_VIDEO_HEVC
+import com.bugyuan64.telekin.media.MicUplink
 import com.bugyuan64.telekin.media.MobileNetworkKind
 import com.bugyuan64.telekin.media.QualityMath
 import com.bugyuan64.telekin.media.QualityProfileInput
@@ -228,6 +232,15 @@ class CoreBridge(context: Context) {
 
     @Volatile
     var onRemoteCursorCallback: ((FfiCursorState) -> Unit)? = null
+    private val micLock = Any()
+    @Volatile
+    private var micUplink: MicUplink? = null
+    @Volatile
+    private var firstVideoArrivalMs: Long = 0L
+    @Volatile
+    private var firstAudioArrivalMs: Long = 0L
+    @Volatile
+    private var avBaselineLogged: Boolean = false
 
     private val _initializing = MutableStateFlow(true)
     val initializing: StateFlow<Boolean> = _initializing.asStateFlow()
@@ -374,10 +387,13 @@ class CoreBridge(context: Context) {
                 FfiSessionState.CONNECTED -> {
                     audioPlayer.setMuted(!prefsStore.audioEnabled)
                     audioPlayer.setVoiceAec(prefsStore.voiceAec, appContext)
+                    startMicUplinkIfReady()
                     bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
                 }
                 FfiSessionState.FAILED -> {
+                    stopMicUplink()
                     videoDecoder.resetForSession()
+                    audioPlayer.resetSession()
                     audioPlayer.setVoiceAec(false, appContext)
                     _renderedFps.value = 0
                     _frameReady.value = false
@@ -388,6 +404,30 @@ class CoreBridge(context: Context) {
                 else -> Unit
             }
             syncSessionForegroundService(state)
+        }
+
+        private fun noteVideoArrival() {
+            if (firstVideoArrivalMs == 0L) {
+                firstVideoArrivalMs = SystemClock.elapsedRealtime()
+                logAvBaselineIfReady()
+            }
+        }
+
+        private fun noteAudioArrival() {
+            if (firstAudioArrivalMs == 0L) {
+                firstAudioArrivalMs = SystemClock.elapsedRealtime()
+                logAvBaselineIfReady()
+            }
+        }
+
+        private fun logAvBaselineIfReady() {
+            if (!avBaselineLogged && firstVideoArrivalMs > 0L && firstAudioArrivalMs > 0L) {
+                avBaselineLogged = true
+                Log.i(
+                    TAG,
+                    "av_baseline first_video_delta_ms=${firstAudioArrivalMs - firstVideoArrivalMs}",
+                )
+            }
         }
 
         override fun onHostInfo(host: FfiHostSummary) {
@@ -411,6 +451,7 @@ class CoreBridge(context: Context) {
         }
 
         override fun onVideoAu(au: FfiVideoAu) {
+            noteVideoArrival()
             videoDecoder.enqueueAu(
                 EncodedAu(
                     data = au.data,
@@ -425,6 +466,7 @@ class CoreBridge(context: Context) {
         }
 
         override fun onAudioOpus(packet: FfiAudioOpus) {
+            noteAudioArrival()
             audioPlayer.enqueueOpus(opusFrame = packet.data, ptsUs = packet.ptsUs.toLong())
         }
 
@@ -665,6 +707,9 @@ class CoreBridge(context: Context) {
         _agentRecentTasks.value = emptyList()
         _sessionState.value = FfiSessionState.CONNECTING
         _frameReady.value = false
+        firstVideoArrivalMs = 0L
+        firstAudioArrivalMs = 0L
+        avBaselineLogged = false
         videoDecoder.resetForSession()
         syncSessionForegroundService(FfiSessionState.CONNECTING)
 
@@ -817,6 +862,15 @@ class CoreBridge(context: Context) {
         refreshStreamOptionsFromPrefs()
     }
 
+    /** 开关实验性 10-bit HDR10；关闭时回退 SDR 并立即应用。 */
+    fun setExperimentalHdr10Enabled(enabled: Boolean) {
+        prefsStore.experimentalHdr10Enabled = enabled
+        if (!enabled && prefsStore.defaultColorDepth == StreamColorDepthPreference.BIT10_HDR10) {
+            prefsStore.defaultColorDepth = StreamColorDepthPreference.BIT8
+        }
+        refreshStreamOptionsFromPrefs()
+    }
+
     fun setSessionAudioEnabled(enabled: Boolean) {
         prefsStore.audioEnabled = enabled
         refreshStreamOptionsFromPrefs()
@@ -828,6 +882,68 @@ class CoreBridge(context: Context) {
             audioProcessingMode = if (enabled) FfiAudioProcessingMode.VOICE_AEC else FfiAudioProcessingMode.RAW_STEREO,
         )
         applyStreamOptions(updated)
+        if (micUplink != null) {
+            stopMicUplink()
+            startMicUplinkIfReady()
+        }
+    }
+
+    fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /**
+     * 开关麦克风上行：需要 RECORD_AUDIO 权限；会话活跃时立即启停 16kHz 单声道采集。
+     * 返回是否已接受该设置（无权限时返回 false 并提示）。
+     */
+    fun setMicUplinkEnabled(enabled: Boolean): Boolean {
+        if (enabled && !hasMicPermission()) {
+            prefsStore.micUplinkEnabled = false
+            _errorMessage.value = "需要麦克风权限才能开启麦克风上行"
+            return false
+        }
+        prefsStore.micUplinkEnabled = enabled
+        if (enabled) {
+            startMicUplinkIfReady()
+        } else {
+            stopMicUplink()
+        }
+        if (isSessionActive(_sessionState.value)) {
+            TelekinSessionService.refresh(appContext)
+        }
+        return true
+    }
+
+    private fun startMicUplinkIfReady() {
+        if (!prefsStore.micUplinkEnabled || !hasMicPermission()) return
+        if (!isSessionActive(_sessionState.value)) return
+        val client = clientRef ?: return
+        synchronized(micLock) {
+            if (micUplink != null) return
+            val uplink = MicUplink { data ->
+                runCatching { client.sendMicFrame(data) }
+                    .onFailure { Log.w(TAG, "发送麦克风上行帧失败", it) }
+            }
+            if (uplink.start(enableAec = true)) {
+                micUplink = uplink
+                audioPlayer.setVoiceAec(true, appContext)
+            } else {
+                prefsStore.micUplinkEnabled = false
+                _errorMessage.value = "无法启动麦克风采集，请检查麦克风是否被占用"
+            }
+        }
+    }
+
+    private fun stopMicUplink() {
+        val uplink = synchronized(micLock) {
+            val current = micUplink
+            micUplink = null
+            current
+        }
+        uplink?.stop()
+        if (uplink != null && isSessionActive(_sessionState.value)) {
+            audioPlayer.setVoiceAec(prefsStore.voiceAec, appContext)
+        }
     }
 
     fun setSessionMuteHostAudio(muted: Boolean) {
@@ -890,7 +1006,11 @@ class CoreBridge(context: Context) {
             audioEnabled = snap.audioEnabled,
             codec = snap.defaultCodec.toFfi(),
             chroma = snap.defaultChroma.toFfi(),
-            colorDepth = snap.defaultColorDepth.toFfi(),
+            colorDepth = if (snap.experimentalHdr10Enabled) {
+                snap.defaultColorDepth.toFfi()
+            } else {
+                FfiColorDepth.BIT8
+            },
             embedCursor = false,
             audioProcessingMode = if (snap.voiceAec) {
                 FfiAudioProcessingMode.VOICE_AEC
@@ -908,7 +1028,11 @@ class CoreBridge(context: Context) {
         val input = QualityProfileInput(
             codec = opts.codec.toPref(),
             chroma = opts.chroma.toPref(),
-            colorDepth = opts.colorDepth.toPref(),
+            colorDepth = if (prefsStore.state.value.experimentalHdr10Enabled) {
+                opts.colorDepth.toPref()
+            } else {
+                StreamColorDepthPreference.BIT8
+            },
             bitrateKbps = opts.bitrateKbps.toInt(),
             maxWidth = opts.maxWidth?.toInt() ?: 0,
             fps = opts.fps.toInt(),
@@ -1276,6 +1400,7 @@ class CoreBridge(context: Context) {
     fun shutdown() {
         if (shutdownCalled) return
         shutdownCalled = true
+        stopMicUplink()
         syncSessionForegroundService(FfiSessionState.IDLE)
         runCatching { videoDecoder.release() }
         runCatching { audioPlayer.release() }
@@ -1308,8 +1433,13 @@ class CoreBridge(context: Context) {
         _cursorShape.value = FfiCursorShape.DEFAULT
         _cursorAsset.value = null
         _frameReady.value = false
+        stopMicUplink()
         _remoteClipboard.value = ""
+        firstVideoArrivalMs = 0L
+        firstAudioArrivalMs = 0L
+        avBaselineLogged = false
         videoDecoder.resetForSession()
+        audioPlayer.resetSession()
         audioPlayer.setVoiceAec(false, appContext)
     }
 

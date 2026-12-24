@@ -186,6 +186,8 @@ struct RuntimePlatformInfo {
     os: String,
     app_version: String,
     can_embed_host: bool,
+    /// 当前实例是否由 Windows 服务在用户会话中启动（此时 UI 负责运行被控端）。
+    service_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,6 +403,7 @@ impl HostManager {
                 let kind = match prompt.kind {
                     PairingPromptKind::NewPairing => "new_pairing",
                     PairingPromptKind::Reconnect => "reconnect",
+                    PairingPromptKind::SessionConsent => "session_consent",
                 }
                 .to_string();
                 let event = PairingPromptEvent {
@@ -519,24 +522,10 @@ pub fn run_embedded_service(config_path: Option<std::path::PathBuf>) -> Result<(
     let _ = tracing_subscriber::fmt().try_init();
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
     telekin_host::service::run_windows_service_dispatcher(move |shutdown| {
-        let result = (|| {
-            telekin_host::capture::enable_dpi_awareness();
-            let config = telekin_host::service::load_windows_service_config(config_path.as_deref())?;
-            let monitors = enumerate_monitors(config.test_pattern);
-            let encoder = telekin_host::encoder::probe_encoder(&config.ffmpeg_path, config.encoder)?;
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(|err| format!("创建 Windows 被控服务运行时失败（{err}）"))?;
-            let options = HostRunOptions {
-                shutdown,
-                commands: None,
-                on_status: Arc::new(|_| {}),
-                on_prompt: None,
-            };
-            runtime.block_on(run_host_agent(config, monitors, encoder, options));
-            Ok(())
-        })();
+        let result = telekin_host::service::run_service_host_session(
+            config_path.as_deref(),
+            shutdown,
+        );
         let _ = result_tx.send(result);
     })?;
     result_rx
@@ -561,12 +550,19 @@ async fn manage_windows_service(action: String) -> Result<system_bridge::Service
         .map_err(|err| format!("服务管理任务失败: {err}"))
 }
 
+fn service_worker_mode() -> bool {
+    std::env::var("TELEKIN_SERVICE_WORKER")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 fn get_runtime_platform() -> RuntimePlatformInfo {
     RuntimePlatformInfo {
         os: std::env::consts::OS.to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         can_embed_host: cfg!(target_os = "windows"),
+        service_managed: service_worker_mode(),
     }
 }
 
@@ -744,6 +740,11 @@ pub fn run() {
         .setup(move |app| {
             setup_manager.attach(app.handle().clone());
             setup_tray(app.handle(), Arc::clone(&setup_manager))?;
+            if service_worker_mode()
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let _ = window.hide();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

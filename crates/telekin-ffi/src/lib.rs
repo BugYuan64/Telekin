@@ -1117,6 +1117,12 @@ impl TelekinClient {
         });
     }
 
+    pub fn send_mic_frame(&self, data: Vec<u8>) -> Result<(), FfiError> {
+        guard_core_result("TelekinClient::send_mic_frame", || {
+            self.inner.send_mic_frame(data)
+        })
+    }
+
     pub fn send_pointer_move(&self, x: f64, y: f64) -> Result<(), FfiError> {
         guard_core_result("TelekinClient::send_pointer_move", || {
             self.inner.send_mouse_move(x, y)

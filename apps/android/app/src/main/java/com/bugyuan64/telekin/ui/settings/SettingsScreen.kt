@@ -1,5 +1,8 @@
 package com.bugyuan64.telekin.ui.settings
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -50,9 +54,19 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = TelekinTheme.tokens
+    val context = LocalContext.current
     val prefs by coreBridge.prefsStore.state.collectAsState()
     val identity by coreBridge.identity.collectAsState()
     val bindings by coreBridge.bindings.collectAsState()
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            coreBridge.setMicUplinkEnabled(true)
+        } else {
+            coreBridge.setMicUplinkEnabled(false)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -195,6 +209,23 @@ fun SettingsScreen(
                     icon = if (prefs.voiceAec) LucideIcons.Mic else LucideIcons.MicOff,
                     checked = prefs.voiceAec,
                     onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
+                )
+                SwitchRow(
+                    title = "麦克风上行",
+                    subtitle = if (prefs.micUplinkEnabled) {
+                        "手机麦克风 16kHz 单声道实时发送到电脑播放"
+                    } else {
+                        "授权麦克风后把手机声音实时发送到电脑"
+                    },
+                    icon = if (prefs.micUplinkEnabled) LucideIcons.Mic else LucideIcons.MicOff,
+                    checked = prefs.micUplinkEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled && !coreBridge.hasMicPermission()) {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            coreBridge.setMicUplinkEnabled(enabled)
+                        }
+                    },
                 )
             }
         }

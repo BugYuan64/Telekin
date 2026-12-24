@@ -59,17 +59,23 @@ async fn run(cli: HostCli) -> Result<(), String> {
             action: ServiceAction::Run,
         }) => {
             let runtime = tokio::runtime::Handle::current();
+            let session_zero = service::is_session_zero();
             let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
             service::run_windows_service_dispatcher(move |shutdown| {
-                let result = prepare_host(&cli).map(|(config, monitors, encoder)| {
-                    let options = HostRunOptions {
-                        shutdown,
-                        commands: None,
-                        on_status: Arc::new(log_status),
-                        on_prompt: Some(Arc::new(cli_prompt)),
-                    };
-                    runtime.block_on(run_host_agent(config, monitors, encoder, options));
-                });
+                let result = if session_zero {
+                    // Session 0 无法采集交互桌面：转由活动用户会话 worker 运行被控端。
+                    service::run_service_host_session(cli.config.as_deref(), shutdown)
+                } else {
+                    prepare_host(&cli).map(|(config, monitors, encoder)| {
+                        let options = HostRunOptions {
+                            shutdown,
+                            commands: None,
+                            on_status: Arc::new(log_status),
+                            on_prompt: Some(Arc::new(cli_prompt)),
+                        };
+                        runtime.block_on(run_host_agent(config, monitors, encoder, options));
+                    })
+                };
                 let _ = result_tx.send(result);
             })?;
             result_rx
@@ -161,6 +167,7 @@ fn cli_prompt(prompt: PairingPrompt, reply: tokio::sync::oneshot::Sender<Pairing
         let kind = match prompt.kind {
             PairingPromptKind::NewPairing => "请求配对",
             PairingPromptKind::Reconnect => "请求重新连接",
+            PairingPromptKind::SessionConsent => "请求接入会话",
         };
         print!(
             "\n[Telekin] 设备 {}（{}，指纹 {}）{kind}\n输入 y=允许本次, a=始终信任, 其他=拒绝: ",

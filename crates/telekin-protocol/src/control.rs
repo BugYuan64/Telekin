@@ -30,6 +30,21 @@ pub const MEDIA_KEYFRAME_CHANNEL_LABEL: &str = "media_key";
 /// 远程文件传输二进制分片 DataChannel 名称（可靠有序）。
 pub const FILE_CHANNEL_LABEL: &str = "file_transfer";
 
+/// 麦克风上行音频 DataChannel 名称（16kHz 单声道 16-bit PCM，20ms 帧，无序低延迟）。
+pub const MIC_UPLINK_CHANNEL_LABEL: &str = "mic_up";
+/// 麦克风上行采样率（Hz）。
+pub const MIC_UPLINK_SAMPLE_RATE: u32 = 16_000;
+/// 麦克风上行声道数（单声道）。
+pub const MIC_UPLINK_CHANNELS: u16 = 1;
+/// 麦克风上行位深。
+pub const MIC_UPLINK_BITS_PER_SAMPLE: u16 = 16;
+/// 单个上行 PCM 帧时长（毫秒）。
+pub const MIC_UPLINK_FRAME_MS: u32 = 20;
+/// 单个 20ms 上行 PCM 帧字节数（16000 * 0.02 * 2）。
+pub const MIC_UPLINK_FRAME_BYTES: usize = 640;
+/// 单个上行帧允许的最大字节数（网络异常保护）。
+pub const MIC_UPLINK_MAX_FRAME_BYTES: usize = 4096;
+
 /// 单台主机允许挂载的虚拟显示器上限。
 pub const MAX_VIRTUAL_MONITORS: u32 = 4;
 

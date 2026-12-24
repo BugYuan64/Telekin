@@ -47,6 +47,8 @@ pub type ConsentHandler = Arc<
 pub enum PairingPromptKind {
     NewPairing,
     Reconnect,
+    /// 已绑定设备发起会话时，`require_consent=true` 触发的会话级接入确认。
+    SessionConsent,
 }
 
 /// 主机弹窗确认请求。
@@ -826,6 +828,51 @@ async fn run_connection(
                                 reason: Some("unauthorized".to_string()),
                             });
                             continue;
+                        }
+                        let controller_public_key = authorized_controller
+                            .as_ref()
+                            .map(|(_, _, key)| key.clone())
+                            .unwrap_or_default();
+                        let trusted_device = trusted.find(&controller_id).is_some_and(|entry| {
+                            entry.controller_public_key == controller_public_key
+                        });
+                        if config.require_consent && !trusted_device {
+                            let fingerprint =
+                                public_key_fingerprint(&controller_public_key).unwrap_or_default();
+                            let decision = ask_prompt(
+                                options,
+                                PairingPrompt {
+                                    request_id: random_token_b64(12),
+                                    kind: PairingPromptKind::SessionConsent,
+                                    host_id: identity.host_id.clone(),
+                                    controller_id: controller_id.clone(),
+                                    controller_name: controller_name.clone(),
+                                    controller_public_key: controller_public_key.clone(),
+                                    fingerprint,
+                                },
+                            )
+                            .await;
+                            match decision {
+                                PairingDecision::Reject => {
+                                    let _ = out_tx.try_send(SignalingMessage::SessionClose {
+                                        session_id,
+                                        reason: Some("consent_rejected".to_string()),
+                                    });
+                                    continue;
+                                }
+                                PairingDecision::AlwaysTrust => {
+                                    trusted.upsert(TrustedController {
+                                        controller_id: controller_id.clone(),
+                                        controller_name: controller_name.clone(),
+                                        controller_public_key: controller_public_key.clone(),
+                                        paired_at_ms: now_unix_ms(),
+                                    });
+                                    if let Err(err) = trusted.save(state_dir) {
+                                        warn!(%err, "保存受信任手机列表失败");
+                                    }
+                                }
+                                PairingDecision::AllowOnce => {}
+                            }
                         }
                         cleanup_session(&mut active_session).await;
                         active_closed = None;

@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use telekin_protocol::{
     AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth,
     ConsentStatus, ControlChunkAssembler, ControlMessage, ControlOwnershipMode, CursorShapeKind,
-    FILE_CHANNEL_LABEL, encode_control_message_frames,
+    FILE_CHANNEL_LABEL, MIC_UPLINK_CHANNEL_LABEL, MIC_UPLINK_MAX_FRAME_BYTES,
+    encode_control_message_frames,
     GamepadState, HostFeatureState, IceServerConfig, MAX_GAMEPAD_SLOTS, MAX_TOUCH_POINTS,
     MAX_VIRTUAL_MONITORS, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode,
     MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, PrivilegeLevel, QualityTier,
@@ -54,7 +55,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 
 use crate::agent_hub::{AgentControlHub, HostAgentEvent};
 use crate::audio::{
-    AudioPipelineOptions, SystemAudioPipeline, enumerate_audio_devices,
+    AudioPipelineOptions, MicUplinkPlayer, SystemAudioPipeline, enumerate_audio_devices,
     should_mute_physical_endpoint,
 };
 use crate::builtin_agent::start_builtin_agent_task;
@@ -695,6 +696,7 @@ struct SessionFeatures {
     media_dc_slot: DataChannelSlot,
     media_key_dc_slot: DataChannelSlot,
     pointer_dc_slot: DataChannelSlot,
+    mic_uplink: Arc<SyncMutex<Option<(MicUplinkPlayer, std::sync::mpsc::SyncSender<Vec<u8>>)>>>,
     pointer_slot: Arc<SyncMutex<PointerSlot>>,
     pointer_notify: Arc<Notify>,
     capture: CaptureControl,
@@ -710,6 +712,12 @@ struct SessionFeatures {
 impl SessionFeatures {
     /// 恢复显示设置，释放虚拟手柄，并阻止断线期间仍在分发的控制消息重启隐私模式。
     fn restore(&self) {
+        // 释放麦克风上行播放线程与 waveOut 句柄。
+        let _ = self
+            .mic_uplink
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
         self.gamepad_manager
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1227,6 +1235,7 @@ impl HostRtcSession {
             media_dc_slot: Arc::new(Mutex::new(None)),
             media_key_dc_slot: Arc::new(Mutex::new(None)),
             pointer_dc_slot: Arc::new(Mutex::new(None)),
+            mic_uplink: Arc::new(SyncMutex::new(None)),
             pointer_slot: Arc::new(SyncMutex::new(PointerSlot::default())),
             pointer_notify: Arc::new(Notify::new()),
             capture: CaptureControl::new(config.fps),
@@ -1756,6 +1765,45 @@ impl HostRtcSession {
                                     if let Some(control_dc) = control_dc {
                                         send_control(&control_dc, reply).await;
                                     }
+                                }
+                            })
+                        }));
+                    } else if label == MIC_UPLINK_CHANNEL_LABEL {
+                        let mic_uplink = Arc::clone(&features.mic_uplink);
+                        let consent_approved = Arc::clone(&consent_approved_ref);
+                        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                            let mic_uplink = Arc::clone(&mic_uplink);
+                            let consent_approved = Arc::clone(&consent_approved);
+                            Box::pin(async move {
+                                if !consent_approved.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let data = &msg.data;
+                                if data.is_empty()
+                                    || data.len() > MIC_UPLINK_MAX_FRAME_BYTES
+                                    || !data.len().is_multiple_of(2)
+                                {
+                                    return;
+                                }
+                                let sender = {
+                                    let mut guard = mic_uplink
+                                        .lock()
+                                        .unwrap_or_else(|err| err.into_inner());
+                                    if guard.is_none() {
+                                        match MicUplinkPlayer::start() {
+                                            Ok((player, sender)) => {
+                                                *guard = Some((player, sender));
+                                            }
+                                            Err(error) => {
+                                                warn!(%error, "启动麦克风上行播放失败");
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    guard.as_ref().map(|(_, sender)| sender.clone())
+                                };
+                                if let Some(sender) = sender {
+                                    let _ = sender.try_send(data.to_vec());
                                 }
                             })
                         }));

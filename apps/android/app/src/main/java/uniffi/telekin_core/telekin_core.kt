@@ -923,6 +923,8 @@ internal open class UniffiVTableCallbackInterfaceTelekinListener(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -984,6 +986,8 @@ internal interface UniffiLib : Library {
     fun uniffi_telekin_core_fn_method_telekinclient_send_file(`ptr`: Pointer,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_telekin_core_fn_method_telekinclient_send_key(`ptr`: Pointer,`code`: RustBuffer.ByValue,`pressed`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_telekin_core_fn_method_telekinclient_send_mic_frame(`ptr`: Pointer,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_telekin_core_fn_method_telekinclient_send_mouse_button(`ptr`: Pointer,`button`: RustBuffer.ByValue,`pressed`: Byte,`x`: RustBuffer.ByValue,`y`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1181,6 +1185,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_send_key(
     ): Short
+    fun uniffi_telekin_core_checksum_method_telekinclient_send_mic_frame(
+    ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_send_mouse_button(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinclient_send_mouse_wheel(
@@ -1328,6 +1334,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_key() != 37194.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_mic_frame() != 61776.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_telekin_core_checksum_method_telekinclient_send_mouse_button() != 3504.toShort()) {
@@ -1962,6 +1971,8 @@ public interface TelekinClientInterface {
     
     fun `sendKey`(`code`: kotlin.String, `pressed`: kotlin.Boolean)
     
+    fun `sendMicFrame`(`data`: kotlin.ByteArray)
+    
     fun `sendMouseButton`(`button`: FfiMouseButton, `pressed`: kotlin.Boolean, `x`: kotlin.Double?, `y`: kotlin.Double?)
     
     fun `sendMouseWheel`(`deltaX`: kotlin.Double, `deltaY`: kotlin.Double)
@@ -2298,6 +2309,18 @@ open class TelekinClient: Disposable, AutoCloseable, TelekinClientInterface {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_send_key(
         it, FfiConverterString.lower(`code`),FfiConverterBoolean.lower(`pressed`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `sendMicFrame`(`data`: kotlin.ByteArray)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_telekin_core_fn_method_telekinclient_send_mic_frame(
+        it, FfiConverterByteArray.lower(`data`),_status)
 }
     }
     

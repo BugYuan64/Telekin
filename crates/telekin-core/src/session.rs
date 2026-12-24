@@ -578,6 +578,23 @@ impl TelekinCoreClient {
         }
     }
 
+    /// 非阻塞发送一帧麦克风 PCM 音频到当前会话的 `mic_up` 通道。
+    pub fn send_mic_frame(&self, data: Vec<u8>) -> CoreResult<()> {
+        let peer = self
+            .inner
+            .active_peer
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .ok_or_else(|| CoreError::InvalidState("当前没有活跃会话".into()))?;
+        self.runtime.spawn(async move {
+            if let Err(err) = peer.send_mic_frame(data).await {
+                debug!(error = %err, "发送麦克风音频帧失败");
+            }
+        });
+        Ok(())
+    }
+
     pub fn send_mouse_move(&self, x: f64, y: f64) -> CoreResult<()> {
         self.with_peer(|peer| peer.enqueue_mouse_move(x, y))
     }

@@ -42,7 +42,11 @@ data class PrefsSnapshot(
     val defaultCodec: StreamCodecPreference = StreamCodecPreference.H264,
     val defaultChroma: StreamChromaPreference = StreamChromaPreference.YUV420,
     val defaultColorDepth: StreamColorDepthPreference = StreamColorDepthPreference.BIT8,
+    /** 实验性 10-bit HDR10：关闭后强制 SDR，避免部分设备黑屏/偏色。 */
+    val experimentalHdr10Enabled: Boolean = true,
     val voiceAec: Boolean = false,
+    /** 麦克风上行：把手机麦克风 16kHz 单声道 PCM 实时发送到 Windows 被控端播放。 */
+    val micUplinkEnabled: Boolean = false,
     val pointerSensitivity: Float,
     val wheelSpeed: Float,
     val naturalScroll: Boolean,
@@ -133,10 +137,24 @@ class PrefsStore(context: Context) {
             publish()
         }
 
+    var experimentalHdr10Enabled: Boolean
+        get() = prefs.getBoolean(KEY_EXPERIMENTAL_HDR10, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_EXPERIMENTAL_HDR10, value).apply()
+            publish()
+        }
+
     var voiceAec: Boolean
         get() = prefs.getBoolean(KEY_VOICE_AEC, false)
         set(value) {
             prefs.edit().putBoolean(KEY_VOICE_AEC, value).apply()
+            publish()
+        }
+
+    var micUplinkEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MIC_UPLINK, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MIC_UPLINK, value).apply()
             publish()
         }
 
@@ -300,7 +318,9 @@ class PrefsStore(context: Context) {
         defaultCodec = defaultCodec,
         defaultChroma = defaultChroma,
         defaultColorDepth = defaultColorDepth,
+        experimentalHdr10Enabled = experimentalHdr10Enabled,
         voiceAec = voiceAec,
+        micUplinkEnabled = micUplinkEnabled,
         pointerSensitivity = pointerSensitivity,
         wheelSpeed = wheelSpeed,
         naturalScroll = naturalScroll,
@@ -342,7 +362,9 @@ class PrefsStore(context: Context) {
         private const val KEY_DEFAULT_CODEC = "stream.default_codec"
         private const val KEY_DEFAULT_CHROMA = "stream.default_chroma"
         private const val KEY_DEFAULT_COLOR_DEPTH = "stream.default_color_depth"
+        private const val KEY_EXPERIMENTAL_HDR10 = "stream.experimental_hdr10"
         private const val KEY_VOICE_AEC = "audio.voice_aec"
+        private const val KEY_MIC_UPLINK = "audio.mic_uplink_enabled"
         private const val KEY_POINTER_SENSITIVITY = "input.pointer_sensitivity"
         private const val KEY_WHEEL_SPEED = "input.wheel_speed"
         private const val KEY_NATURAL_SCROLL = "input.natural_scroll"

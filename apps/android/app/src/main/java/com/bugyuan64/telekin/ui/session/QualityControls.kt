@@ -102,6 +102,9 @@ fun StreamQualityControls(
     var advancedOpen by rememberSaveable { mutableStateOf(false) }
     var codecOpen by rememberSaveable { mutableStateOf(false) }
     val maxFps = if (prefs.allowHighFps) QualityMath.HIGH_FPS_MAX else QualityMath.FPS_MAX
+    var fpsDraft by remember(prefs.defaultFps, maxFps) {
+        mutableStateOf(prefs.defaultFps.coerceIn(QualityMath.FPS_MIN, maxFps))
+    }
     val activeCodecMime = when (prefs.defaultCodec) {
         StreamCodecPreference.H264 -> MIME_VIDEO_AVC
         StreamCodecPreference.H265 -> MIME_VIDEO_HEVC
@@ -157,9 +160,9 @@ fun StreamQualityControls(
             QualitySectionLabel(icon = LucideIcons.Zap, text = "帧率")
             Text(
                 text = if (clamp.fpsClamped) {
-                    "${prefs.defaultFps}fps → 实际 ${clamp.effectiveFps}fps"
+                    "${fpsDraft}fps → 实际 ${clamp.effectiveFps}fps"
                 } else {
-                    "${prefs.defaultFps}fps"
+                    "${fpsDraft}fps"
                 },
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
@@ -167,12 +170,12 @@ fun StreamQualityControls(
             )
         }
         Slider(
-            value = prefs.defaultFps.coerceIn(QualityMath.FPS_MIN, maxFps).toFloat(),
+            value = fpsDraft.toFloat(),
             onValueChange = { raw ->
-                val stepped = ((raw / QualityMath.FPS_STEP).roundToInt() * QualityMath.FPS_STEP)
+                fpsDraft = ((raw / QualityMath.FPS_STEP).roundToInt() * QualityMath.FPS_STEP)
                     .coerceIn(QualityMath.FPS_MIN, maxFps)
-                coreBridge.setSessionFps(stepped)
             },
+            onValueChangeFinished = { coreBridge.setSessionFps(fpsDraft) },
             valueRange = QualityMath.FPS_MIN.toFloat()..maxFps.toFloat(),
             steps = ((maxFps - QualityMath.FPS_MIN) / QualityMath.FPS_STEP) - 1,
             colors = sliderColors,
@@ -239,6 +242,9 @@ fun StreamQualityControls(
                 )
 
                 val customBitrate = prefs.customBitrateKbps
+                var bitrateDraft by remember(customBitrate) {
+                    mutableStateOf(customBitrate ?: effectiveBitrate)
+                }
                 QualitySwitchRow(
                     title = "自定义码率覆盖",
                     subtitle = if (customBitrate != null) {
@@ -253,16 +259,25 @@ fun StreamQualityControls(
                 )
                 if (customBitrate != null) {
                     Slider(
-                        value = customBitrate.toFloat().coerceIn(300f, 50_000f),
+                        value = bitrateDraft.toFloat().coerceIn(300f, 50_000f),
                         onValueChange = { raw ->
-                            val stepped = ((raw / 100f).roundToInt() * 100).coerceIn(300, 50_000)
-                            coreBridge.setSessionCustomBitrate(stepped)
+                            bitrateDraft = ((raw / 100f).roundToInt() * 100).coerceIn(300, 50_000)
+                        },
+                        onValueChangeFinished = {
+                            coreBridge.setSessionCustomBitrate(bitrateDraft)
                         },
                         valueRange = 300f..50_000f,
                         modifier = Modifier.fillMaxWidth(),
                         colors = sliderColors,
                     )
                 }
+
+                QualitySwitchRow(
+                    title = "实验性 10-bit HDR10",
+                    subtitle = "当前实现为 8-bit SDR 转 10-bit + BT.2020/PQ 标签；部分设备可能偏色或黑屏，可随时关闭回退 SDR",
+                    checked = prefs.experimentalHdr10Enabled,
+                    onCheckedChange = { coreBridge.setExperimentalHdr10Enabled(it) },
+                )
 
                 Text(
                     text = "自定义最大宽度覆盖",
@@ -352,7 +367,9 @@ fun StreamQualityControls(
                                 },
                             )
                         }
-                        if (summary.supports10Bit && summary.displaySupportsHdr10) {
+                        if (summary.supports10Bit && summary.displaySupportsHdr10 &&
+                            prefs.experimentalHdr10Enabled
+                        ) {
                             InkChoiceChip(
                                 label = "HDR10 · 实验",
                                 selected = prefs.defaultColorDepth == StreamColorDepthPreference.BIT10_HDR10,

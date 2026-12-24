@@ -22,8 +22,9 @@ use telekin_protocol::{
     ColorDepth, ControlChunkAssembler, ControlMessage, CursorShapeKind, FILE_CHANNEL_LABEL,
     encode_control_message_frames,
     FileConflictPolicy, IceServerConfig, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL,
-    MouseButtonKind, POINTER_CHANNEL_LABEL, PointerMessage, StreamConfig, TouchEventPhase,
-    TouchPoint, VideoCodec, clamp_normalized_coord, sanitize_touch_points,
+    MIC_UPLINK_CHANNEL_LABEL, MIC_UPLINK_MAX_FRAME_BYTES, MouseButtonKind,
+    POINTER_CHANNEL_LABEL, PointerMessage, StreamConfig, TouchEventPhase, TouchPoint, VideoCodec,
+    clamp_normalized_coord, sanitize_touch_points,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -405,6 +406,7 @@ pub struct ControllerPeer {
     media_dc: Arc<RTCDataChannel>,
     media_key_dc: Arc<RTCDataChannel>,
     file_dc: Arc<RTCDataChannel>,
+    mic_dc: Arc<RTCDataChannel>,
     input: Arc<InputEncoder>,
     listener: Arc<dyn CoreListener>,
     remote_ice: Arc<Mutex<RemoteIceState>>,
@@ -609,6 +611,18 @@ impl ControllerPeer {
             )
             .await
             .map_err(|err| CoreError::WebRtc(format!("创建 file_transfer 通道失败: {err}")))?;
+
+        let mic_dc = pc
+            .create_data_channel(
+                MIC_UPLINK_CHANNEL_LABEL,
+                Some(RTCDataChannelInit {
+                    ordered: Some(false),
+                    max_retransmits: Some(0),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|err| CoreError::WebRtc(format!("创建 mic_up 通道失败: {err}")))?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let input = Arc::new(InputEncoder::new());
@@ -1261,6 +1275,7 @@ impl ControllerPeer {
             media_dc,
             media_key_dc,
             file_dc,
+            mic_dc,
             input,
             listener,
             remote_ice,
@@ -2025,7 +2040,29 @@ impl ControllerPeer {
         let _ = self.media_dc.close().await;
         let _ = self.media_key_dc.close().await;
         let _ = self.file_dc.close().await;
+        let _ = self.mic_dc.close().await;
         let _ = self.pc.close().await;
+    }
+
+    /// 发送一帧 16kHz 单声道 16-bit PCM 麦克风音频；通道未打开或拥塞时丢帧而不阻塞采集线程。
+    pub async fn send_mic_frame(&self, data: Vec<u8>) -> CoreResult<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CoreError::InvalidState("会话已关闭".into()));
+        }
+        if data.is_empty() || data.len() > MIC_UPLINK_MAX_FRAME_BYTES || !data.len().is_multiple_of(2) {
+            return Err(CoreError::Protocol("麦克风音频帧格式无效".into()));
+        }
+        if self.mic_dc.ready_state() != RTCDataChannelState::Open {
+            return Ok(());
+        }
+        if self.mic_dc.buffered_amount().await > 32 * 1024 {
+            return Ok(());
+        }
+        self.mic_dc
+            .send(&bytes::Bytes::from(data))
+            .await
+            .map(|_| ())
+            .map_err(|err| CoreError::WebRtc(format!("发送麦克风音频帧失败: {err}")))
     }
 
     async fn send_control_text(&self, text: String) -> CoreResult<()> {

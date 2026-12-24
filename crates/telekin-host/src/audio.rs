@@ -22,7 +22,10 @@ use std::thread;
 use std::time::Duration;
 
 use bytes::Bytes;
-use telekin_protocol::{AudioDeviceInfo, AudioProcessingMode};
+use telekin_protocol::{
+    AudioDeviceInfo, AudioProcessingMode, MIC_UPLINK_BITS_PER_SAMPLE, MIC_UPLINK_CHANNELS,
+    MIC_UPLINK_MAX_FRAME_BYTES, MIC_UPLINK_SAMPLE_RATE,
+};
 use tokio::sync::mpsc;
 #[cfg(windows)]
 use tracing::{debug, warn};
@@ -123,6 +126,35 @@ fn sort_audio_devices(devices: &mut [AudioDeviceInfo]) {
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+/// 持有麦克风上行播放线程及停止信号，析构时停止线程并关闭 waveOut 输出。
+pub struct MicUplinkPlayer {
+    stop_flag: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl MicUplinkPlayer {
+    /// 启动 16kHz 单声道 16-bit PCM 上行播放，返回播放器句柄与有界发送通道。
+    pub fn start() -> Result<(Self, std::sync::mpsc::SyncSender<Vec<u8>>), String> {
+        #[cfg(windows)]
+        {
+            win_audio::start_mic_uplink()
+        }
+        #[cfg(not(windows))]
+        {
+            Err("麦克风上行播放仅支持 Windows".to_string())
+        }
+    }
+}
+
+impl Drop for MicUplinkPlayer {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// 持有系统音频采集线程及停止信号，析构时通知线程清理 FFmpeg 并等待线程退出。
@@ -483,6 +515,147 @@ mod win_audio {
             None
         } else {
             Some(trimmed.to_string())
+        }
+    }
+
+    /// 启动麦克风上行 PCM 播放在独立线程内，使用 winmm waveOut 默认输出设备。
+    pub fn start_mic_uplink(
+    ) -> Result<(super::MicUplinkPlayer, std::sync::mpsc::SyncSender<Vec<u8>>), String> {
+        use std::mem::size_of;
+        use std::sync::Arc;
+        use std::thread;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+        use std::time::Duration;
+        use windows::Win32::Media::Audio::{
+            CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEHDR, WAVEFORMATEX,
+            waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+            waveOutWrite,
+        };
+
+        let (tx, rx) = sync_channel::<Vec<u8>>(8);
+        let (ready_tx, ready_rx) = sync_channel::<Result<(), String>>(1);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop_flag);
+        let thread = thread::Builder::new()
+            .name("TelekinMicUplink".to_string())
+            .spawn(move || {
+                let format = WAVEFORMATEX {
+                    wFormatTag: WAVE_FORMAT_PCM as u16,
+                    nChannels: crate::audio::MIC_UPLINK_CHANNELS,
+                    nSamplesPerSec: crate::audio::MIC_UPLINK_SAMPLE_RATE,
+                    nAvgBytesPerSec: crate::audio::MIC_UPLINK_SAMPLE_RATE
+                        * u32::from(crate::audio::MIC_UPLINK_CHANNELS)
+                        * 2,
+                    nBlockAlign: crate::audio::MIC_UPLINK_CHANNELS * 2,
+                    wBitsPerSample: crate::audio::MIC_UPLINK_BITS_PER_SAMPLE,
+                    cbSize: 0,
+                };
+                let mut handle = HWAVEOUT(std::ptr::null_mut());
+                let open_result =
+                    unsafe { waveOutOpen(Some(&mut handle), WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) };
+                if open_result != 0 {
+                    let _ = ready_tx.send(Err(format!(
+                        "打开 Windows 默认音频输出设备失败（waveOutOpen={open_result}）"
+                    )));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+
+                struct Slot {
+                    buffer: Vec<u8>,
+                    header: WAVEHDR,
+                    prepared: bool,
+                }
+                let mut slots: Vec<Slot> = (0..3)
+                    .map(|_| Slot {
+                        buffer: vec![0u8; crate::audio::MIC_UPLINK_MAX_FRAME_BYTES],
+                        header: WAVEHDR::default(),
+                        prepared: false,
+                    })
+                    .collect();
+                let header_size = size_of::<WAVEHDR>() as u32;
+
+                loop {
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let frame = match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(frame) => frame,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    let mut chosen = None;
+                    for (index, slot) in slots.iter_mut().enumerate() {
+                        if slot.prepared {
+                            if slot.header.dwFlags & windows::Win32::Media::Audio::WHDR_DONE != 0 {
+                                unsafe {
+                                    let _ = waveOutUnprepareHeader(handle, &mut slot.header, header_size);
+                                }
+                                slot.prepared = false;
+                                chosen = Some(index);
+                                break;
+                            }
+                        } else {
+                            chosen = Some(index);
+                            break;
+                        }
+                    }
+                    let Some(index) = chosen else {
+                        // 三个 20ms 缓冲均在播：丢弃新帧，避免延迟累积。
+                        continue;
+                    };
+                    let slot = &mut slots[index];
+                    let len = frame.len().min(slot.buffer.len());
+                    if len == 0 {
+                        continue;
+                    }
+                    slot.buffer[..len].copy_from_slice(&frame[..len]);
+                    slot.header = WAVEHDR {
+                        lpData: windows::core::PSTR(slot.buffer.as_mut_ptr()),
+                        dwBufferLength: len as u32,
+                        ..WAVEHDR::default()
+                    };
+                    let prepared = unsafe { waveOutPrepareHeader(handle, &mut slot.header, header_size) };
+                    if prepared == 0 {
+                        slot.prepared = true;
+                        let written = unsafe { waveOutWrite(handle, &mut slot.header, header_size) };
+                        if written != 0 {
+                            unsafe {
+                                let _ = waveOutUnprepareHeader(handle, &mut slot.header, header_size);
+                            }
+                            slot.prepared = false;
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = waveOutReset(handle);
+                    for slot in slots.iter_mut() {
+                        if slot.prepared {
+                            let _ = waveOutUnprepareHeader(handle, &mut slot.header, header_size);
+                        }
+                    }
+                    let _ = waveOutClose(handle);
+                }
+            })
+            .map_err(|error| format!("创建麦克风播放线程失败（{error}）"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok((
+                super::MicUplinkPlayer {
+                    stop_flag,
+                    thread: Some(thread),
+                },
+                tx,
+            )),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("麦克风播放线程初始化失败".to_string())
+            }
         }
     }
 
@@ -990,5 +1163,15 @@ mod tests {
             }
         }
         assert!(default_count <= 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows audio output endpoint"]
+    fn mic_uplink_player_opens_default_output() {
+        let (player, sender) = MicUplinkPlayer::start().expect("waveOut default output should open");
+        let _ = sender.try_send(vec![0u8; 640]);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(player);
     }
 }

@@ -154,6 +154,33 @@ where
     }
 }
 
+/// 当前进程所在的 Windows 会话 ID（Session 0 为服务会话）。
+pub fn current_session_id() -> Option<u32> {
+    #[cfg(windows)]
+    return win::current_session_id().ok();
+    #[cfg(not(windows))]
+    None
+}
+
+/// 当前是否运行在 Session 0（Windows 服务会话）。
+pub fn is_session_zero() -> bool {
+    current_session_id() == Some(0)
+}
+
+/// 服务入口：Session 0 下启动并看护用户会话 worker；非 Session 0 时在当前进程运行被控端。
+pub fn run_service_host_session(
+    config_path: Option<&Path>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    return win::run_service_host_session(config_path, shutdown);
+    #[cfg(not(windows))]
+    {
+        let _ = (config_path, shutdown);
+        Err(UNSUPPORTED.into())
+    }
+}
+
 /// 按 Windows 参数解析规则引用路径，包括引号前和末尾的反斜杠。
 #[cfg(any(windows, test))]
 fn format_service_command_line(exe: &Path, config_path: Option<&Path>) -> String {
@@ -704,6 +731,218 @@ mod win {
                 .map_err(|error| service_error("上报 Windows 服务停止状态", error));
             service.result = result.and(stopped);
         }
+    }
+
+    pub(super) fn current_session_id() -> Result<u32, String> {
+        let mut session_id = 0u32;
+        unsafe {
+            windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                windows::Win32::System::Threading::GetCurrentProcessId(),
+                &mut session_id,
+            )
+        }
+        .map_err(|error| format!("查询当前 Windows 会话失败（{error}）"))?;
+        Ok(session_id)
+    }
+
+    fn active_console_session_id() -> Option<u32> {
+        let session_id =
+            unsafe { windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId() };
+        if session_id == u32::MAX || session_id == 0 {
+            None
+        } else {
+            Some(session_id)
+        }
+    }
+
+    struct WorkerProcess {
+        handle: HANDLE,
+    }
+
+    impl Drop for WorkerProcess {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
+
+    fn launch_user_session_worker(
+        session_id: u32,
+        config_path: Option<&Path>,
+    ) -> Result<WorkerProcess, String> {
+        use std::ffi::OsString;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{
+            DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TokenPrimary,
+        };
+        use windows::Win32::System::Environment::{
+            CreateEnvironmentBlock, DestroyEnvironmentBlock,
+        };
+        use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
+        use windows::Win32::System::Threading::{
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW,
+        };
+
+        let exe = std::env::current_exe()
+            .map_err(|error| format!("获取服务可执行文件路径失败（{error}）"))?;
+        let file_name = exe
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_tauri_host = file_name.contains("telekin-windows-host");
+        let mut args: Vec<OsString> = Vec::new();
+        if is_tauri_host {
+            args.push(OsString::from("--service-worker"));
+        } else if let Some(path) = config_path {
+            args.push(OsString::from("--config"));
+            args.push(path.as_os_str().to_os_string());
+        }
+        let mut command = quote_command_line_piece(&exe);
+        for arg in &args {
+            command.push(' ');
+            command.push_str(&quote_command_line_piece(Path::new(arg)));
+        }
+        let mut command_wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
+        let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
+
+        let mut raw_token = HANDLE::default();
+        unsafe { WTSQueryUserToken(session_id, &mut raw_token) }
+            .map_err(|error| format!("查询会话 {session_id} 用户令牌失败（{error}）"))?;
+        let mut primary_token = HANDLE::default();
+        let duplicate = unsafe {
+            DuplicateTokenEx(
+                raw_token,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary_token,
+            )
+        };
+        let _ = unsafe { CloseHandle(raw_token) };
+        duplicate.map_err(|error| format!("复制用户会话令牌失败（{error}）"))?;
+
+        let mut env_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let env_ok =
+            unsafe { CreateEnvironmentBlock(&mut env_ptr, primary_token, false) }.is_ok();
+        let mut startup = STARTUPINFOW::default();
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        startup.lpDesktop = windows::core::PWSTR(desktop.as_mut_ptr());
+        let mut process_info = PROCESS_INFORMATION::default();
+        let created = unsafe {
+            CreateProcessAsUserW(
+                primary_token,
+                windows::core::PCWSTR::null(),
+                windows::core::PWSTR(command_wide.as_mut_ptr()),
+                None,
+                None,
+                false,
+                CREATE_UNICODE_ENVIRONMENT,
+                if env_ok { Some(env_ptr) } else { None },
+                windows::core::PCWSTR::null(),
+                &startup,
+                &mut process_info,
+            )
+        };
+        if env_ok && !env_ptr.is_null() {
+            let _ = unsafe { DestroyEnvironmentBlock(env_ptr) };
+        }
+        let _ = unsafe { CloseHandle(primary_token) };
+        created.map_err(|error| format!("在用户会话 {session_id} 启动被控端失败（{error}）"))?;
+        let _ = unsafe { CloseHandle(process_info.hThread) };
+        Ok(WorkerProcess {
+            handle: process_info.hProcess,
+        })
+    }
+
+    fn quote_command_line_piece(path: &Path) -> String {
+        let mut out = String::from("\"");
+        let mut slashes = 0usize;
+        for ch in path.to_string_lossy().chars() {
+            if ch == '\\' {
+                slashes += 1;
+                continue;
+            }
+            if ch == '"' {
+                slashes = slashes * 2 + 1;
+            }
+            out.extend(std::iter::repeat_n('\\', slashes));
+            out.push(ch);
+            slashes = 0;
+        }
+        out.extend(std::iter::repeat_n('\\', slashes * 2));
+        out.push('"');
+        out
+    }
+
+    pub(super) fn run_service_host_session(
+        config_path: Option<&Path>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+        if current_session_id()? != 0 {
+            return run_embedded_host_in_process(config_path, shutdown);
+        }
+        loop {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let Some(session_id) = active_console_session_id() else {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            };
+            let worker = match launch_user_session_worker(session_id, config_path) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    tracing::warn!(%error, session_id, "启动用户会话被控端失败，稍后重试");
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    continue;
+                }
+            };
+            tracing::info!(session_id, "已在用户会话启动被控端 worker");
+            loop {
+                if *shutdown.borrow() {
+                    let _ = unsafe { TerminateProcess(worker.handle, 0) };
+                    let _ = unsafe { WaitForSingleObject(worker.handle, 3_000) };
+                    return Ok(());
+                }
+                let wait = unsafe { WaitForSingleObject(worker.handle, 500) };
+                if wait != WAIT_TIMEOUT {
+                    tracing::info!(session_id, "用户会话被控端 worker 已退出");
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+
+    fn run_embedded_host_in_process(
+        config_path: Option<&Path>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        use crate::capture::enumerate_monitors;
+        use crate::encoder::probe_encoder;
+        use crate::signaling::{HostRunOptions, run_host_agent};
+
+        crate::capture::enable_dpi_awareness();
+        let config = load_windows_service_config(config_path)?;
+        let monitors = enumerate_monitors(config.test_pattern);
+        let encoder = probe_encoder(&config.ffmpeg_path, config.encoder)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| format!("创建 Windows 被控服务运行时失败（{error}）"))?;
+        let options = HostRunOptions {
+            shutdown,
+            commands: None,
+            on_status: std::sync::Arc::new(|_| {}),
+            on_prompt: None,
+        };
+        runtime.block_on(run_host_agent(config, monitors, encoder, options));
+        Ok(())
     }
 
     pub(super) fn run_windows_service_dispatcher<F>(runner: F) -> Result<(), String>

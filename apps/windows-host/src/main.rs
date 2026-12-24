@@ -9,6 +9,16 @@ fn main() {
         }
         return;
     }
+    #[cfg(target_os = "windows")]
+    if std::env::args_os().skip(1).next().as_deref()
+        == Some(std::ffi::OsStr::new("--service-worker"))
+    {
+        // 由 Windows 服务在活动用户会话中启动，隐藏主窗口并在托盘/配对提示时显示。
+        // SAFETY: 在创建任何线程/Tauri 运行时之前设置进程级环境变量。
+        unsafe {
+            std::env::set_var("TELEKIN_SERVICE_WORKER", "1");
+        }
+    }
     telekin_windows_host_lib::run();
 }
 
