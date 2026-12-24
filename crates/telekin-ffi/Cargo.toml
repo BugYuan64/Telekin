@@ -16,6 +16,7 @@ path = "src/bin/uniffi-bindgen.rs"
 [dependencies]
 telekin_core_impl = { package = "telekin-core", path = "../telekin-core" }
 telekin-protocol = { path = "../telekin-protocol" }
+base64.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

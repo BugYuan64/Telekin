@@ -12,7 +12,7 @@ use telekin_core_impl::{
     AgentReportSnapshot, AgentStepRecord, AgentTaskReport, AudioOpusPacket, AudioProcessingMode,
     BoundHost, BuiltinAgentTaskRequest, ChromaSubsampling, ClipboardSnapshot, ColorDepth,
     ConsentSnapshot, ConsentStatus, ControlOwnershipMode, ControlOwnershipState, CoreError,
-    CoreListener, CoreResult, CursorShapeKind, CursorSnapshot, FileTransferSnapshot,
+    CoreListener, CoreResult, CursorAsset, CursorShapeKind, CursorSnapshot, FileTransferSnapshot,
     FileTransferStatus, HostFeatureState, HostSummary, MediaTransportMode, MonitorInfo,
     MouseButtonKind, PairingResult, PrivacyScreenMode, QualityTier, SessionState, SessionStats,
     SignalingState, StreamOptions, TelekinCoreClient, TouchMode, VideoAccessUnit, VideoCodec,
@@ -272,6 +272,16 @@ pub struct FfiCursorState {
     pub y: f64,
     pub shape: FfiCursorShape,
     pub visible: bool,
+}
+
+/// 被控端真实光标位图：Kotlin 侧解码 PNG 后按热点与视频缩放绘制。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCursorAsset {
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: i16,
+    pub hotspot_y: i16,
+    pub png: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -728,6 +738,20 @@ impl From<CursorSnapshot> for FfiCursorState {
     }
 }
 
+impl From<CursorAsset> for FfiCursorAsset {
+    fn from(asset: CursorAsset) -> Self {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        Self {
+            width: asset.width,
+            height: asset.height,
+            hotspot_x: asset.hotspot_x,
+            hotspot_y: asset.hotspot_y,
+            // 非法 base64 视为空位图，Kotlin 侧会退回内置形状绘制而不是崩溃。
+            png: STANDARD.decode(asset.png_base64.as_bytes()).unwrap_or_default(),
+        }
+    }
+}
+
 impl From<ClipboardSnapshot> for FfiClipboardPayload {
     fn from(clipboard: ClipboardSnapshot) -> Self {
         Self {
@@ -880,6 +904,7 @@ pub trait TelekinListener: Send + Sync {
     fn on_video_au(&self, au: FfiVideoAu);
     fn on_audio_opus(&self, packet: FfiAudioOpus);
     fn on_cursor(&self, cursor: FfiCursorState);
+    fn on_cursor_asset(&self, asset: FfiCursorAsset);
     fn on_clipboard(&self, payload: FfiClipboardPayload);
     fn on_feature_state(&self, state: FfiHostFeatureState);
     fn on_file_transfer(&self, snapshot: FfiFileTransferSnapshot);
@@ -980,6 +1005,11 @@ impl CoreListener for FfiListenerAdapter {
     fn on_cursor(&self, cursor: CursorSnapshot) {
         let cursor = FfiCursorState::from(cursor);
         self.dispatch("on_cursor", || self.listener.on_cursor(cursor));
+    }
+
+    fn on_cursor_asset(&self, asset: CursorAsset) {
+        let asset = FfiCursorAsset::from(asset);
+        self.dispatch("on_cursor_asset", || self.listener.on_cursor_asset(asset));
     }
 
     fn on_clipboard(&self, clipboard: ClipboardSnapshot) {

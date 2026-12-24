@@ -1116,7 +1116,7 @@ impl ControllerPeer {
                             guard.height = height;
                             guard.audio_active = audio_active;
                         }
-                        ControlMessage::CursorShape { shape } => {
+                        ControlMessage::CursorShape { shape, asset } => {
                             let snapshot = {
                                 let mut guard =
                                     cursor_ref.lock().unwrap_or_else(|e| e.into_inner());
@@ -1124,6 +1124,9 @@ impl ControllerPeer {
                                 *guard
                             };
                             listener_ref.on_cursor(snapshot);
+                            if let Some(asset) = asset {
+                                listener_ref.on_cursor_asset(asset);
+                            }
                         }
                         ControlMessage::HostFeatureState(state) => {
                             listener_ref.on_feature_state(state);

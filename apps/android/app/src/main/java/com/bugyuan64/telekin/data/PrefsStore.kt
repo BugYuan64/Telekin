@@ -50,6 +50,10 @@ data class PrefsSnapshot(
     val inertialScroll: Boolean,
     val hapticFeedback: Boolean,
     val audioEnabled: Boolean,
+    /** 全屏串流时主动提高屏幕亮度，避免纯黑舞台触发系统自适应亮度把画面压暗。 */
+    val keepScreenBright: Boolean = true,
+    /** 全屏串流时的目标窗口亮度（0.3–1.0，1.0 为面板最高亮度）。 */
+    val screenBrightness: Float = 0.9f,
 )
 
 /** 本地偏好存储：画质档位/帧率/码率/分辨率、触控手感、主题与音频开关。 */
@@ -207,6 +211,26 @@ class PrefsStore(context: Context) {
             publish()
         }
 
+    var keepScreenBright: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_SCREEN_BRIGHT, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_KEEP_SCREEN_BRIGHT, value).apply()
+            publish()
+        }
+
+    var screenBrightness: Float
+        get() = prefs.getFloat(KEY_SCREEN_BRIGHTNESS, DEFAULT_SCREEN_BRIGHTNESS)
+            .let { if (it.isFinite()) it.coerceIn(MIN_SCREEN_BRIGHTNESS, 1.0f) else DEFAULT_SCREEN_BRIGHTNESS }
+        set(value) {
+            val safe = if (value.isFinite()) {
+                value.coerceIn(MIN_SCREEN_BRIGHTNESS, 1.0f)
+            } else {
+                DEFAULT_SCREEN_BRIGHTNESS
+            }
+            prefs.edit().putFloat(KEY_SCREEN_BRIGHTNESS, safe).apply()
+            publish()
+        }
+
     fun setQualityTier(tier: QualityTier) {
         prefs.edit().putString(KEY_QUALITY_TIER, tier.id).apply()
         publish()
@@ -284,6 +308,8 @@ class PrefsStore(context: Context) {
         inertialScroll = inertialScroll,
         hapticFeedback = hapticFeedback,
         audioEnabled = audioEnabled,
+        keepScreenBright = keepScreenBright,
+        screenBrightness = screenBrightness,
     )
 
     private fun publish() {
@@ -301,6 +327,8 @@ class PrefsStore(context: Context) {
         const val DEFAULT_FPS = 60
         const val DEFAULT_POINTER_SENSITIVITY = 1.0f
         const val DEFAULT_WHEEL_SPEED = 1.0f
+        const val DEFAULT_SCREEN_BRIGHTNESS = 0.9f
+        const val MIN_SCREEN_BRIGHTNESS = 0.3f
 
         private const val KEY_DARK_THEME = "ui.dark_theme"
         private const val KEY_TOUCH_MODE = "input.touch_mode"
@@ -322,5 +350,7 @@ class PrefsStore(context: Context) {
         private const val KEY_INERTIAL_SCROLL = "input.inertial_scroll"
         private const val KEY_HAPTIC_FEEDBACK = "input.haptic_feedback"
         private const val KEY_AUDIO_ENABLED = "audio.enabled"
+        private const val KEY_KEEP_SCREEN_BRIGHT = "ui.keep_screen_bright"
+        private const val KEY_SCREEN_BRIGHTNESS = "ui.screen_brightness"
     }
 }

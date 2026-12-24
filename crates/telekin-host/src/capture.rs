@@ -36,6 +36,52 @@ pub struct HostCursorState {
     pub y: f64,
     pub shape: CursorShapeKind,
     pub visible: bool,
+    /// 当前系统光标图标句柄（用于判断位图外观是否变化，隐藏或查询失败时为 0）。
+    pub icon_handle: isize,
+}
+
+/// 主机端光标位图资产：控制端据此按系统真实外观与热点绘制远端光标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCursorAsset {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+    /// 顶行优先、紧密排列的 BGRA 像素，Alpha 为直通道值。
+    pub bgra: Vec<u8>,
+}
+
+/// 将光标位图编码为 base64 RGBA PNG，供控制通道下发。
+pub fn encode_cursor_png(asset: &HostCursorAsset) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let width = u16::try_from(asset.width).ok()?;
+    let height = u16::try_from(asset.height).ok()?;
+    let mut rgba = Vec::with_capacity(asset.bgra.len());
+    for pixel in asset.bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, u32::from(width), u32::from(height));
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&rgba).ok()?;
+        writer.finish().ok()?;
+    }
+    Some(STANDARD.encode(png_bytes))
+}
+
+/// 查询当前系统光标的位图资产；隐藏、不可提取或尺寸异常时返回空值。
+#[cfg(windows)]
+pub fn detect_cursor_asset() -> Option<HostCursorAsset> {
+    win_capture::cursor_asset()
+}
+
+#[cfg(not(windows))]
+pub fn detect_cursor_asset() -> Option<HostCursorAsset> {
+    None
 }
 
 pub fn normalize_cursor_position(
@@ -53,9 +99,9 @@ pub fn normalize_cursor_position(
     )
 }
 
-/// 用一次系统查询同时读取位置、可见性和形状。
+/// 用一次系统查询同时读取位置、可见性、形状与图标句柄。
 #[cfg(windows)]
-fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool)> {
+fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool, isize)> {
     use std::sync::OnceLock;
 
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -96,28 +142,36 @@ fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool)> {
     };
     unsafe { GetCursorInfo(&mut info) }.ok()?;
     let showing = (info.flags.0 & CURSOR_SHOWING.0) != 0;
-    let shape = classify_cursor_handle(info.hCursor.0 as isize, showing, table);
-    Some((info.ptScreenPos.x, info.ptScreenPos.y, shape, showing))
+    let handle = info.hCursor.0 as isize;
+    let shape = classify_cursor_handle(handle, showing, table);
+    Some((
+        info.ptScreenPos.x,
+        info.ptScreenPos.y,
+        shape,
+        showing,
+        handle,
+    ))
 }
 
 #[cfg(not(windows))]
-fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool)> {
+fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool, isize)> {
     None
 }
 
 /// 查询当前 Windows 光标形状，系统查询失败时使用默认形状。
 pub fn detect_windows_cursor_shape() -> CursorShapeKind {
-    cursor_snapshot().map_or(CursorShapeKind::Default, |(_, _, shape, _)| shape)
+    cursor_snapshot().map_or(CursorShapeKind::Default, |(_, _, shape, _, _)| shape)
 }
 
 pub fn detect_windows_cursor_state(monitor: &MonitorInfo) -> HostCursorState {
-    if let Some((x, y, shape, visible)) = cursor_snapshot() {
+    if let Some((x, y, shape, visible, icon_handle)) = cursor_snapshot() {
         let (x, y) = normalize_cursor_position(x, y, monitor);
         HostCursorState {
             x,
             y,
             shape,
             visible,
+            icon_handle,
         }
     } else {
         HostCursorState {
@@ -125,6 +179,7 @@ pub fn detect_windows_cursor_state(monitor: &MonitorInfo) -> HostCursorState {
             y: 0.5,
             shape: CursorShapeKind::Default,
             visible: true,
+            icon_handle: 0,
         }
     }
 }
@@ -934,8 +989,9 @@ mod win_capture {
 
     use super::{
         CapturedFrameRef, CursorSpriteCache, CursorSpriteCacheKey, FramePixelFormat, FramePixels,
-        FrameSource, apply_cursor_xor_nv12, bgra_len, blend_cursor_bgra, blend_cursor_nv12,
-        copy_nv12_planes, cursor_rows, nv12_len, scale_cursor_dimensions, validate_copy_bounds,
+        FrameSource, HostCursorAsset, apply_cursor_xor_nv12, bgra_len, blend_cursor_bgra,
+        blend_cursor_nv12, copy_nv12_planes, cursor_rows, nv12_len, scale_cursor_dimensions,
+        validate_copy_bounds,
     };
 
     /// 独占设备上下文及其选入的 32 位 BGRA 位图。绘制后先刷新 GDI，再访问像素。
@@ -1038,18 +1094,20 @@ mod win_capture {
         }
     }
 
-    /// 当前可见光标的位置和原生尺寸，坐标已按热点和显示器原点转换。
-    struct Cursor {
+    /// 系统光标的图标句柄、原生尺寸、热点与屏幕坐标。
+    struct CursorIcon {
         icon: HICON,
-        x: i32,
-        y: i32,
+        screen_x: i32,
+        screen_y: i32,
         width: u32,
         height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
     }
 
-    impl Cursor {
-        /// 查询当前系统光标。隐藏、查询失败或光标整体离屏时返回空值。
-        fn visible(width: u32, height: u32, monitor_left: i32, monitor_top: i32) -> Option<Self> {
+    impl CursorIcon {
+        /// 查询当前系统光标图标；隐藏或查询失败时返回空值。
+        fn query() -> Option<Self> {
             unsafe {
                 let mut info = CURSORINFO {
                     cbSize: size_of::<CURSORINFO>() as u32,
@@ -1078,30 +1136,83 @@ mod win_capture {
                 {
                     return None;
                 }
-                let cursor_w = u32::try_from(desc.bmWidth).ok()?;
+                let width = u32::try_from(desc.bmWidth).ok()?;
                 // 单色位图上下两半分别是 AND 和 XOR 掩码。
-                let cursor_h = u32::try_from(desc.bmHeight).ok()? / if monochrome { 2 } else { 1 };
-                let x = i32::try_from(
-                    i64::from(info.ptScreenPos.x)
-                        - i64::from(monitor_left)
-                        - i64::from(icon_info.0.xHotspot),
-                )
-                .ok()?;
-                let y = i32::try_from(
-                    i64::from(info.ptScreenPos.y)
-                        - i64::from(monitor_top)
-                        - i64::from(icon_info.0.yHotspot),
-                )
-                .ok()?;
-                let _ = cursor_rows([width, height], [cursor_w, cursor_h], x, y)?;
+                let height = u32::try_from(desc.bmHeight).ok()? / if monochrome { 2 } else { 1 };
                 Some(Self {
                     icon,
-                    x,
-                    y,
-                    width: cursor_w,
-                    height: cursor_h,
+                    screen_x: info.ptScreenPos.x,
+                    screen_y: info.ptScreenPos.y,
+                    width,
+                    height,
+                    hotspot_x: i32::try_from(icon_info.0.xHotspot).unwrap_or(0),
+                    hotspot_y: i32::try_from(icon_info.0.yHotspot).unwrap_or(0),
                 })
             }
+        }
+    }
+
+    /// 提取当前系统光标位图，供控制端按真实外观与热点绘制远端光标。
+    /// 依赖桌面背景的旧式 XOR 光标与超大指针无法可靠还原，此时返回空值由客户端按形状绘制。
+    pub(super) fn cursor_asset() -> Option<HostCursorAsset> {
+        let icon = CursorIcon::query()?;
+        if icon.width == 0 || icon.height == 0 || icon.width > 256 || icon.height > 256 {
+            return None;
+        }
+        let cursor = Cursor {
+            icon: icon.icon,
+            x: 0,
+            y: 0,
+            width: icon.width,
+            height: icon.height,
+        };
+        let mut sprite = Vec::new();
+        with_cursor_surface(icon.width, icon.height, |surface| {
+            if surface.capture_sprite(&cursor) == Some(false) {
+                sprite = surface.sprite.clone();
+            }
+        });
+        if sprite.is_empty() {
+            return None;
+        }
+        Some(HostCursorAsset {
+            width: icon.width,
+            height: icon.height,
+            hotspot_x: icon.hotspot_x,
+            hotspot_y: icon.hotspot_y,
+            bgra: sprite,
+        })
+    }
+
+    /// 当前可见光标的位置和原生尺寸，坐标已按热点和显示器原点转换。
+    struct Cursor {
+        icon: HICON,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    }
+
+    impl Cursor {
+        /// 查询当前系统光标。隐藏、查询失败或光标整体离屏时返回空值。
+        fn visible(width: u32, height: u32, monitor_left: i32, monitor_top: i32) -> Option<Self> {
+            let icon = CursorIcon::query()?;
+            let x = i32::try_from(
+                i64::from(icon.screen_x) - i64::from(monitor_left) - i64::from(icon.hotspot_x),
+            )
+            .ok()?;
+            let y = i32::try_from(
+                i64::from(icon.screen_y) - i64::from(monitor_top) - i64::from(icon.hotspot_y),
+            )
+            .ok()?;
+            let _ = cursor_rows([width, height], [icon.width, icon.height], x, y)?;
+            Some(Self {
+                icon: icon.icon,
+                x,
+                y,
+                width: icon.width,
+                height: icon.height,
+            })
         }
 
         /// 按光标原生尺寸绘制，目标 DC 自动裁剪超出边界的部分。

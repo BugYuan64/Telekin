@@ -132,8 +132,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             TelekinRoot(
                 coreBridge = coreBridge,
-                onWindowModeChanged = { fullscreen, keepScreenOn, isDark ->
-                    applyWindowMode(fullscreen, keepScreenOn, isDark)
+                onWindowModeChanged = { fullscreen, keepScreenOn, isDark, keepScreenBright, brightness ->
+                    applyWindowMode(fullscreen, keepScreenOn, isDark, keepScreenBright, brightness)
                 },
                 onHardwareKeyboardStateChanged = { active, suppressed ->
                     hardwareKeyboardActive = active
@@ -180,13 +180,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun applyWindowMode(inFullscreen: Boolean, keepScreenOn: Boolean, isDarkTheme: Boolean) {
+    private fun applyWindowMode(
+        inFullscreen: Boolean,
+        keepScreenOn: Boolean,
+        isDarkTheme: Boolean,
+        keepScreenBright: Boolean,
+        brightness: Float,
+    ) {
         val insetsController = WindowInsetsControllerCompat(window, window.decorView)
         if (inFullscreen) {
             if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // 纯黑舞台会让系统自适应亮度持续下调；按偏好把窗口亮度提到目标值，退出全屏时还原。
+            window.attributes = window.attributes.apply {
+                screenBrightness = if (keepScreenBright) {
+                    brightness.coerceIn(0.05f, 1.0f)
+                } else {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
+            }
             insetsController.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             insetsController.hide(WindowInsetsCompat.Type.systemBars())
@@ -201,6 +215,9 @@ class MainActivity : ComponentActivity() {
             } else {
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
+            window.attributes = window.attributes.apply {
+                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            }
             insetsController.show(WindowInsetsCompat.Type.systemBars())
             insetsController.isAppearanceLightStatusBars = !isDarkTheme
             insetsController.isAppearanceLightNavigationBars = !isDarkTheme
@@ -211,7 +228,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun TelekinRoot(
     coreBridge: CoreBridge,
-    onWindowModeChanged: (fullscreen: Boolean, keepScreenOn: Boolean, isDark: Boolean) -> Unit,
+    onWindowModeChanged: (fullscreen: Boolean, keepScreenOn: Boolean, isDark: Boolean, keepScreenBright: Boolean, brightness: Float) -> Unit,
     onHardwareKeyboardStateChanged: (active: Boolean, suppressed: Boolean) -> Unit,
     onRequestSessionNotificationPermission: () -> Unit,
 ) {
@@ -248,8 +265,14 @@ private fun TelekinRoot(
             onRequestSessionNotificationPermission()
         }
     }
-    LaunchedEffect(inFullscreen, sessionRoute, prefs.darkTheme) {
-        onWindowModeChanged(inFullscreen, sessionRoute, prefs.darkTheme)
+    LaunchedEffect(inFullscreen, sessionRoute, prefs.darkTheme, prefs.keepScreenBright, prefs.screenBrightness) {
+        onWindowModeChanged(
+            inFullscreen,
+            sessionRoute,
+            prefs.darkTheme,
+            prefs.keepScreenBright,
+            prefs.screenBrightness,
+        )
     }
     LaunchedEffect(sessionState, frameReady, suppressHardwareKeys) {
         onHardwareKeyboardStateChanged(sessionState == FfiSessionState.CONNECTED && frameReady, suppressHardwareKeys)

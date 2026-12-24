@@ -41,7 +41,8 @@ pub use types::{
 pub use telekin_protocol::{
     AgentReportSnapshot, AgentStepRecord, AgentTaskReport, AgentTaskStatus, BuiltinAgentTaskRequest,
     AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ColorDepth, ConsentStatus,
-    ControlOwnershipMode, ControlOwnershipState, CursorShapeKind, ErrorCode, FILE_CHANNEL_LABEL,
+    ControlOwnershipMode, ControlOwnershipState, CursorAsset, CursorShapeKind, ErrorCode,
+    FILE_CHANNEL_LABEL,
     FileConflictPolicy, HostCapabilities, HostFeatureState, HostSummary, IceServerConfig,
     MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode, MonitorInfo,
     MouseButtonKind, POINTER_CHANNEL_LABEL, PrivacyScreenMode, QualityTier, SignalingMessage,

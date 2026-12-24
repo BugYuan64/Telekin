@@ -75,8 +75,9 @@ import com.bugyuan64.telekin.input.NormalizedPoint
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.input.TouchActionListener
 import com.bugyuan64.telekin.input.TouchController
+import com.bugyuan64.telekin.input.DEFAULT_HOST_CURSOR_PX
 import com.bugyuan64.telekin.input.computeContainedVideoRect
-import com.bugyuan64.telekin.input.computeMobileCursorDp
+import com.bugyuan64.telekin.input.computeCursorDisplayGeometry
 import com.bugyuan64.telekin.ui.overlay.FloatingMouseOverlay
 import com.bugyuan64.telekin.ui.overlay.PcKeyboardOverlay
 import com.bugyuan64.telekin.ui.overlay.TrackpadMouseButtons
@@ -131,6 +132,7 @@ fun SessionScreen(
     val frameReady by coreBridge.frameReady.collectAsState()
     var loadingSeconds by remember { mutableStateOf(0) }
     val cursorShape by coreBridge.cursorShape.collectAsState()
+    val cursorAsset by coreBridge.cursorAsset.collectAsState()
     val pressedButtons by MouseController.buttons.collectAsState()
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "远程电脑"
@@ -285,8 +287,21 @@ fun SessionScreen(
 
     val videoWidthDp = with(density) { videoBox.width.coerceAtLeast(1f).toDp() }
     val videoHeightDp = with(density) { videoBox.height.coerceAtLeast(1f).toDp() }
-    val (cursorWidthDp, cursorHeightDp) = remember(videoHeightDp) {
-        computeMobileCursorDp(videoHeightDp.value)
+    // 光标位图只在形状匹配时生效；形状切换后主机尚未下发新位图时退回内置光标。
+    val activeCursorAsset = cursorAsset?.takeIf { it.shape == cursorShape }
+    val cursorGeometry = remember(videoBox, videoSize, activeCursorAsset, density.density, zoomState.floatValue) {
+        computeCursorDisplayGeometry(
+            videoWidthPx = videoBox.width,
+            videoHeightPx = videoBox.height,
+            hostFrameWidthPx = videoSize.first,
+            hostFrameHeightPx = videoSize.second,
+            cursorWidthPx = activeCursorAsset?.widthPx?.toFloat() ?: DEFAULT_HOST_CURSOR_PX,
+            cursorHeightPx = activeCursorAsset?.heightPx?.toFloat() ?: DEFAULT_HOST_CURSOR_PX,
+            hotspotXPx = activeCursorAsset?.hotspotXPx?.toFloat() ?: 0f,
+            hotspotYPx = activeCursorAsset?.hotspotYPx?.toFloat() ?: 0f,
+            density = density.density,
+            zoom = zoomState.floatValue,
+        )
     }
 
     Box(
@@ -322,8 +337,8 @@ fun SessionScreen(
             VirtualCursorIndicator(
                 shape = cursorShape,
                 pressedButtons = pressedButtons,
-                widthDp = cursorWidthDp,
-                heightDp = cursorHeightDp,
+                geometry = cursorGeometry,
+                asset = activeCursorAsset,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .graphicsLayer {
@@ -336,8 +351,11 @@ fun SessionScreen(
                         val stageH = stageSize.height.toFloat()
                         val rawX = videoBox.left + pos.x * videoBox.width
                         val rawY = videoBox.top + pos.y * videoBox.height
-                        translationX = (rawX - stageW * 0.5f) * z + stageW * 0.5f + px
-                        translationY = (rawY - stageH * 0.5f) * z + stageH * 0.5f + py
+                        // 热点对齐：把位图左上角回退到热点偏移，保证点击落点与视觉一致。
+                        val hotspotXPx = cursorGeometry.hotspotXDp * density.density
+                        val hotspotYPx = cursorGeometry.hotspotYDp * density.density
+                        translationX = (rawX - stageW * 0.5f) * z + stageW * 0.5f + px - hotspotXPx
+                        translationY = (rawY - stageH * 0.5f) * z + stageH * 0.5f + py - hotspotYPx
                     },
             )
         }

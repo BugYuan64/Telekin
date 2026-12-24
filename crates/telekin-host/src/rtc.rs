@@ -2532,6 +2532,8 @@ impl HostRtcSession {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut last_shape: Option<(CursorShapeKind, Weak<RTCDataChannel>)> = None;
                 let mut last_pointer: Option<(HostCursorState, Weak<RTCDataChannel>)> = None;
+                // 光标位图按图标句柄去重：形状或主题变化（新句柄）时才重新提取并下发一次。
+                let mut last_asset_handle: isize = 0;
                 loop {
                     tokio::select! {
                         _=sd_rx.changed()=>break,
@@ -2543,6 +2545,7 @@ impl HostRtcSession {
                             y: 0.,
                             shape: CursorShapeKind::Default,
                             visible: false,
+                            icon_handle: 0,
                         }
                     } else {
                         let state = live_rx.borrow();
@@ -2554,18 +2557,52 @@ impl HostRtcSession {
                         y,
                         shape,
                         visible,
+                        icon_handle,
                     } = cursor;
                     let control = dc_slot.lock().await.clone();
                     if let Some(dc) =
                         control.filter(|dc| dc.ready_state() == RTCDataChannelState::Open)
-                        && last_shape.as_ref().is_none_or(|(old, prev)| {
-                            *old != shape || prev.as_ptr() != Arc::as_ptr(&dc)
-                        })
-                        && let Ok(raw) =
-                            serde_json::to_string(&ControlMessage::CursorShape { shape })
-                        && dc.send_text(raw).await.is_ok()
                     {
-                        last_shape = Some((shape, Arc::downgrade(&dc)));
+                        let shape_changed = last_shape.as_ref().is_none_or(|(old, prev)| {
+                            *old != shape || prev.as_ptr() != Arc::as_ptr(&dc)
+                        });
+                        let asset_due = shape_changed || icon_handle != last_asset_handle;
+                        let asset = if asset_due {
+                            crate::capture::detect_cursor_asset()
+                                .filter(|asset| !asset.bgra.is_empty())
+                                .and_then(|asset| {
+                                    crate::capture::encode_cursor_png(&asset).map(|png_base64| {
+                                        telekin_protocol::CursorAsset {
+                                            width: asset.width.min(u16::MAX as u32) as u16,
+                                            height: asset.height.min(u16::MAX as u32) as u16,
+                                            hotspot_x: asset.hotspot_x.clamp(i16::MIN as i32, i16::MAX as i32)
+                                                as i16,
+                                            hotspot_y: asset.hotspot_y.clamp(i16::MIN as i32, i16::MAX as i32)
+                                                as i16,
+                                            png_base64,
+                                        }
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        if asset_due {
+                            let asset_available = asset.is_some();
+                            let sent = match serde_json::to_string(&ControlMessage::CursorShape {
+                                shape,
+                                asset,
+                            }) {
+                                Ok(raw) => dc.send_text(raw).await.is_ok(),
+                                Err(_) => false,
+                            };
+                            if sent {
+                                last_shape = Some((shape, Arc::downgrade(&dc)));
+                            }
+                            // 位图不可提取（异或/超大光标）时同样记下句柄，避免每帧重复做 GDI 提取。
+                            if sent || !asset_available {
+                                last_asset_handle = icon_handle;
+                            }
+                        }
                     }
                     let pointer = pointer_dc_slot.lock().await.clone();
                     if let Some(dc) =

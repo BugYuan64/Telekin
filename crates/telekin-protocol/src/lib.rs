@@ -37,7 +37,7 @@ pub use agent::{
 };
 pub use control::{
     AudioDeviceInfo, AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling,
-    ClipboardSource, ColorDepth, ConsentStatus, ControlMessage, CursorShapeKind,
+    ClipboardSource, ColorDepth, ConsentStatus, ControlMessage, CursorAsset, CursorShapeKind,
     FILE_CHANNEL_LABEL, FileConflictPolicy, GamepadState, HostFeatureState,
     MAX_CLIPBOARD_HTML_BYTES, MAX_CLIPBOARD_IMAGE_BASE64_BYTES, MAX_GAMEPAD_SLOTS,
     MAX_TOUCH_POINTS, MAX_VIRTUAL_MONITORS, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL,

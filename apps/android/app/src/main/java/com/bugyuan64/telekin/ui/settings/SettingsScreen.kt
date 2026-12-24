@@ -138,6 +138,21 @@ fun SettingsScreen(
                     range = 0.25f..3.0f,
                     onChange = { coreBridge.prefsStore.wheelSpeed = it },
                 )
+                SwitchRow(
+                    title = "全屏串流保持高亮度",
+                    subtitle = "避免纯黑舞台触发自适应亮度把画面压暗，退出全屏自动还原",
+                    icon = LucideIcons.Sun,
+                    checked = prefs.keepScreenBright,
+                    onCheckedChange = { coreBridge.prefsStore.keepScreenBright = it },
+                )
+                if (prefs.keepScreenBright) {
+                    SliderSetting(
+                        title = "串流屏幕亮度",
+                        value = prefs.screenBrightness,
+                        range = 0.3f..1.0f,
+                        onChange = { coreBridge.prefsStore.screenBrightness = it },
+                    )
+                }
                 InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
                 SwitchRow(
                     title = "自然滚动",

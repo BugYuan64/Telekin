@@ -1,6 +1,7 @@
 package com.bugyuan64.telekin.core
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -9,6 +10,8 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import com.bugyuan64.telekin.BuildConfig
 import com.bugyuan64.telekin.data.BoundHostInfo
 import com.bugyuan64.telekin.data.ControllerIdentity
@@ -61,6 +64,7 @@ import uniffi.telekin_core.FfiClipboardPayload
 import uniffi.telekin_core.FfiColorDepth
 import uniffi.telekin_core.FfiConsentState
 import uniffi.telekin_core.FfiControlOwnershipState
+import uniffi.telekin_core.FfiCursorAsset
 import uniffi.telekin_core.FfiCursorShape
 import uniffi.telekin_core.FfiCursorState
 import uniffi.telekin_core.FfiException
@@ -102,6 +106,19 @@ fun FfiVideoCodec.toPref(): StreamCodecPreference = when (this) {
 data class PairWithQrOutcome(
     val binding: BoundHostInfo,
     val alreadyBound: Boolean,
+)
+
+/**
+ * 主机下发的真实光标位图：形状、位图像素尺寸与热点（物理像素）一并携带，
+ * 仅在主机光标形状或外观变化时更新一次。
+ */
+data class RemoteCursorAsset(
+    val shape: FfiCursorShape,
+    val image: ImageBitmap,
+    val widthPx: Int,
+    val heightPx: Int,
+    val hotspotXPx: Int,
+    val hotspotYPx: Int,
 )
 
 private fun hostIdFromQrUri(qrUri: String): String? {
@@ -245,6 +262,10 @@ class CoreBridge(context: Context) {
 
     private val _cursorShape = MutableStateFlow(FfiCursorShape.DEFAULT)
     val cursorShape: StateFlow<FfiCursorShape> = _cursorShape.asStateFlow()
+
+    /** 主机真实光标位图；仅在形状或外观变化时更新，形状不匹配时由 UI 退回内置光标。 */
+    private val _cursorAsset = MutableStateFlow<RemoteCursorAsset?>(null)
+    val cursorAsset: StateFlow<RemoteCursorAsset?> = _cursorAsset.asStateFlow()
 
     /** 当前 Surface 是否已经渲染出至少一帧；画面出现前键鼠输入一律禁用。 */
     private val _frameReady = MutableStateFlow(false)
@@ -407,6 +428,21 @@ class CoreBridge(context: Context) {
             if (_cursorShape.value != cursor.shape) {
                 _cursorShape.value = cursor.shape
             }
+        }
+
+        override fun onCursorAsset(asset: FfiCursorAsset) {
+            if (asset.png.isEmpty()) return
+            val bitmap = runCatching {
+                BitmapFactory.decodeByteArray(asset.png, 0, asset.png.size)
+            }.getOrNull() ?: return
+            _cursorAsset.value = RemoteCursorAsset(
+                shape = _cursorShape.value,
+                image = bitmap.asImageBitmap(),
+                widthPx = asset.width.toInt().takeIf { it > 0 } ?: bitmap.width,
+                heightPx = asset.height.toInt().takeIf { it > 0 } ?: bitmap.height,
+                hotspotXPx = asset.hotspotX.toInt(),
+                hotspotYPx = asset.hotspotY.toInt(),
+            )
         }
 
         override fun onClipboard(payload: FfiClipboardPayload) {
@@ -1209,6 +1245,7 @@ class CoreBridge(context: Context) {
         _videoSize.value = 0 to 0
         _cursorHidden.value = false
         _cursorShape.value = FfiCursorShape.DEFAULT
+        _cursorAsset.value = null
         _frameReady.value = false
         _remoteClipboard.value = ""
         videoDecoder.auQueue.clear()

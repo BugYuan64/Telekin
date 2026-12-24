@@ -3,7 +3,7 @@ FROM rust:1.88-slim-bookworm AS rust-builder
 WORKDIR /src
 
 # 仅包含协议与信令两个 crate，避免拉取 Windows/Android 依赖
-RUN printf '[workspace]\nresolver = "2"\nmembers = [\n  "crates/telekin-protocol",\n  "crates/telekin-signaling",\n]\n\n[workspace.package]\nversion = "0.12.5"\nedition = "2024"\nlicense = "MIT"\n\n[workspace.dependencies]\nserde = { version = "1.0", features = ["derive"] }\nserde_json = "1.0"\nsha2 = "0.10"\nhex = "0.4"\nbase64 = "0.22"\nthiserror = "2.0"\ned25519-dalek = { version = "2", features = ["rand_core"] }\nrand = { version = "0.8", features = ["getrandom"] }\ntokio = { version = "1.44", features = ["full"] }\ntracing = "0.1"\ntracing-subscriber = { version = "0.3", features = ["env-filter"] }\nclap = { version = "4.5", features = ["derive", "env"] }\ntoml = "0.8"\nfutures-util = "0.3"\n' > Cargo.toml
+RUN printf '[workspace]\nresolver = "2"\nmembers = [\n  "crates/telekin-protocol",\n  "crates/telekin-signaling",\n]\n\n[workspace.package]\nversion = "0.12.6"\nedition = "2024"\nlicense = "MIT"\n\n[workspace.dependencies]\nserde = { version = "1.0", features = ["derive"] }\nserde_json = "1.0"\nsha2 = "0.10"\nhex = "0.4"\nbase64 = "0.22"\nthiserror = "2.0"\ned25519-dalek = { version = "2", features = ["rand_core"] }\nrand = { version = "0.8", features = ["getrandom"] }\ntokio = { version = "1.44", features = ["full"] }\ntracing = "0.1"\ntracing-subscriber = { version = "0.3", features = ["env-filter"] }\nclap = { version = "4.5", features = ["derive", "env"] }\ntoml = "0.8"\nfutures-util = "0.3"\n' > Cargo.toml
 
 COPY crates/telekin-protocol ./crates/telekin-protocol
 COPY crates/telekin-signaling ./crates/telekin-signaling

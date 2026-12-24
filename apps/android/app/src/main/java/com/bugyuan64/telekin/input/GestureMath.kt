@@ -217,6 +217,56 @@ fun computeMobileCursorDp(videoHeightDp: Float): Pair<Float, Float> {
     return widthDp to heightDp
 }
 
+/** 远端光标在屏幕上的绘制几何（dp），热点以光标位图左上角为原点。 */
+data class CursorDisplayGeometry(
+    val widthDp: Float,
+    val heightDp: Float,
+    val hotspotXDp: Float,
+    val hotspotYDp: Float,
+)
+
+/** 无位图资产时的 Windows 标准光标尺寸（32×32 物理像素，热点在左上角）。 */
+const val DEFAULT_HOST_CURSOR_PX = 32f
+
+/**
+ * 将主机光标（物理像素）等比换算为屏幕 dp：尺寸与热点都乘以"视频显示缩放比 × 视图缩放"，
+ * 因此光标相对桌面内容的大小、以及点击落点，始终与电脑端一致（横竖屏、缩放后都不变）。
+ */
+fun computeCursorDisplayGeometry(
+    videoWidthPx: Float,
+    videoHeightPx: Float,
+    hostFrameWidthPx: Int,
+    hostFrameHeightPx: Int,
+    cursorWidthPx: Float,
+    cursorHeightPx: Float,
+    hotspotXPx: Float,
+    hotspotYPx: Float,
+    density: Float,
+    zoom: Float = 1f,
+): CursorDisplayGeometry {
+    val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+    val safeZoom = if (zoom.isFinite() && zoom > 0f) zoom else 1f
+    val frameW = hostFrameWidthPx.coerceAtLeast(1).toFloat()
+    val frameH = hostFrameHeightPx.coerceAtLeast(1).toFloat()
+    val ratioW = if (videoWidthPx.isFinite() && videoWidthPx > 0f) videoWidthPx / frameW else 0f
+    val ratioH = if (videoHeightPx.isFinite() && videoHeightPx > 0f) videoHeightPx / frameH else 0f
+    val displayScale = when {
+        ratioW > 0f && ratioH > 0f -> minOf(ratioW, ratioH)
+        else -> maxOf(ratioW, ratioH)
+    }
+    val scale = if (displayScale > 0f) displayScale * safeZoom else safeZoom
+    val safeCursorW = if (cursorWidthPx.isFinite() && cursorWidthPx > 0f) cursorWidthPx else DEFAULT_HOST_CURSOR_PX
+    val safeCursorH = if (cursorHeightPx.isFinite() && cursorHeightPx > 0f) cursorHeightPx else DEFAULT_HOST_CURSOR_PX
+    val safeHotX = if (hotspotXPx.isFinite()) hotspotXPx else 0f
+    val safeHotY = if (hotspotYPx.isFinite()) hotspotYPx else 0f
+    return CursorDisplayGeometry(
+        widthDp = safeCursorW * scale / safeDensity,
+        heightDp = safeCursorH * scale / safeDensity,
+        hotspotXDp = safeHotX * scale / safeDensity,
+        hotspotYDp = safeHotY * scale / safeDensity,
+    )
+}
+
 /**
  * Checks whether a new 1-finger press falls within the time and distance window of the
  * previous tap to initiate double-tap-and-hold dragging.

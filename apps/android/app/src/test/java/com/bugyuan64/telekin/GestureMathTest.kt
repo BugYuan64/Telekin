@@ -7,6 +7,7 @@ import com.bugyuan64.telekin.input.clampPanOffset
 import com.bugyuan64.telekin.input.computeAdaptivePointerDelta
 import com.bugyuan64.telekin.input.computeAnchoredPinchPan
 import com.bugyuan64.telekin.input.computeContainedVideoRect
+import com.bugyuan64.telekin.input.computeCursorDisplayGeometry
 import com.bugyuan64.telekin.input.computeMobileCursorDp
 import com.bugyuan64.telekin.input.computeTrackpadCursorStep
 import com.bugyuan64.telekin.input.shouldStartTapDrag
@@ -152,6 +153,59 @@ class GestureMathTest {
         val (minW, minH) = computeMobileCursorDp(200f)
         assertEquals(12f, minH, 0.001f)
         assertEquals(12f * 22f / 26f, minW, 0.01f)
+    }
+
+    @Test
+    fun computeCursorDisplayGeometry_matchesDesktopScaleAndScalesHotspotWithZoom() {
+        // 2560x1600 桌面在 2028x1268 显示（0.79x），32px 光标 -> 约 9.2dp（此前按 3.6% 视频高度约 16dp，偏大 1.7 倍）
+        val base = computeCursorDisplayGeometry(
+            videoWidthPx = 2028f,
+            videoHeightPx = 1268f,
+            hostFrameWidthPx = 2560,
+            hostFrameHeightPx = 1600,
+            cursorWidthPx = 32f,
+            cursorHeightPx = 32f,
+            hotspotXPx = 4f,
+            hotspotYPx = 8f,
+            density = 2.75f,
+            zoom = 1f,
+        )
+        val scale = 2028f / 2560f
+        assertEquals(32f * scale / 2.75f, base.widthDp, 0.001f)
+        assertEquals(32f * scale / 2.75f, base.heightDp, 0.001f)
+        assertEquals(4f * scale / 2.75f, base.hotspotXDp, 0.001f)
+        assertEquals(8f * scale / 2.75f, base.hotspotYDp, 0.001f)
+
+        // 双指放大 2 倍时，光标与热点同步放大，保持与桌面内容比例一致
+        val zoomed = computeCursorDisplayGeometry(
+            videoWidthPx = 2028f,
+            videoHeightPx = 1268f,
+            hostFrameWidthPx = 2560,
+            hostFrameHeightPx = 1600,
+            cursorWidthPx = 32f,
+            cursorHeightPx = 32f,
+            hotspotXPx = 4f,
+            hotspotYPx = 8f,
+            density = 2.75f,
+            zoom = 2f,
+        )
+        assertEquals(base.widthDp * 2f, zoomed.widthDp, 0.001f)
+        assertEquals(base.hotspotXDp * 2f, zoomed.hotspotXDp, 0.001f)
+
+        // 自定义大光标（64px）按同一缩放比得到两倍尺寸，不再被固定上限截断
+        val large = computeCursorDisplayGeometry(
+            videoWidthPx = 2028f,
+            videoHeightPx = 1268f,
+            hostFrameWidthPx = 2560,
+            hostFrameHeightPx = 1600,
+            cursorWidthPx = 64f,
+            cursorHeightPx = 64f,
+            hotspotXPx = 0f,
+            hotspotYPx = 0f,
+            density = 2.75f,
+            zoom = 1f,
+        )
+        assertEquals(base.widthDp * 2f, large.widthDp, 0.001f)
     }
 
     @Test

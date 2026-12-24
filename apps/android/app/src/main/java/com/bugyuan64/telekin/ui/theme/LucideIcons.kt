@@ -148,6 +148,7 @@ object LucideIcons {
     val Search: ImageVector by lazy { build("Search", "m21 21l-4.34-4.34" to false, "M 3 11 a 8 8 0 1 0 16 0 a 8 8 0 1 0 -16 0 Z" to false) }
     val Filter: ImageVector by lazy { build("Filter", "M22 3H2l8 9.46V19l4 2v-8.54z" to false) }
     val ArrowUpDown: ImageVector by lazy { build("ArrowUpDown", "m21 16l-4 4l-4-4m4 4V4M3 8l4-4l4 4M7 4v16" to false) }
+    val ArrowLeftRight: ImageVector by lazy { build("ArrowLeftRight", "m16 3l4 4l-4 4M20 7H4m4 14l-4-4l4-4m-4 4h16" to false) }
     val Globe: ImageVector by lazy { build("Globe", "M 2 12 a 10 10 0 1 0 20 0 a 10 10 0 1 0 -20 0 Z" to false, "M12 2a14.5 14.5 0 0 0 0 20a14.5 14.5 0 0 0 0-20M2 12h20" to false) }
     val Network: ImageVector by lazy { build("Network", "M 17 16 H 21 A 1 1 0 0 1 22 17 V 21 A 1 1 0 0 1 21 22 H 17 A 1 1 0 0 1 16 21 V 17 A 1 1 0 0 1 17 16 Z" to false, "M 3 16 H 7 A 1 1 0 0 1 8 17 V 21 A 1 1 0 0 1 7 22 H 3 A 1 1 0 0 1 2 21 V 17 A 1 1 0 0 1 3 16 Z" to false, "M 10 2 H 14 A 1 1 0 0 1 15 3 V 7 A 1 1 0 0 1 14 8 H 10 A 1 1 0 0 1 9 7 V 3 A 1 1 0 0 1 10 2 Z" to false, "M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3m-7-4V8" to false) }
     val Radio: ImageVector by lazy { build("Radio", "M16.247 7.761a6 6 0 0 1 0 8.478m2.828-11.306a10 10 0 0 1 0 14.134m-14.15 0a10 10 0 0 1 0-14.134m2.828 11.306a6 6 0 0 1 0-8.478" to false, "M 10 12 a 2 2 0 1 0 4 0 a 2 2 0 1 0 -4 0 Z" to false) }

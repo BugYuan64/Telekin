@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use telekin_protocol::{
     AgentReportSnapshot, AgentTaskReport, AudioProcessingMode, ChromaSubsampling,
-    ColorDepth, ConsentStatus, ControlOwnershipState, CursorShapeKind,
+    ColorDepth, ConsentStatus, ControlOwnershipState, CursorAsset, CursorShapeKind,
     HostCapabilities, HostFeatureState, HostSummary, MediaTransportMode, MonitorInfo, QualityTier,
     StreamConfig, VideoCodec, effective_bitrate_kbps,
 };
@@ -340,6 +340,9 @@ pub trait CoreListener: Send + Sync + 'static {
     fn on_audio_opus(&self, _packet: AudioOpusPacket) {}
 
     fn on_cursor(&self, _cursor: CursorSnapshot) {}
+
+    /// 被控端下发的真实光标位图资产（形状或外观变化时触发一次）。
+    fn on_cursor_asset(&self, _asset: CursorAsset) {}
 
     fn on_clipboard(&self, _clipboard: ClipboardSnapshot) {}
 

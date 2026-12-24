@@ -292,6 +292,24 @@ pub enum CursorShapeKind {
     Hidden,
 }
 
+/// 主机光标位图资产：控制端据此按系统真实外观、真实热点绘制远端光标。
+///
+/// 位图取自被控端当前光标精灵（含自定义光标主题与"辅助功能 → 鼠标指针大小"），
+/// 仅在形状或外观变化时下发一次；老客户端忽略该字段，继续按 [`CursorShapeKind`] 绘制内置光标。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CursorAsset {
+    /// 位图宽度（被控端物理像素，与串流画面同尺度）。
+    pub width: u16,
+    /// 位图高度（被控端物理像素）。
+    pub height: u16,
+    /// 热点相对位图左上角的 X 偏移（物理像素）。
+    pub hotspot_x: i16,
+    /// 热点相对位图左上角的 Y 偏移（物理像素）。
+    pub hotspot_y: i16,
+    /// RGBA 编码的 PNG 位图（base64），保留系统光标 Alpha 通道。
+    pub png_base64: String,
+}
+
 /// 运行时串流画质与设备参数调整请求。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamConfig {
@@ -416,8 +434,13 @@ pub enum ControlMessage {
         num_lock: bool,
         scroll_lock: bool,
     },
-    /// 被控端推送当前 Windows 系统光标形态变化。
-    CursorShape { shape: CursorShapeKind },
+    /// 被控端推送当前 Windows 系统光标形态变化，并附带可选的真实光标位图。
+    CursorShape {
+        shape: CursorShapeKind,
+        /// 光标位图资产（形状或外观变化时附带；省略表示沿用客户端已缓存的位图）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset: Option<CursorAsset>,
+    },
     /// 双向剪贴板同步（支持纯文本、HTML 富文本及 PNG 图片）。
     ClipboardSync {
         text: String,
@@ -695,11 +718,40 @@ mod tests {
 
         let cursor = ControlMessage::CursorShape {
             shape: CursorShapeKind::Text,
+            asset: None,
         };
         let cursor_decoded: ControlMessage =
             serde_json::from_str(&serde_json::to_string(&cursor).expect("serialize cursor"))
                 .expect("deserialize cursor");
         assert_eq!(cursor, cursor_decoded);
+
+        let cursor_asset = CursorAsset {
+            width: 32,
+            height: 32,
+            hotspot_x: 0,
+            hotspot_y: 1,
+            png_base64: "iVBORw0KGgo=".to_string(),
+        };
+        let cursor_with_asset = ControlMessage::CursorShape {
+            shape: CursorShapeKind::Pointer,
+            asset: Some(cursor_asset.clone()),
+        };
+        let cursor_with_asset_decoded: ControlMessage = serde_json::from_str(
+            &serde_json::to_string(&cursor_with_asset).expect("serialize cursor asset"),
+        )
+        .expect("deserialize cursor asset");
+        assert_eq!(cursor_with_asset, cursor_with_asset_decoded);
+        // 省略 asset 时必须能从旧格式（无该字段）反序列化，保证版本兼容。
+        let legacy: ControlMessage =
+            serde_json::from_str(r#"{"type":"cursor_shape","shape":"pointer"}"#)
+                .expect("deserialize legacy cursor shape");
+        assert_eq!(
+            legacy,
+            ControlMessage::CursorShape {
+                shape: CursorShapeKind::Pointer,
+                asset: None,
+            }
+        );
 
         let sas = ControlMessage::SendSas;
         let sas_decoded: ControlMessage =
