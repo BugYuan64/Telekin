@@ -140,7 +140,7 @@ cargo build --release -p telekin-signaling --target x86_64-unknown-linux-musl
 - `config/signaling.example.toml`：仅 `listen_addr` 与 `[[ice_servers]]`（无账号/数据库/邮件/静态目录）。
 - `config/host.example.toml`：信令地址、显示名、画质/帧率/码率、编码器、音频/剪贴板/文件接收目录、GPU 策略、Agent IPC 管道、FFmpeg 路径、二维码有效期（无账号登录字段；旧版 `email/password/access_token` 配置项已移除并会被 Serde 忽略）。
 - `deploy/`：Dockerfile.server 多阶段镜像、Dockerfile.prebuilt 轻量预编译镜像（无前端构建）、Compose（无 data 卷）、Caddy（HTTPS/WSS 反代）、coturn 模板。
-- **TURN 端口**：跨网络连接需在云服务商防火墙放行 UDP `3478`（STUN/TURN 监听）与 UDP `49160-49200`（coturn 中继端口段），来源 `0.0.0.0/0`；当前 `webrtc-ice 0.12` 只使用 TURN over UDP（`turn:...?transport=udp`），不支持 TURN TCP/TLS，turns:/transport=tcp 地址会被客户端忽略。仅放行 TCP 80/443 时，手机与电脑在不同网络下会因缺少 relay 候选而连接失败。当前 coturn 模板仅配置 IPv4 监听与 IPv4 中继。
+- **TURN 端口**：跨网络连接需在云服务商防火墙放行 UDP `3478`（STUN/TURN 监听）与 UDP `49160-49360`（coturn 中继端口段），来源 `0.0.0.0/0`；当前 `webrtc-ice 0.12` 只使用 TURN over UDP（`turn:...?transport=udp`），不支持 TURN TCP/TLS，turns:/transport=tcp 地址会被客户端忽略。仅放行 TCP 80/443 时，手机与电脑在不同网络下会因缺少 relay 候选而连接失败。当前 coturn 模板仅配置 IPv4 监听与 IPv4 中继。
 
 ## 说明
 

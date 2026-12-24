@@ -6,7 +6,7 @@ pub mod h264;
 
 pub use assembler::{
     AssembledFrame, MAX_PENDING_FRAMES, MAX_PENDING_MEDIA_BYTES, MediaFrameAssembler,
-    PENDING_FRAME_TIMEOUT,
+    PENDING_FRAME_TIMEOUT, PENDING_KEYFRAME_TIMEOUT,
 };
 pub use audio::{
     OPUS_CHANNELS, OPUS_SAMPLE_RATE, OpusRtpState, extract_opus_payload, extract_opus_rtp_packet,

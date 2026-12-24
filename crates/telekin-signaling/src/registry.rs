@@ -30,6 +30,8 @@ struct Runtime {
     hosts: HashMap<String, OnlineHost>,
     controllers: HashMap<String, ControllerConn>,
     controller_index: HashMap<(String, String), String>,
+    /// (host_id, controller_id) -> 提交过 AuthProof 的连接，用于把 ControllerAuthorized 精确回给证明者。
+    auth_proof_conn: HashMap<(String, String), String>,
     sessions: HashMap<String, SessionRecord>,
 }
 
@@ -181,6 +183,20 @@ impl SignalingState {
             );
             return;
         };
+        let index_key = (host_id.to_string(), controller_id.to_string());
+        if let Some(existing_conn) = runtime.controller_index.get(&index_key).cloned()
+            && existing_conn != conn_id
+            && let Some(existing) = runtime.controllers.get(&existing_conn)
+            && existing.controller_public_key.as_deref() != Some(controller_public_key)
+        {
+            if let Some(ctrl) = runtime.controllers.get(conn_id) {
+                let _ = ctrl.tx.try_send(SignalingMessage::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "该设备连接正在进行中，请关闭旧连接后重试".to_string(),
+                });
+            }
+            return;
+        }
         if let Some(ctrl) = runtime.controllers.get_mut(conn_id) {
             ctrl.host_id = Some(host_id.to_string());
             ctrl.controller_id = Some(controller_id.to_string());
@@ -221,6 +237,20 @@ impl SignalingState {
             );
             return;
         };
+        let index_key = (host_id.to_string(), controller_id.to_string());
+        if let Some(existing_conn) = runtime.controller_index.get(&index_key).cloned()
+            && existing_conn != conn_id
+            && let Some(existing) = runtime.controllers.get(&existing_conn)
+            && existing.controller_public_key.as_deref() != Some(controller_public_key)
+        {
+            if let Some(ctrl) = runtime.controllers.get(conn_id) {
+                let _ = ctrl.tx.try_send(SignalingMessage::Error {
+                    code: ErrorCode::Unauthorized,
+                    message: "该设备连接正在进行中，请关闭旧连接后重试".to_string(),
+                });
+            }
+            return;
+        }
         if let Some(ctrl) = runtime.controllers.get_mut(conn_id) {
             ctrl.host_id = Some(host_id.to_string());
             ctrl.controller_id = Some(controller_id.to_string());
@@ -247,7 +277,7 @@ impl SignalingState {
         controller_id: &str,
         signature: &str,
     ) {
-        let runtime = self.runtime.read().await;
+        let mut runtime = self.runtime.write().await;
         let Some(ctrl) = runtime.controllers.get(conn_id) else {
             return;
         };
@@ -256,16 +286,26 @@ impl SignalingState {
         {
             return;
         }
+        let proof_key = (host_id.to_string(), controller_id.to_string());
         if let Some(host) = runtime.hosts.get(host_id) {
-            let _ = host.tx.try_send(SignalingMessage::AuthProof {
-                host_id: host_id.to_string(),
-                controller_id: controller_id.to_string(),
-                signature: signature.to_string(),
-            });
+            if host
+                .tx
+                .try_send(SignalingMessage::AuthProof {
+                    host_id: host_id.to_string(),
+                    controller_id: controller_id.to_string(),
+                    signature: signature.to_string(),
+                })
+                .is_err()
+            {
+                return;
+            }
+            runtime.auth_proof_conn.insert(proof_key, conn_id.to_string());
         }
     }
 
     /// 主机确认配对成功 / 拒绝 / 下发挑战 / 授权通过：按 `(host_id, controller_id)` 转发给控制端。
+    ///
+    /// `ControllerAuthorized` 只回给提交过 `AuthProof` 的连接，避免控制端索引被覆盖后授权落到他人连接。
     pub async fn route_host_to_controller(
         &self,
         host_conn_id: &str,
@@ -281,20 +321,34 @@ impl SignalingState {
         if !host_matches {
             return;
         }
-        let Some(controller_conn_id) = runtime
-            .controller_index
-            .get(&(host_id.to_string(), controller_id.to_string()))
-            .cloned()
-        else {
-            return;
-        };
-        if let SignalingMessage::ControllerAuthorized { .. } = &message {
-            if let Some(ctrl) = runtime.controllers.get_mut(&controller_conn_id) {
-                if ctrl.controller_id.as_deref() == Some(controller_id) {
-                    ctrl.authorized = true;
-                }
+        let key = (host_id.to_string(), controller_id.to_string());
+        let controller_conn_id = if matches!(message, SignalingMessage::ControllerAuthorized { .. }) {
+            let Some(proof_conn) = runtime.auth_proof_conn.remove(&key) else {
+                return;
+            };
+            let Some(ctrl) = runtime.controllers.get_mut(&proof_conn) else {
+                return;
+            };
+            if ctrl.host_id.as_deref() != Some(host_id)
+                || ctrl.controller_id.as_deref() != Some(controller_id)
+                || ctrl.controller_public_key.is_none()
+            {
+                return;
             }
-        }
+            ctrl.authorized = true;
+            proof_conn
+        } else {
+            let Some(controller_conn_id) = runtime.controller_index.get(&key).cloned() else {
+                return;
+            };
+            if let Some(ctrl) = runtime.controllers.get(&controller_conn_id)
+                && (ctrl.host_id.as_deref() != Some(host_id)
+                    || ctrl.controller_id.as_deref() != Some(controller_id))
+            {
+                return;
+            }
+            controller_conn_id
+        };
         if let Some(ctrl) = runtime.controllers.get(&controller_conn_id) {
             let _ = ctrl.tx.try_send(message);
         }
@@ -316,6 +370,7 @@ impl SignalingState {
             return;
         }
         let key = (host_id.to_string(), controller_id.to_string());
+        runtime.auth_proof_conn.remove(&key);
         if let Some(controller_conn_id) = runtime.controller_index.remove(&key)
             && let Some(ctrl) = runtime.controllers.get_mut(&controller_conn_id)
         {
@@ -325,9 +380,20 @@ impl SignalingState {
                 controller_id: controller_id.to_string(),
             });
         }
+        let session_ids: Vec<String> = runtime
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.host_id == host_id && s.controller_id == controller_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session_id in session_ids {
+            close_session_locked(&mut runtime, &session_id, Some("pairing_revoked"));
+        }
     }
 
     /// 控制端本地解绑并通知主机移除信任。
+    ///
+    /// 只接受已完成设备签名认证且连接元数据匹配的控制端连接，防止任意连接伪造解绑。
     pub async fn handle_controller_unbind(
         &self,
         conn_id: &str,
@@ -335,15 +401,34 @@ impl SignalingState {
         controller_id: &str,
     ) {
         let mut runtime = self.runtime.write().await;
+        let authorized = runtime.controllers.get(conn_id).is_some_and(|ctrl| {
+            ctrl.authorized
+                && ctrl.host_id.as_deref() == Some(host_id)
+                && ctrl.controller_id.as_deref() == Some(controller_id)
+        });
+        if !authorized {
+            return;
+        }
         if let Some(host) = runtime.hosts.get(host_id) {
             let _ = host.tx.try_send(SignalingMessage::ControllerUnbind {
                 host_id: host_id.to_string(),
                 controller_id: controller_id.to_string(),
             });
         }
-        runtime
-            .controller_index
-            .remove(&(host_id.to_string(), controller_id.to_string()));
+        let key = (host_id.to_string(), controller_id.to_string());
+        runtime.auth_proof_conn.remove(&key);
+        if runtime.controller_index.get(&key).is_some_and(|owner| owner == conn_id) {
+            runtime.controller_index.remove(&key);
+        }
+        let session_ids: Vec<String> = runtime
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.host_id == host_id && s.controller_id == controller_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session_id in session_ids {
+            close_session_locked(&mut runtime, &session_id, Some("controller_unbound"));
+        }
         if let Some(ctrl) = runtime.controllers.get_mut(conn_id) {
             ctrl.authorized = false;
         }
@@ -368,6 +453,7 @@ impl SignalingState {
             .controller_name
             .clone()
             .unwrap_or_else(|| "Android".to_string());
+        let controller_public_key = ctrl.controller_public_key.clone();
         let ctrl_tx = ctrl.tx.clone();
 
         let Some(host) = runtime.hosts.get(host_id) else {
@@ -414,12 +500,28 @@ impl SignalingState {
         }
         runtime.sessions.insert(session_id.clone(), session);
         let ice_servers = (*self.ice_servers).clone();
-        let _ = host_tx.try_send(SignalingMessage::IncomingSession {
-            session_id: session_id.clone(),
-            controller_id,
-            controller_name,
-            ice_servers: ice_servers.clone(),
-        });
+        if host_tx
+            .try_send(SignalingMessage::IncomingSession {
+                session_id: session_id.clone(),
+                controller_id,
+                controller_name,
+                controller_public_key,
+                ice_servers: ice_servers.clone(),
+            })
+            .is_err()
+        {
+            runtime.sessions.remove(&session_id);
+            if let Some(host) = runtime.hosts.get_mut(host_id) {
+                host.active_session_id = None;
+                host.active_client_name = None;
+            }
+            let _ = ctrl_tx.try_send(SignalingMessage::SessionRejected {
+                host_id: host_id.to_string(),
+                code: ErrorCode::InternalError,
+                reason: "主机连接不可用，请重试".to_string(),
+            });
+            return;
+        }
         let _ = ctrl_tx.try_send(SignalingMessage::SessionAccepted {
             session_id,
             host: host_summary,
@@ -428,7 +530,13 @@ impl SignalingState {
     }
 
     /// 控制端转发 SDP Offer 给主机。
-    pub async fn relay_offer(&self, conn_id: &str, session_id: &str, sdp: String) {
+    pub async fn relay_offer(
+        &self,
+        conn_id: &str,
+        session_id: &str,
+        sdp: String,
+        signature: Option<String>,
+    ) {
         let runtime = self.runtime.read().await;
         let Some(session) = runtime.sessions.get(session_id) else {
             return;
@@ -440,12 +548,19 @@ impl SignalingState {
             let _ = host.tx.try_send(SignalingMessage::RtcOffer {
                 session_id: session_id.to_string(),
                 sdp,
+                signature,
             });
         }
     }
 
     /// 主机转发 SDP Answer 给控制端。
-    pub async fn relay_answer(&self, host_conn_id: &str, session_id: &str, sdp: String) {
+    pub async fn relay_answer(
+        &self,
+        host_conn_id: &str,
+        session_id: &str,
+        sdp: String,
+        signature: Option<String>,
+    ) {
         let runtime = self.runtime.read().await;
         let Some(session) = runtime.sessions.get(session_id) else {
             return;
@@ -457,6 +572,7 @@ impl SignalingState {
             let _ = ctrl.tx.try_send(SignalingMessage::RtcAnswer {
                 session_id: session_id.to_string(),
                 sdp,
+                signature,
             });
         }
     }
@@ -522,10 +638,12 @@ impl SignalingState {
                 runtime
                     .controller_index
                     .retain(|(hid, _), _| hid != host_id);
+                runtime.auth_proof_conn.retain(|(hid, _), _| hid != host_id);
             }
             return;
         }
         runtime.controllers.remove(conn_id);
+        runtime.auth_proof_conn.retain(|_, cid| cid != conn_id);
         let session_ids: Vec<String> = runtime
             .sessions
             .iter()

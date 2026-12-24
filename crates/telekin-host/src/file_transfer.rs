@@ -122,6 +122,8 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "CONIN$"
+            | "CONOUT$"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -266,7 +268,7 @@ impl FileTransferReceiver {
         if self
             .active
             .values()
-            .any(|item| item.part_path == part_path || item.final_path == final_path)
+            .any(|item| paths_conflict(&item.part_path, &part_path) || paths_conflict(&item.final_path, &final_path))
         {
             return Err(format!("目标文件 {resolved_name} 正在接收中，请稍后重试"));
         }
@@ -440,7 +442,7 @@ impl FileTransferReceiver {
             let part = part_path_for(candidate);
             self.active
                 .values()
-                .any(|item| item.final_path == candidate || item.part_path == part)
+                .any(|item| paths_conflict(&item.final_path, candidate) || paths_conflict(&item.part_path, &part))
         };
 
         let exists = initial_path.exists() || in_use(&initial_path);
@@ -491,6 +493,17 @@ impl Drop for FileTransferReceiver {
 enum TargetResolution {
     Ready(String, PathBuf),
     Skip(PathBuf),
+}
+
+fn paths_conflict(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 fn part_path_for(target: &Path) -> PathBuf {

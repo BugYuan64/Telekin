@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use telekin_protocol::{
     AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource, ColorDepth,
-    ConsentStatus, ControlMessage, ControlOwnershipMode, CursorShapeKind, FILE_CHANNEL_LABEL,
+    ConsentStatus, ControlChunkAssembler, ControlMessage, ControlOwnershipMode, CursorShapeKind,
+    FILE_CHANNEL_LABEL, encode_control_message_frames,
     GamepadState, HostFeatureState, IceServerConfig, MAX_GAMEPAD_SLOTS, MAX_TOUCH_POINTS,
     MAX_VIRTUAL_MONITORS, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode,
     MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, PrivilegeLevel, QualityTier,
@@ -839,8 +840,16 @@ impl SessionFeatures {
 
 /// 编码控制消息。回复失败通常表示会话正在关闭。
 async fn send_control(dc: &RTCDataChannel, message: ControlMessage) {
-    if let Ok(raw) = serde_json::to_string(&message) {
-        let _ = dc.send_text(raw).await;
+    match encode_control_message_frames(&message) {
+        Ok(frames) => {
+            for frame in frames {
+                if let Err(err) = dc.send_text(frame).await {
+                    warn!(error = %err, "发送控制消息失败");
+                    break;
+                }
+            }
+        }
+        Err(err) => warn!(error = %err, "控制消息分片失败"),
     }
 }
 
@@ -997,6 +1006,9 @@ pub struct HostRtcSession {
     pc: Arc<RTCPeerConnection>,
     shutdown_tx: watch::Sender<bool>,
     input: Arc<Mutex<DesktopController>>,
+    /// 远端描述尚未就绪时暂存的 Trickle ICE 候选。
+    pending_remote_ice: SyncMutex<Vec<(String, Option<String>, Option<u16>)>>,
+    remote_description_ready: AtomicBool,
 }
 
 impl HostRtcSession {
@@ -1856,6 +1868,8 @@ impl HostRtcSession {
                         let features_for_msg = Arc::downgrade(&features);
                         let file_receiver_for_msg = Arc::clone(&file_receiver_ref);
                         let consent_approved_for_msg = Arc::clone(&consent_approved_ref);
+                        let control_chunk_assembler =
+                            Arc::new(SyncMutex::new(ControlChunkAssembler::new()));
 
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let dc_for_reply = dc_for_reply.clone();
@@ -1869,6 +1883,7 @@ impl HostRtcSession {
                             let features_for_msg = features_for_msg.clone();
                             let file_receiver_for_msg = Arc::clone(&file_receiver_for_msg);
                             let consent_approved_for_msg = Arc::clone(&consent_approved_for_msg);
+                            let control_chunk_assembler = Arc::clone(&control_chunk_assembler);
 
                             Box::pin(async move {
                                 let Ok(text) = std::str::from_utf8(&msg.data) else {
@@ -1880,6 +1895,13 @@ impl HostRtcSession {
                                     return;
                                 };
                                 let Ok(parsed) = serde_json::from_str::<ControlMessage>(text)
+                                else {
+                                    return;
+                                };
+                                let Some(parsed) = control_chunk_assembler
+                                    .lock()
+                                    .unwrap_or_else(|err| err.into_inner())
+                                    .push(parsed)
                                 else {
                                     return;
                                 };
@@ -2182,9 +2204,11 @@ impl HostRtcSession {
                                             }
                                             let quality_changed =
                                                 old_quality != s.effective_quality_level();
+                                            let fps_changed = s.fps != next_fps;
                                             let video_changed = profile_changed
                                                 || quality_changed
                                                 || bitrate_changed
+                                                || fps_changed
                                                 || s.max_width != next_width
                                                 || s.monitor_index != next_monitor;
                                             let audio_opts_changed =
@@ -2196,7 +2220,6 @@ impl HostRtcSession {
                                             audio_config_changed = audio_opts_changed
                                                 || (s.audio_enabled != next_audio
                                                     && next_mute_host);
-                                            let fps_changed = s.fps != next_fps;
                                             s.fps = next_fps;
                                             s.max_width = next_width;
                                             s.monitor_index = next_monitor;
@@ -2365,7 +2388,8 @@ impl HostRtcSession {
                                     | ControlMessage::FileTransferError { .. }
                                     | ControlMessage::FileTransferPaused { .. }
                                     | ControlMessage::GamepadRumble { .. }
-                                    | ControlMessage::SessionConsentState { .. } => {}
+                                    | ControlMessage::SessionConsentState { .. }
+                                    | ControlMessage::ControlChunk { .. } => {}
                                 }
                             })
                         }));
@@ -2677,6 +2701,8 @@ impl HostRtcSession {
             pc,
             shutdown_tx,
             input,
+            pending_remote_ice: SyncMutex::new(Vec::new()),
+            remote_description_ready: AtomicBool::new(false),
         })
     }
 
@@ -2694,6 +2720,11 @@ impl HostRtcSession {
     pub async fn accept_offer(&self, offer_sdp: String) -> Result<String, String> {
         let offer = RTCSessionDescription::offer(offer_sdp)
             .map_err(|e| format!("解析 SDP Offer 失败: {e}"))?;
+        self.remote_description_ready.store(false, Ordering::Release);
+        self.pending_remote_ice
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
         self.pc
             .set_remote_description(offer)
             .await
@@ -2709,6 +2740,18 @@ impl HostRtcSession {
             .set_local_description(answer)
             .await
             .map_err(|e| format!("设置本地 SDP Answer 失败: {e}"))?;
+        self.remote_description_ready.store(true, Ordering::Release);
+        let pending = std::mem::take(
+            &mut *self
+                .pending_remote_ice
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+        );
+        for (candidate, sdp_mid, sdp_mline_index) in pending {
+            let _ = self
+                .add_ice_candidate(candidate, sdp_mid, sdp_mline_index)
+                .await;
+        }
 
         Ok(answer_sdp)
     }
@@ -2721,6 +2764,13 @@ impl HostRtcSession {
         sdp_mline_index: Option<u16>,
     ) -> Result<(), String> {
         if candidate.is_empty() {
+            return Ok(());
+        }
+        if !self.remote_description_ready.load(Ordering::Acquire) {
+            self.pending_remote_ice
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push((candidate, sdp_mid, sdp_mline_index));
             return Ok(());
         }
         self.pc
@@ -3260,9 +3310,7 @@ async fn run_video_pipeline(
                         break;
                     };
                     saw_encoded_unit = true;
-                    if unit.is_keyframe {
-                        routing.features.capture.record_idr();
-                    } else if unit.produced_at.elapsed() > MAX_DELTA_FRAME_AGE {
+                    if !unit.is_keyframe && unit.produced_at.elapsed() > MAX_DELTA_FRAME_AGE {
                         continue;
                     }
                     let use_raw = state.transport_mode == MediaTransportMode::WebCodecsDataChannel;
@@ -3273,6 +3321,7 @@ async fn run_video_pipeline(
                         }
                         if dc.is_none() {dc=routing.features.media_dc_slot.lock().await.clone();}
                     }
+                    let mut sent_keyframe = false;
                     if let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) {
                         if !raw_needs_keyframe || unit.is_keyframe {
                             let frame = EncodedVideoFrame {
@@ -3282,7 +3331,10 @@ async fn run_video_pipeline(
                             };
                             frame_id = frame_id.wrapping_add(1);
                             match send_frame_over_data_channel(&dc, frame_id, &frame).await {
-                                Ok(count) => raw_needs_keyframe = count == 0,
+                                Ok(count) => {
+                                    raw_needs_keyframe = count == 0;
+                                    sent_keyframe = frame.keyframe && count > 0;
+                                }
                                 Err(err) => {
                                     raw_needs_keyframe = true;
                                     debug!(error = %err, "写入二进制视频通道失败");
@@ -3301,6 +3353,9 @@ async fn run_video_pipeline(
                             debug!(error = %err, "写入 WebRTC 视频轨失败");
                             break;
                         }
+                    }
+                    if unit.is_keyframe && sent_keyframe {
+                        routing.features.capture.record_idr();
                     }
                     enc_frames += 1;
                     let win_elapsed = enc_win_start.elapsed();

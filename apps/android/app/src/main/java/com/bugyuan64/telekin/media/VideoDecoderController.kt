@@ -379,6 +379,16 @@ class SurfaceDetachCoordinator {
         }
     }
 
+    /** 强制解除超时 detach 对后续 attach 的阻塞（仅在 worker 长时间无响应时由看门狗调用）。 */
+    fun onDetachTimeoutCleared() = synchronized(lock) {
+        if (pendingDetachCount > 0) {
+            pendingDetachCount--
+        }
+        if (pendingDetachCount == 0) {
+            surfaceDetaching = false
+        }
+    }
+
     fun onWorkerHandleDetach(targetSurfaceId: Int?): Boolean = synchronized(lock) {
         val shouldRelease = targetSurfaceId == null || activeSurfaceId == targetSurfaceId
         if (shouldRelease) {
@@ -440,6 +450,8 @@ private data class DetachSurfaceRequest(
     val latch: CountDownLatch?,
     val releaseSurface: Boolean = true,
     val onDetached: (() -> Unit)? = null,
+    val completed: AtomicBoolean = AtomicBoolean(false),
+    val timedOut: AtomicBoolean = AtomicBoolean(false),
 )
 
 /**
@@ -552,6 +564,17 @@ class VideoDecoderController(
             surfaceCoordinator.onDetachDispatchFailed()
             if (releaseSurface && surface != null) runCatching { surface.release() }
             onDetached?.invoke()
+        } else {
+            mainHandler.postDelayed({
+                if (req.completed.get()) return@postDelayed
+                if (req.timedOut.compareAndSet(false, true)) {
+                    Log.w(TAG, "Surface detach timeout target=$targetId; force clearing coordinator state")
+                    surfaceCoordinator.onDetachTimedOut(targetId)
+                    surfaceCoordinator.onDetachTimeoutCleared()
+                    if (releaseSurface && surface != null) runCatching { surface.release() }
+                    onDetached?.let { cb -> runCatching { cb() } }
+                }
+            }, SURFACE_DETACH_TIMEOUT_MS)
         }
     }
 
@@ -594,6 +617,12 @@ class VideoDecoderController(
         if (!surfaceCoordinator.surfaceDetaching && !workerHandler.hasMessages(MSG_DRAIN)) {
             workerHandler.sendEmptyMessage(MSG_DRAIN)
         }
+    }
+
+    /** 会话开始/结束/重连时重置解码器状态，避免复用旧会话的解码器与首帧标志。 */
+    fun resetForSession() {
+        if (released.get()) return
+        workerHandler.obtainMessage(MSG_RESET).sendToTarget()
     }
 
     /** 控制端加载超时兜底：强制重建解码器并立即请求新的关键帧。 */
@@ -643,11 +672,14 @@ class VideoDecoderController(
                     surfaceCoordinator.onWorkerFinishDetach(released.get())
                     req?.latch?.countDown()
                 }
+                req?.completed?.set(true)
                 req?.let { detachReq ->
-                    if (detachReq.releaseSurface) {
-                        detachReq.targetSurface?.let { runCatching { it.release() } }
+                    if (!detachReq.timedOut.get()) {
+                        if (detachReq.releaseSurface) {
+                            detachReq.targetSurface?.let { runCatching { it.release() } }
+                        }
+                        detachReq.onDetached?.let { cb -> mainHandler.post { runCatching { cb() } } }
                     }
-                    detachReq.onDetached?.let { cb -> mainHandler.post { runCatching { cb() } } }
                 }
                 // A new Surface may have arrived while the previous detach was still pending.
                 val pending = pendingAttachRequest
@@ -704,6 +736,24 @@ class VideoDecoderController(
                     requestKeyframeThrottled()
                 }
                 if (!auQueue.isEmpty) scheduleImmediateDrain()
+            }
+
+            MSG_RESET -> {
+                auQueue.clear()
+                pendingAttachRequest = null
+                desiredConfig = null
+                configuredConfig = null
+                stopAndReleaseCodec()
+                recoveryTracker.reset(waitingForKeyframe = true, overflowBaseline = auQueue.droppedOverflow)
+                stallReported = false
+                disableLowLatencyHints = false
+                preferSoftwareCodec = false
+                lastKeyframeRequestAtMs = 0L
+                lastReportedWidth = 0
+                lastReportedHeight = 0
+                renderedFramesInWindow = 0
+                fpsWindowStartMs = SystemClock.elapsedRealtime()
+                setFrameAvailable(false)
             }
 
             MSG_RELEASE -> {
@@ -1002,6 +1052,17 @@ class VideoDecoderController(
             return
         }
         if (!forceReconfigure && codec != null && configuredConfig == cfg) return
+        // media_raw 的 VideoConfig 首配可能不带参数集：等待首个关键帧提取 inline SPS/PPS/VPS 后再配置。
+        val missingCsd = (
+            cfg.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) &&
+                (cfg.sps.isEmpty() || cfg.pps.isEmpty())
+            ) || (
+            cfg.codecMime.equals(MIME_VIDEO_HEVC, ignoreCase = true) &&
+                cfg.sps.isEmpty()
+            )
+        if (missingCsd) {
+            return
+        }
 
         stopAndReleaseCodec()
         recoveryTracker.markWaitingForKeyframe()
@@ -1130,11 +1191,11 @@ class VideoDecoderController(
         return try {
             val (formatWidth, formatHeight) = alignedVideoSize(mediaCodec, cfg)
             val format = MediaFormat.createVideoFormat(cfg.codecMime, formatWidth, formatHeight)
-            // 部分硬件解码器默认输入缓冲过小，高分辨率首帧 IDR 会直接入队失败；预留充裕上限。
-            val suggestedInputBytes = cfg.width.toLong() * cfg.height.toLong()
+            // 部分硬件解码器默认输入缓冲过小，高分辨率/4:4:4/10-bit 首帧 IDR 会直接入队失败；按像素 4 字节预留。
+            val suggestedInputBytes = cfg.width.toLong() * cfg.height.toLong() * 4L
             format.setInteger(
                 MediaFormat.KEY_MAX_INPUT_SIZE,
-                suggestedInputBytes.coerceIn(2L * 1024L * 1024L, 16L * 1024L * 1024L).toInt(),
+                suggestedInputBytes.coerceIn(4L * 1024L * 1024L, 32L * 1024L * 1024L).toInt(),
             )
             when {
                 cfg.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) -> {
@@ -1188,9 +1249,14 @@ class VideoDecoderController(
 
     private fun handleCodecFailure(reason: String) {
         Log.e(TAG, reason)
+        val wasConfigured = codec != null
+        val failedConfig = configuredConfig ?: desiredConfig
         stopAndReleaseCodec()
         recoveryTracker.markWaitingForKeyframe()
         onError?.invoke(reason)
+        if (wasConfigured && failedConfig != null) {
+            notifyFallbackIfAdvanced(failedConfig, reason)
+        }
         requestKeyframeThrottled()
     }
 
@@ -1260,7 +1326,10 @@ class VideoDecoderController(
         }
         if (!stallReported) {
             stallReported = true
-            onError?.invoke("视频解码器未输出画面（codec=${configuredConfig?.codecMime ?: cfg.codecMime}, fed=$fedSinceConfigure）")
+            val reason =
+                "视频解码器未输出画面（codec=${configuredConfig?.codecMime ?: cfg.codecMime}, fed=$fedSinceConfigure）"
+            onError?.invoke(reason)
+            notifyFallbackIfAdvanced(cfg, reason)
         }
     }
 
@@ -1360,6 +1429,7 @@ class VideoDecoderController(
         private const val MSG_FPS_TICK = 5
         private const val MSG_RELEASE = 6
         private const val MSG_FORCE_RECOVER = 7
+        private const val MSG_RESET = 8
 
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
         private const val MAX_OUTPUT_DRAIN_PER_TICK = 8

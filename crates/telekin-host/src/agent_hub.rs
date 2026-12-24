@@ -438,6 +438,22 @@ impl AgentControlHub {
             .unwrap_or(Err(AgentErrorCode::CaptureUnavailable))
     }
 
+    /// 外部 Agent/IPC 观测入口：尊重人工接管后的暂停与外部 Agent 开关。
+    pub async fn observe_hybrid_external(
+        &self,
+        options: HybridObserveOptions,
+    ) -> Result<HybridObservation, AgentErrorCode> {
+        let controller_arc = self.controller();
+        let allowed = {
+            let controller = controller_arc.lock().await;
+            controller.allows_external_observation()
+        };
+        if !allowed {
+            return Err(AgentErrorCode::PermissionDenied);
+        }
+        self.observe_hybrid(options).await
+    }
+
     pub async fn begin_builtin_task(
         &self,
         actor: String,

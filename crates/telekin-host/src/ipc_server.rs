@@ -60,7 +60,7 @@ impl HostIpcSession {
                     }
                     HostIpcResponse::ControlReleased { ownership, report }
                 }),
-            HostIpcRequest::Observe { options, .. } => match hub.observe_hybrid(options).await {
+            HostIpcRequest::Observe { options, .. } => match hub.observe_hybrid_external(options).await {
                 Ok(observation) => Ok(HostIpcResponse::Observation(observation)),
                 Err(code) => Err((
                     code,

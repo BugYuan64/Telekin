@@ -420,7 +420,7 @@ async fn run_connection(
     let mut current_qr: Option<PairingQr> = None;
     let mut session_allowed: HashMap<String, (String, String)> = HashMap::new(); // controller_id -> (name, pubkey)
     let mut pending_challenges: HashMap<String, (String, String, String)> = HashMap::new();
-    let mut authorized_controller: Option<(String, String)> = None;
+    let mut authorized_controller: Option<(String, String, String)> = None;
     let mut active_session: Option<ActiveSession> = None;
     let mut active_closed: Option<watch::Receiver<bool>> = None;
     let mut registered = false;
@@ -771,7 +771,7 @@ async fn run_connection(
                             continue;
                         }
                         let Some((nonce, controller_public_key, controller_name)) =
-                            pending_challenges.remove(&controller_id)
+                            pending_challenges.get(&controller_id).cloned()
                         else {
                             continue;
                         };
@@ -785,6 +785,7 @@ async fn run_connection(
                             });
                             continue;
                         }
+                        pending_challenges.remove(&controller_id);
                         let ts = now_unix_ms();
                         let host_signature = match ed25519_sign(
                             &identity.host_private_key,
@@ -793,7 +794,11 @@ async fn run_connection(
                             Ok(sig) => sig,
                             Err(_) => continue,
                         };
-                        authorized_controller = Some((controller_id.clone(), controller_name.clone()));
+                        authorized_controller = Some((
+                            controller_id.clone(),
+                            controller_name.clone(),
+                            controller_public_key.clone(),
+                        ));
                         let _ = out_tx.try_send(SignalingMessage::ControllerAuthorized {
                             host_id: identity.host_id.clone(),
                             controller_id,
@@ -805,11 +810,16 @@ async fn run_connection(
                         session_id,
                         controller_id,
                         controller_name,
+                        controller_public_key: session_controller_public_key,
                         ice_servers: session_ice,
                     } => {
-                        let authorized = authorized_controller
-                            .as_ref()
-                            .is_some_and(|(id, _)| id == &controller_id);
+                        let authorized = authorized_controller.as_ref().is_some_and(
+                            |(id, _, public_key)| {
+                                id == &controller_id
+                                    && session_controller_public_key.as_deref()
+                                        == Some(public_key.as_str())
+                            },
+                        );
                         if !authorized {
                             let _ = out_tx.try_send(SignalingMessage::SessionClose {
                                 session_id,
@@ -850,22 +860,55 @@ async fn run_connection(
                             }
                         }
                     }
-                    SignalingMessage::RtcOffer { session_id, sdp } => {
+                    SignalingMessage::RtcOffer {
+                        session_id,
+                        sdp,
+                        signature,
+                    } => {
                         if let Some(active) = active_session.as_ref()
                             && active.session.session_id == session_id
                         {
+                            let controller_public_key = authorized_controller
+                                .as_ref()
+                                .map(|(_, _, key)| key.clone());
+                            let verified = match (&signature, controller_public_key.as_deref()) {
+                                (Some(sig), Some(public_key)) => ed25519_verify(
+                                    public_key,
+                                    &telekin_protocol::sdp_offer_sig_message(&session_id, &sdp),
+                                    sig,
+                                )
+                                .is_ok(),
+                                _ => false,
+                            };
+                            if !verified {
+                                error!(session_id = %session_id, "SDP Offer 签名校验失败，忽略该 Offer");
+                                let _ = out_tx.try_send(SignalingMessage::Error {
+                                    code: ErrorCode::InvalidSignature,
+                                    message: "控制端 SDP Offer 签名校验失败".to_string(),
+                                });
+                                continue;
+                            }
                             match active.session.accept_offer(sdp).await {
                                 Ok(answer_sdp) => {
+                                    let answer_signature = ed25519_sign(
+                                        &identity.host_private_key,
+                                        &telekin_protocol::sdp_answer_sig_message(
+                                            &session_id,
+                                            &answer_sdp,
+                                        ),
+                                    )
+                                    .ok();
                                     let _ = out_tx.try_send(SignalingMessage::RtcAnswer {
                                         session_id,
                                         sdp: answer_sdp,
+                                        signature: answer_signature,
                                     });
                                 }
                                 Err(err) => {
-                                    error!(session_id = %session_id, error = %err, "处理 SDP Offer 失败");
-                                    let _ = out_tx.try_send(SignalingMessage::SessionClose {
-                                        session_id,
-                                        reason: Some(format!("offer_failed: {err}")),
+                                    error!(session_id = %session_id, error = %err, "处理 SDP Offer 失败（保留会话等待重试）");
+                                    let _ = out_tx.try_send(SignalingMessage::Error {
+                                        code: ErrorCode::InvalidPayload,
+                                        message: format!("处理 SDP Offer 失败: {err}"),
                                     });
                                 }
                             }
@@ -915,7 +958,7 @@ async fn run_connection(
                         pending_challenges.remove(&controller_id);
                         if authorized_controller
                             .as_ref()
-                            .is_some_and(|(id, _)| id == &controller_id)
+                            .is_some_and(|(id, _, _)| id == &controller_id)
                         {
                             authorized_controller = None;
                             cleanup_session(&mut active_session).await;
@@ -931,7 +974,9 @@ async fn run_connection(
                     SignalingMessage::Pong { .. } => {}
                     SignalingMessage::Error { code, message } => {
                         match code {
-                            ErrorCode::InvalidSignature | ErrorCode::InvalidHostId => {
+                            ErrorCode::InvalidSignature
+                            | ErrorCode::InvalidHostId
+                            | ErrorCode::HostBusy => {
                                 cleanup_session(&mut active_session).await;
                                 writer.abort();
                                 return ConnectionExit::Retryable(message);
@@ -954,7 +999,7 @@ async fn handle_command(
     trusted: &mut TrustedControllerStore,
     state_dir: &std::path::Path,
     session_allowed: &mut HashMap<String, (String, String)>,
-    authorized_controller: &mut Option<(String, String)>,
+    authorized_controller: &mut Option<(String, String, String)>,
     active_session: &mut Option<ActiveSession>,
     current_qr: &mut Option<PairingQr>,
     out_tx: &mpsc::Sender<SignalingMessage>,
@@ -981,7 +1026,7 @@ async fn handle_command(
             });
             if authorized_controller
                 .as_ref()
-                .is_some_and(|(id, _)| id == &controller_id)
+                .is_some_and(|(id, _, _)| id == &controller_id)
             {
                 *authorized_controller = None;
                 cleanup_session(active_session).await;

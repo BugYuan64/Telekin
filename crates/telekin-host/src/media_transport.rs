@@ -34,6 +34,12 @@ pub struct HostCodecCapabilities {
     pub supported_codecs: Vec<VideoCodec>,
     pub supports_yuv444: bool,
     pub supports_hdr10: bool,
+    /// 实际存在的 HEVC 编码器名（按硬件到软件优先级选择），避免用 H.264 后端误推断。
+    #[serde(skip)]
+    pub hevc_encoder: Option<String>,
+    /// 实际存在的 AV1 编码器名。
+    #[serde(skip)]
+    pub av1_encoder: Option<String>,
 }
 
 impl Default for HostCodecCapabilities {
@@ -42,6 +48,8 @@ impl Default for HostCodecCapabilities {
             supported_codecs: vec![VideoCodec::H264],
             supports_yuv444: false,
             supports_hdr10: false,
+            hevc_encoder: None,
+            av1_encoder: None,
         }
     }
 }
@@ -97,6 +105,8 @@ pub fn apply_gpu_policy(
         supported_codecs,
         supports_yuv444: caps.supports_yuv444 && !policy.disable_yuv444,
         supports_hdr10: caps.supports_hdr10 && !policy.disable_hdr10,
+        hevc_encoder: caps.hevc_encoder.clone(),
+        av1_encoder: caps.av1_encoder.clone(),
     }
 }
 
@@ -125,6 +135,12 @@ fn build_capabilities_from_encoders(encoders: &HashSet<&str>) -> HostCodecCapabi
         "libsvtav1",
         "libaom-av1",
     ];
+    let pick = |names: &[&str]| {
+        names
+            .iter()
+            .find(|name| encoders.contains(*name))
+            .map(|name| (*name).to_string())
+    };
     HostCodecCapabilities {
         supported_codecs: [
             (VideoCodec::H264, has(&h264)),
@@ -136,6 +152,15 @@ fn build_capabilities_from_encoders(encoders: &HashSet<&str>) -> HostCodecCapabi
         .collect(),
         supports_yuv444: has(&["libx264", "h264_nvenc", "libx265", "hevc_nvenc"]),
         supports_hdr10: has(&hevc) || has(&["av1_amf", "av1_nvenc", "av1_qsv", "libsvtav1"]),
+        hevc_encoder: pick(&["hevc_amf", "hevc_nvenc", "hevc_qsv", "hevc_mf", "libx265"]),
+        av1_encoder: pick(&[
+            "av1_amf",
+            "av1_nvenc",
+            "av1_qsv",
+            "av1_mf",
+            "libsvtav1",
+            "libaom-av1",
+        ]),
     }
 }
 
@@ -230,6 +255,7 @@ mod tests {
             supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
             supports_yuv444: true,
             supports_hdr10: true,
+            ..HostCodecCapabilities::default()
         };
         let policy = EvaluatedCodecPolicy {
             primary_gpu: Some("NVIDIA GeForce GTX 970".to_string()),

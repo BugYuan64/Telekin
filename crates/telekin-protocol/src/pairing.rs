@@ -64,15 +64,43 @@ pub fn validate_signaling_url(raw: &str) -> Result<(), PairingValidationError> {
     if url.is_empty() || url.chars().any(char::is_whitespace) {
         return Err(PairingValidationError::InvalidSignalingUrl);
     }
-    if url.starts_with("wss://") {
+    if let Some(rest) = url.strip_prefix("wss://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err(PairingValidationError::InvalidSignalingUrl);
+        }
         return Ok(());
     }
-    for prefix in ["ws://127.0.0.1", "ws://localhost", "ws://[::1]"] {
-        if url.starts_with(prefix) {
-            return Ok(());
+    // 仅允许精确回环 authority（可带端口/路径），拒绝 localhost.evil.com 之类前缀绕过。
+    let Some(rest) = url.strip_prefix("ws://") else {
+        return Err(PairingValidationError::InvalidSignalingUrl);
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = if let Some(rest) = host_port.strip_prefix("[::1]") {
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(port) = rest.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err(PairingValidationError::InvalidSignalingUrl);
+        };
+        ("[::1]", port)
+    } else {
+        match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
         }
+    };
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    if !loopback {
+        return Err(PairingValidationError::InvalidSignalingUrl);
     }
-    Err(PairingValidationError::InvalidSignalingUrl)
+    if let Some(port) = port
+        && (port.is_empty() || port.parse::<u16>().is_err())
+    {
+        return Err(PairingValidationError::InvalidSignalingUrl);
+    }
+    Ok(())
 }
 
 /// Windows 端二维码载荷；Android 解析后用于连接信令、验证主机签名和固定主机公钥。
@@ -317,6 +345,13 @@ mod tests {
     fn rejects_insecure_signaling_urls() {
         assert!(validate_signaling_url("wss://relay.example.com/ws").is_ok());
         assert!(validate_signaling_url("ws://127.0.0.1:9000/ws").is_ok());
+        assert!(validate_signaling_url("ws://localhost/ws").is_ok());
+        assert!(validate_signaling_url("ws://[::1]:9000/ws").is_ok());
+        assert!(validate_signaling_url("ws://localhost.evil.com/ws").is_err());
+        assert!(validate_signaling_url("ws://127.0.0.1.evil.com/ws").is_err());
+        assert!(validate_signaling_url("ws://localhost:notaport/ws").is_err());
+        assert!(validate_signaling_url("wss://").is_err());
+        assert!(validate_signaling_url("wss://user@evil.com/ws").is_err());
         assert!(validate_signaling_url("http://example.com").is_err());
         assert!(validate_signaling_url("ws://example.com/ws").is_err());
     }

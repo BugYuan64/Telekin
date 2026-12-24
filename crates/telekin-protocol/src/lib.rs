@@ -36,7 +36,8 @@ pub use agent::{
     validate_agent_request, validate_builtin_task_request, validate_point_in_bounds,
 };
 pub use control::{
-    AudioDeviceInfo, AudioProcessingMode, CONTROL_CHANNEL_LABEL, ChromaSubsampling,
+    AudioDeviceInfo, AudioProcessingMode, CONTROL_CHANNEL_LABEL, CONTROL_CHUNK_MAX_BYTES,
+    ControlChunkAssembler, ChromaSubsampling, encode_control_message_frames,
     ClipboardSource, ColorDepth, ConsentStatus, ControlMessage, CursorAsset, CursorShapeKind,
     FILE_CHANNEL_LABEL, FileConflictPolicy, GamepadState, HostFeatureState,
     MAX_CLIPBOARD_HTML_BYTES, MAX_CLIPBOARD_IMAGE_BASE64_BYTES, MAX_GAMEPAD_SLOTS,
@@ -68,4 +69,7 @@ pub use quality::{
     QUALITY_PROTOCOL_FPS_MIN, QUALITY_REFERENCE_FPS, QUALITY_SCHEMA_VERSION, QualityTier,
     effective_bitrate_kbps, quality_fps_factor,
 };
-pub use signaling::{ErrorCode, HostCapabilities, HostSummary, MonitorInfo, SignalingMessage};
+pub use signaling::{
+    ErrorCode, HostCapabilities, HostSummary, MonitorInfo, SignalingMessage,
+    sdp_answer_sig_message, sdp_offer_sig_message,
+};

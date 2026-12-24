@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ice::IceServerConfig;
+use crate::pairing::sha256_hex;
 
 
 /// 被控端单个显示器信息。
@@ -156,6 +157,9 @@ pub enum SignalingMessage {
         session_id: String,
         controller_id: String,
         controller_name: String,
+        /// 经认证绑定到该连接的控制端公钥；主机在建立会话前必须再次比对。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_public_key: Option<String>,
         ice_servers: Vec<IceServerConfig>,
     },
     /// 服务端通知控制端会话请求已获准。
@@ -171,9 +175,21 @@ pub enum SignalingMessage {
         reason: String,
     },
     /// 转发 WebRTC SDP Offer（控制端 -> 主机）。
-    RtcOffer { session_id: String, sdp: String },
+    RtcOffer {
+        session_id: String,
+        sdp: String,
+        /// 控制端私钥对 `sdp_offer_sig_message(session_id, sdp)` 的签名。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
     /// 转发 WebRTC SDP Answer（主机 -> 控制端）。
-    RtcAnswer { session_id: String, sdp: String },
+    RtcAnswer {
+        session_id: String,
+        sdp: String,
+        /// 主机私钥对 `sdp_answer_sig_message(session_id, sdp)` 的签名。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
     /// 转发 Trickle ICE 候选（双向）。
     RtcIceCandidate {
         session_id: String,
@@ -213,6 +229,16 @@ pub enum SignalingMessage {
     Pong { ts_ms: u64 },
     /// 通用协议错误帧。
     Error { code: ErrorCode, message: String },
+}
+
+/// 控制端 SDP Offer 签名消息：绑定 session_id 与 SDP 全文摘要。
+pub fn sdp_offer_sig_message(session_id: &str, sdp: &str) -> String {
+    format!("TELEKIN-RTC-OFFER-v1|{session_id}|{}", sha256_hex(sdp))
+}
+
+/// 主机 SDP Answer 签名消息：绑定 session_id 与 SDP 全文摘要。
+pub fn sdp_answer_sig_message(session_id: &str, sdp: &str) -> String {
+    format!("TELEKIN-RTC-ANSWER-v1|{session_id}|{}", sha256_hex(sdp))
 }
 
 #[cfg(test)]

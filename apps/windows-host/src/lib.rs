@@ -53,10 +53,13 @@ fn settings_path() -> std::path::PathBuf {
 
 fn load_settings() -> HostSettings {
     let path = settings_path();
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<HostSettings>(&raw).ok())
-        .unwrap_or_default()
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<HostSettings>(&raw).unwrap_or_else(|_| HostSettings {
+            allow_remote: false,
+            ..HostSettings::default()
+        }),
+        Err(_) => HostSettings::default(),
+    }
 }
 
 fn save_settings_file(settings: &HostSettings) -> Result<(), String> {
@@ -268,6 +271,9 @@ impl HostManager {
     }
 
     async fn start(&self, settings: HostSettings) -> Result<HostStatusSnapshot, String> {
+        if !settings.allow_remote {
+            return Err("远程连接已关闭，请先打开「允许远程连接」".into());
+        }
         self.stop();
         let config = build_config(&settings)?;
         let monitors_snapshot = enumerate_monitors(config.test_pattern);
@@ -540,9 +546,10 @@ pub fn run_embedded_service(config_path: Option<std::path::PathBuf>) -> Result<(
 
 #[tauri::command]
 async fn probe_stage3_capabilities(
-    ffmpeg_path: Option<String>,
+    _ffmpeg_path: Option<String>,
 ) -> Result<system_bridge::Stage3CapabilitiesSnapshot, String> {
-    tokio::task::spawn_blocking(move || system_bridge::probe_stage3_capabilities_sync(ffmpeg_path))
+    // 忽略 WebView 传入的可执行路径，只使用内置/系统解析的 FFmpeg，避免任意程序执行面。
+    tokio::task::spawn_blocking(|| system_bridge::probe_stage3_capabilities_sync(None))
         .await
         .map_err(|err| format!("能力探测失败: {err}"))
 }
@@ -564,10 +571,9 @@ fn get_runtime_platform() -> RuntimePlatformInfo {
 }
 
 #[tauri::command]
-async fn probe_env(ffmpeg_path: Option<String>) -> Result<EnvInfo, String> {
-    let ffmpeg = ffmpeg_path
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "ffmpeg".to_string());
+async fn probe_env(_ffmpeg_path: Option<String>) -> Result<EnvInfo, String> {
+    // 忽略 WebView 传入的可执行路径，只使用内置/系统解析的 FFmpeg。
+    let ffmpeg = "ffmpeg".to_string();
     let prefer = EncoderPreference::Auto;
     tokio::task::spawn_blocking(move || {
         let monitors = enumerate_monitors(false)
@@ -617,6 +623,9 @@ async fn start_host(
     manager: State<'_, Arc<HostManager>>,
     settings: HostSettings,
 ) -> Result<HostStatusSnapshot, String> {
+    if !settings.allow_remote {
+        return Err("远程连接已关闭，请先打开「允许远程连接」".into());
+    }
     build_config(&settings)?;
     save_settings_file(&settings)?;
     let manager = Arc::clone(manager.inner());

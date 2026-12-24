@@ -12,6 +12,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -57,18 +59,36 @@ class TelekinSessionService : LifecycleService() {
     private var observerJob: Job? = null
     private var wakeLockRenewalJob: Job? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val networkChangeRunnable = Runnable {
+        if (CoreBridge.isSessionActive(coreBridge.sessionState.value)) {
+            coreBridge.notifyNetworkChanged()
+        }
+    }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (!initialNetworkSeen.compareAndSet(false, true)) {
-                dispatchDebouncedNetworkChange()
+            initialNetworkSeen.set(true)
+            scheduleTrailingNetworkChange()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                initialNetworkSeen.set(true)
+                scheduleTrailingNetworkChange()
             }
         }
 
         override fun onLost(network: Network) {
             if (initialNetworkSeen.get()) {
-                dispatchDebouncedNetworkChange()
+                scheduleTrailingNetworkChange()
             }
         }
+    }
+
+    private fun scheduleTrailingNetworkChange() {
+        if (!CoreBridge.isSessionActive(coreBridge.sessionState.value)) return
+        mainHandler.removeCallbacks(networkChangeRunnable)
+        mainHandler.postDelayed(networkChangeRunnable, NETWORK_DEBOUNCE_MS)
     }
 
     override fun onCreate() {
@@ -186,9 +206,6 @@ class TelekinSessionService : LifecycleService() {
         observerJob = null
         stopWakeLockRenewal()
         unregisterNetworkObserver()
-        if (!disconnectInProgress.get() && CoreBridge.isSessionActive(coreBridge.sessionState.value)) {
-            coreBridge.disconnect()
-        }
         stopSessionForeground()
         isRunning.set(false)
         super.onDestroy()
@@ -440,10 +457,7 @@ class TelekinSessionService : LifecycleService() {
         if (networkCallbackRegistered) return
         val cm = connectivityManager ?: return
         try {
-            val request = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            cm.registerNetworkCallback(request, networkCallback)
+            cm.registerDefaultNetworkCallback(networkCallback)
             networkCallbackRegistered = true
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to register NetworkCallback", t)
@@ -453,18 +467,12 @@ class TelekinSessionService : LifecycleService() {
     private fun unregisterNetworkObserver() {
         if (!networkCallbackRegistered) return
         networkCallbackRegistered = false
+        mainHandler.removeCallbacks(networkChangeRunnable)
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to unregister NetworkCallback", t)
         }
-    }
-
-    private fun dispatchDebouncedNetworkChange() {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastNetworkNotifyMs < NETWORK_DEBOUNCE_MS) return
-        lastNetworkNotifyMs = now
-        coreBridge.notifyNetworkChanged()
     }
 
     private data class TelemetrySnapshot(

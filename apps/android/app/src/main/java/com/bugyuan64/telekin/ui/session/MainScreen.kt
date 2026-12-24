@@ -189,6 +189,10 @@ fun MainScreen(
         )
     }
 
+    DisposableEffect(touchController) {
+        onDispose { touchController.reset() }
+    }
+
     LaunchedEffect(prefs, density.density) {
         touchController.density = density.density
         touchController.touchMode = prefs.touchMode
@@ -211,8 +215,8 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(connected) {
-        if (!connected) {
+    LaunchedEffect(inputEnabled) {
+        if (!inputEnabled) {
             touchController.reset()
             MouseController.releaseAll()
         }

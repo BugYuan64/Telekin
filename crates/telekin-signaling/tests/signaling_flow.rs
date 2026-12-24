@@ -234,7 +234,11 @@ async fn zero_persistence_pair_auth_session_and_busy_flow() {
     }
     send(
         &mut ctrl1,
-        &SignalingMessage::RtcOffer { session_id: session_id.clone(), sdp: "offer".into() },
+        &SignalingMessage::RtcOffer {
+            session_id: session_id.clone(),
+            sdp: "offer".into(),
+            signature: None,
+        },
     )
     .await;
     match recv(&mut host).await {
@@ -243,7 +247,11 @@ async fn zero_persistence_pair_auth_session_and_busy_flow() {
     }
     send(
         &mut host,
-        &SignalingMessage::RtcAnswer { session_id: session_id.clone(), sdp: "answer".into() },
+        &SignalingMessage::RtcAnswer {
+            session_id: session_id.clone(),
+            sdp: "answer".into(),
+            signature: None,
+        },
     )
     .await;
     match recv(&mut ctrl1).await {
@@ -332,4 +340,185 @@ async fn zero_persistence_pair_auth_session_and_busy_flow() {
         active_session: false,
         active_client_name: None,
     };
+}
+
+#[tokio::test]
+async fn same_controller_id_with_different_public_key_cannot_hijack_authorization() {
+    let url = spawn_server().await;
+    let (host_public, host_private) = generate_ed25519_keypair();
+    let (ctrl_public, ctrl_private) = generate_ed25519_keypair();
+    let (attacker_public, _attacker_private) = generate_ed25519_keypair();
+    let host_id = "win-desktop-hijack".to_string();
+    let controller_id = "phone-victim".to_string();
+    let capabilities = HostCapabilities::default();
+    let monitors = Vec::new();
+
+    let mut host = connect(&url).await;
+    let ts = now_unix_ms();
+    let hello_sig = ed25519_sign(
+        &host_private,
+        &host_hello_sig_message(&host_id, &host_public, "PC", ts),
+    )
+    .unwrap();
+    send(
+        &mut host,
+        &SignalingMessage::HostHello {
+            host_id: host_id.clone(),
+            host_public_key: host_public.clone(),
+            display_name: "PC".into(),
+            timestamp_ms: ts,
+            signature: hello_sig,
+            monitors,
+            capabilities,
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut host).await, SignalingMessage::HostRegistered { .. }));
+
+    // 合法控制端 C 发起重连握手
+    let mut ctrl = connect(&url).await;
+    send(
+        &mut ctrl,
+        &SignalingMessage::ControllerHello {
+            host_id: host_id.clone(),
+            controller_id: controller_id.clone(),
+            controller_name: "Phone".into(),
+            controller_public_key: ctrl_public.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut host).await, SignalingMessage::ControllerHello { .. }));
+    let challenge = random_token_b64(24);
+    send(
+        &mut host,
+        &SignalingMessage::AuthChallenge {
+            host_id: host_id.clone(),
+            controller_id: controller_id.clone(),
+            nonce: challenge.clone(),
+        },
+    )
+    .await;
+    match recv(&mut ctrl).await {
+        SignalingMessage::AuthChallenge { nonce, .. } => assert_eq!(nonce, challenge),
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    // 攻击者 A 用相同 controller_id 但不同公钥抢占索引
+    let mut attacker = connect(&url).await;
+    send(
+        &mut attacker,
+        &SignalingMessage::ControllerHello {
+            host_id: host_id.clone(),
+            controller_id: controller_id.clone(),
+            controller_name: "Attacker".into(),
+            controller_public_key: attacker_public.clone(),
+        },
+    )
+    .await;
+    match recv(&mut attacker).await {
+        SignalingMessage::Error { code, .. } => assert_eq!(code, ErrorCode::Unauthorized),
+        other => panic!("expected Unauthorized error, got {other:?}"),
+    }
+
+    // C 提交合法挑战签名，授权必须回到 C 而不是 A
+    let proof = ed25519_sign(
+        &ctrl_private,
+        &auth_proof_sig_message(&host_id, &controller_id, &challenge),
+    )
+    .unwrap();
+    send(
+        &mut ctrl,
+        &SignalingMessage::AuthProof {
+            host_id: host_id.clone(),
+            controller_id: controller_id.clone(),
+            signature: proof,
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut host).await, SignalingMessage::AuthProof { .. }));
+    let auth_sig = ed25519_sign(
+        &host_private,
+        &host_authorized_sig_message(&host_id, &controller_id, &challenge),
+    )
+    .unwrap();
+    send(
+        &mut host,
+        &SignalingMessage::ControllerAuthorized {
+            host_id: host_id.clone(),
+            controller_id: controller_id.clone(),
+            host_signature: auth_sig,
+            timestamp_ms: now_unix_ms(),
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut ctrl).await, SignalingMessage::ControllerAuthorized { .. }));
+
+    // 攻击者未获授权，SessionRequest 必须被拒绝
+    send(
+        &mut attacker,
+        &SignalingMessage::SessionRequest { host_id: host_id.clone() },
+    )
+    .await;
+    match recv(&mut attacker).await {
+        SignalingMessage::SessionRejected { code, .. } => assert_eq!(code, ErrorCode::AuthRequired),
+        other => panic!("expected SessionRejected, got {other:?}"),
+    }
+
+    // 合法控制端可以正常建立会话，且服务端下发的 IncomingSession 携带公钥
+    send(
+        &mut ctrl,
+        &SignalingMessage::SessionRequest { host_id: host_id.clone() },
+    )
+    .await;
+    match recv(&mut host).await {
+        SignalingMessage::IncomingSession {
+            controller_public_key, ..
+        } => assert_eq!(controller_public_key.as_deref(), Some(ctrl_public.as_str())),
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(matches!(recv(&mut ctrl).await, SignalingMessage::SessionAccepted { .. }));
+}
+
+#[tokio::test]
+async fn unauthenticated_controller_unbind_is_ignored() {
+    let url = spawn_server().await;
+    let (host_public, host_private) = generate_ed25519_keypair();
+    let host_id = "win-desktop-unbind".to_string();
+    let mut host = connect(&url).await;
+    let ts = now_unix_ms();
+    let hello_sig = ed25519_sign(
+        &host_private,
+        &host_hello_sig_message(&host_id, &host_public, "PC", ts),
+    )
+    .unwrap();
+    send(
+        &mut host,
+        &SignalingMessage::HostHello {
+            host_id: host_id.clone(),
+            host_public_key: host_public.clone(),
+            display_name: "PC".into(),
+            timestamp_ms: ts,
+            signature: hello_sig,
+            monitors: Vec::new(),
+            capabilities: HostCapabilities::default(),
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut host).await, SignalingMessage::HostRegistered { .. }));
+
+    let mut attacker = connect(&url).await;
+    send(
+        &mut attacker,
+        &SignalingMessage::ControllerUnbind {
+            host_id: host_id.clone(),
+            controller_id: "phone-victim".into(),
+        },
+    )
+    .await;
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        recv(&mut host),
+    )
+    .await;
+    assert!(unexpected.is_err(), "unauthenticated unbind must not reach host");
 }

@@ -1,6 +1,8 @@
 package com.bugyuan64.telekin.ui.session
 
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
@@ -235,14 +237,17 @@ fun SessionScreen(
 
     DisposableEffect(coreBridge, touchController) {
         val mouseToken = MouseController.attach(coreBridge)
+        val mainHandler = Handler(Looper.getMainLooper())
         coreBridge.onRemoteCursorCallback = { remote ->
-            val hidden = !remote.visible || remote.shape == FfiCursorShape.HIDDEN
-            if (cursorHiddenState.value != hidden) {
-                cursorHiddenState.value = hidden
-            }
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastLocalCursorMoveAtMs.longValue > REMOTE_CURSOR_SYNC_IDLE_MS) {
-                touchController.syncCursorFromRemote(remote.x.toFloat(), remote.y.toFloat())
+            mainHandler.post {
+                val hidden = !remote.visible || remote.shape == FfiCursorShape.HIDDEN
+                if (cursorHiddenState.value != hidden) {
+                    cursorHiddenState.value = hidden
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastLocalCursorMoveAtMs.longValue > REMOTE_CURSOR_SYNC_IDLE_MS) {
+                    touchController.syncCursorFromRemote(remote.x.toFloat(), remote.y.toFloat())
+                }
             }
         }
         onDispose {
@@ -273,6 +278,7 @@ fun SessionScreen(
     LaunchedEffect(inputEnabled) {
         if (!inputEnabled) {
             keyboardOpen = false
+            touchController.reset()
             MouseController.releaseAll()
         }
     }

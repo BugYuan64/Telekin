@@ -4,8 +4,12 @@
 //! - 区分高频低延迟指针通道 (`pointer`) 与可靠有序控制通道 (`control`)；
 //! - 统一键鼠、触控、快捷键、双向剪贴板、画质调节与主机遥测的数据结构。
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
+use crate::pairing::random_token_b64;
 use crate::agent::{
     AgentActionOutcome, AgentActionRequest, AgentReportSnapshot, AgentTaskReport,
     BuiltinAgentTaskRequest, ControlOwnershipState,
@@ -573,6 +577,169 @@ pub enum ControlMessage {
     PingControl { ts_ms: u64 },
     /// 应用层端到端 RTT 响应。
     PongControl { ts_ms: u64 },
+    /// 超过 SCTP 单消息上限的 control JSON 分片；接收端重组后按原消息处理。
+    ControlChunk {
+        transfer_id: String,
+        index: u32,
+        count: u32,
+        data: String,
+    },
+}
+
+/// 控制通道单条 JSON 分片的目标负载上限（低于 SCTP 默认 65536 字节，留出 JSON 包装余量）。
+pub const CONTROL_CHUNK_MAX_BYTES: usize = 48 * 1024;
+/// 单个分片传输最多允许的帧数。
+pub const CONTROL_CHUNK_MAX_COUNT: u32 = 4096;
+/// 同时允许重组的最大分片传输数。
+pub const CONTROL_CHUNK_MAX_TRANSFERS: usize = 8;
+/// 全部分片重组允许占用的最大字节数。
+pub const CONTROL_CHUNK_MAX_TOTAL_BYTES: usize = 12 * 1024 * 1024;
+/// 分片重组超时时间。
+pub const CONTROL_CHUNK_TTL: Duration = Duration::from_secs(10);
+
+/// 将可能超过 SCTP 上限的 ControlMessage 序列化为一条或多条可发送 JSON 文本。
+pub fn encode_control_message_frames(message: &ControlMessage) -> Result<Vec<String>, String> {
+    let raw = serde_json::to_string(message).map_err(|err| err.to_string())?;
+    if raw.len() <= CONTROL_CHUNK_MAX_BYTES {
+        return Ok(vec![raw]);
+    }
+    let transfer_id = random_token_b64(12);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if !current.is_empty() && current.len() + ch.len_utf8() > CONTROL_CHUNK_MAX_BYTES {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() || chunks.len() > CONTROL_CHUNK_MAX_COUNT as usize {
+        return Err("控制消息分片数量超出协议上限".to_string());
+    }
+    let count = chunks.len() as u32;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(index, data)| {
+            serde_json::to_string(&ControlMessage::ControlChunk {
+                transfer_id: transfer_id.clone(),
+                index: index as u32,
+                count,
+                data,
+            })
+            .map_err(|err| err.to_string())
+        })
+        .collect()
+}
+
+struct PendingControlChunks {
+    count: u32,
+    parts: Vec<Option<String>>,
+    bytes: usize,
+    created_at: Instant,
+}
+
+/// 控制通道分片重组器；非分片消息原样透传。
+#[derive(Default)]
+pub struct ControlChunkAssembler {
+    pending: HashMap<String, PendingControlChunks>,
+    total_bytes: usize,
+}
+
+impl ControlChunkAssembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, message: ControlMessage) -> Option<ControlMessage> {
+        self.evict_expired();
+        let ControlMessage::ControlChunk {
+            transfer_id,
+            index,
+            count,
+            data,
+        } = message
+        else {
+            return Some(message);
+        };
+        if count == 0
+            || count > CONTROL_CHUNK_MAX_COUNT
+            || index >= count
+            || data.len() > CONTROL_CHUNK_MAX_BYTES
+        {
+            return None;
+        }
+        if !self.pending.contains_key(&transfer_id) {
+            while self.pending.len() >= CONTROL_CHUNK_MAX_TRANSFERS {
+                let Some(oldest) = self
+                    .pending
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.created_at)
+                    .map(|(id, _)| id.clone())
+                else {
+                    break;
+                };
+                if let Some(entry) = self.pending.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+                }
+            }
+            self.pending.insert(
+                transfer_id.clone(),
+                PendingControlChunks {
+                    count,
+                    parts: vec![None; count as usize],
+                    bytes: 0,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+        let entry = self.pending.get_mut(&transfer_id)?;
+        if entry.count != count {
+            if let Some(entry) = self.pending.remove(&transfer_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+            return None;
+        }
+        let slot = entry.parts.get_mut(index as usize)?;
+        if slot.is_some() {
+            return None;
+        }
+        entry.bytes = entry.bytes.saturating_add(data.len());
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        *slot = Some(data);
+        if self.total_bytes > CONTROL_CHUNK_MAX_TOTAL_BYTES {
+            if let Some(entry) = self.pending.remove(&transfer_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+            return None;
+        }
+        if !entry.parts.iter().all(Option::is_some) {
+            return None;
+        }
+        let parts = std::mem::take(&mut entry.parts);
+        let bytes = entry.bytes;
+        self.pending.remove(&transfer_id);
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        let joined: String = parts.into_iter().flatten().collect();
+        serde_json::from_str::<ControlMessage>(&joined).ok()
+    }
+
+    fn evict_expired(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.created_at) > CONTROL_CHUNK_TTL)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(entry) = self.pending.remove(&id) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
 }
 
 /// 将归一化坐标安全裁剪到 `[0.0, 1.0]`，并对 NaN/无穷大回退到 `0.0`。
@@ -1147,5 +1314,30 @@ mod tests {
             from_value::<StreamConfig>(to_value(&stream_cfg).unwrap()).unwrap(),
             stream_cfg
         );
+    }
+
+    #[test]
+    fn chunks_large_control_message_and_reassembles() {
+        let message = ControlMessage::ClipboardSync {
+            text: "a".repeat(120_000),
+            seq: 7,
+            source: ClipboardSource::Host,
+            html: None,
+            image_png_base64: None,
+        };
+        let frames = encode_control_message_frames(&message).expect("encode chunks");
+        assert!(frames.len() > 1, "large message should be split");
+        assert!(frames
+            .iter()
+            .all(|frame| frame.len() < 65536), "each frame must fit SCTP limit");
+        let mut assembler = ControlChunkAssembler::new();
+        let mut reassembled = None;
+        for frame in frames {
+            let parsed: ControlMessage = serde_json::from_str(&frame).expect("parse frame");
+            if let Some(done) = assembler.push(parsed) {
+                reassembled = Some(done);
+            }
+        }
+        assert_eq!(reassembled, Some(message));
     }
 }

@@ -19,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use telekin_protocol::{
     BuiltinAgentTaskRequest, CONTROL_CHANNEL_LABEL, ChromaSubsampling, ClipboardSource,
-    ColorDepth, ControlMessage, CursorShapeKind, FILE_CHANNEL_LABEL,
+    ColorDepth, ControlChunkAssembler, ControlMessage, CursorShapeKind, FILE_CHANNEL_LABEL,
+    encode_control_message_frames,
     FileConflictPolicy, IceServerConfig, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL,
     MouseButtonKind, POINTER_CHANNEL_LABEL, PointerMessage, StreamConfig, TouchEventPhase,
     TouchPoint, VideoCodec, clamp_normalized_coord, sanitize_touch_points,
@@ -407,6 +408,9 @@ pub struct ControllerPeer {
     input: Arc<InputEncoder>,
     listener: Arc<dyn CoreListener>,
     remote_ice: Arc<Mutex<RemoteIceState>>,
+    /// ICE Restart 期间暂存本地候选，确保新 Offer 先于对应候选发出。
+    restart_candidate_buffer: Arc<SyncMutex<Option<Vec<(String, Option<String>, Option<u16>)>>>>,
+    restart_in_progress: Arc<AtomicBool>,
     control_tx: SyncMutex<mpsc::UnboundedSender<String>>,
     pli_notify: Arc<Notify>,
     pointer_slot: Arc<SyncMutex<PendingPointerSlot>>,
@@ -609,6 +613,9 @@ impl ControllerPeer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let input = Arc::new(InputEncoder::new());
         let remote_ice = Arc::new(Mutex::new(RemoteIceState::default()));
+        let restart_candidate_buffer: Arc<SyncMutex<Option<Vec<(String, Option<String>, Option<u16>)>>>> =
+            Arc::new(SyncMutex::new(None));
+        let restart_in_progress = Arc::new(AtomicBool::new(false));
         let (control_tx, control_rx) = mpsc::unbounded_channel::<String>();
         let pli_notify = Arc::new(Notify::new());
         let pointer_slot = Arc::new(SyncMutex::new(PendingPointerSlot::default()));
@@ -701,10 +708,12 @@ impl ControllerPeer {
             let sid = session_id.clone();
             let ev_tx = peer_events_tx.clone();
             let closed_ref = Arc::clone(&closed);
+            let restart_buffer_ref = Arc::clone(&restart_candidate_buffer);
             pc.on_ice_candidate(Box::new(move |candidate| {
                 let sid = sid.clone();
                 let ev_tx = ev_tx.clone();
                 let closed_ref = Arc::clone(&closed_ref);
+                let restart_buffer_ref = Arc::clone(&restart_buffer_ref);
                 Box::pin(async move {
                     if closed_ref.load(Ordering::Acquire) {
                         return;
@@ -713,6 +722,19 @@ impl ControllerPeer {
                         && let Ok(json) = c.to_json()
                         && !json.candidate.is_empty()
                     {
+                        {
+                            let mut buffer = restart_buffer_ref
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner());
+                            if let Some(buffered) = buffer.as_mut() {
+                                buffered.push((
+                                    json.candidate,
+                                    json.sdp_mid,
+                                    json.sdp_mline_index,
+                                ));
+                                return;
+                            }
+                        }
                         let _ = ev_tx.send(PeerInternalEvent::LocalIceCandidate {
                             session_id: sid,
                             candidate: json.candidate,
@@ -960,6 +982,7 @@ impl ControllerPeer {
         // 5. 绑定 `media_raw` 与 `media_key` 二进制媒体分片通道，共享同一重组器。
         {
             let assembler = Arc::new(SyncMutex::new(MediaFrameAssembler::new()));
+            let last_dropped = Arc::new(AtomicU64::new(0));
             let last_raw_cfg = Arc::new(SyncMutex::new(None::<(
                 VideoCodec,
                 u32,
@@ -969,12 +992,18 @@ impl ControllerPeer {
             )>));
             for dc in [&media_dc, &media_key_dc] {
                 let assembler_ref = Arc::clone(&assembler);
+                let last_dropped_ref = Arc::clone(&last_dropped);
+                let control_dc_ref = Arc::clone(&control_dc);
+                let input_ref = Arc::clone(&input);
                 let last_cfg_ref = Arc::clone(&last_raw_cfg);
                 let listener_ref = Arc::clone(&listener);
                 let stats_ref = Arc::clone(&stats_state);
                 let closed_ref = Arc::clone(&closed);
                 dc.on_message(Box::new(move |msg: DataChannelMessage| {
                     let assembler_ref = Arc::clone(&assembler_ref);
+                    let last_dropped_ref = Arc::clone(&last_dropped_ref);
+                    let control_dc_ref = Arc::clone(&control_dc_ref);
+                    let input_ref = Arc::clone(&input_ref);
                     let last_cfg_ref = Arc::clone(&last_cfg_ref);
                     let listener_ref = Arc::clone(&listener_ref);
                     let stats_ref = Arc::clone(&stats_ref);
@@ -986,10 +1015,18 @@ impl ControllerPeer {
                         stats_ref
                             .video_bytes
                             .fetch_add(msg.data.len() as u64, Ordering::Relaxed);
-                        let assembled = {
+                        let (assembled, dropped) = {
                             let mut guard = assembler_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.push_chunk(&msg.data)
+                            let frame = guard.push_chunk(&msg.data);
+                            (frame, guard.dropped_frames())
                         };
+                        if dropped > last_dropped_ref.swap(dropped, Ordering::Relaxed)
+                            && control_dc_ref.ready_state() == RTCDataChannelState::Open
+                        {
+                            let _ = control_dc_ref
+                                .send_text(input_ref.encode_request_keyframe())
+                                .await;
+                        }
                         if let Some(frame) = assembled {
                             let hdr10 = frame.color_depth == ColorDepth::Bit10Hdr10;
                             let yuv444 = frame.chroma == ChromaSubsampling::Yuv444;
@@ -1069,7 +1106,9 @@ impl ControllerPeer {
             let file_reg = Arc::clone(&file_transfers);
             let ev_tx = peer_events_tx.clone();
             let closed_ref = Arc::clone(&closed);
+            let control_chunk_assembler = Arc::new(SyncMutex::new(ControlChunkAssembler::new()));
             control_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let control_chunk_assembler = Arc::clone(&control_chunk_assembler);
                 let listener_ref = Arc::clone(&listener_ref);
                 let stats_ref = Arc::clone(&stats_ref);
                 let cursor_ref = Arc::clone(&cursor_ref);
@@ -1081,6 +1120,13 @@ impl ControllerPeer {
                         return;
                     }
                     let Ok(parsed) = serde_json::from_slice::<ControlMessage>(&msg.data) else {
+                        return;
+                    };
+                    let Some(parsed) = control_chunk_assembler
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(parsed)
+                    else {
                         return;
                     };
                     match parsed {
@@ -1218,6 +1264,8 @@ impl ControllerPeer {
             input,
             listener,
             remote_ice,
+            restart_candidate_buffer,
+            restart_in_progress,
             control_tx: SyncMutex::new(control_tx),
             pli_notify,
             pointer_slot,
@@ -1273,24 +1321,75 @@ impl ControllerPeer {
     }
 
     /// 触发 ICE Restart 并生成新的 SDP Offer（供网络切换/Wi-Fi↔5G 恢复调用）。
+    ///
+    /// Restart 开始即把远端 Answer 状态置为未就绪并清空旧 pending，同时暂存本地新候选，
+    /// 直到调用方先把新 Offer 送入信令后再调用 [`Self::take_restart_candidates`] 回放，
+    /// 避免新候选先于 Offer/Answer 到达主机并被旧 ICE generation 吸收后清除。
     pub async fn request_ice_restart(&self) -> CoreResult<String> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CoreError::InvalidState("会话已关闭，无法触发 ICE Restart".into()));
         }
-        let offer = self
+        if self.restart_in_progress.swap(true, Ordering::AcqRel) {
+            return Err(CoreError::InvalidState("ICE Restart 正在进行中".into()));
+        }
+        {
+            let mut state = self.remote_ice.lock().await;
+            state.remote_desc_ready = false;
+            state.pending.clear();
+        }
+        *self
+            .restart_candidate_buffer
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(Vec::new());
+
+        let created = self
             .pc
             .create_offer(Some(RTCOfferOptions {
                 ice_restart: true,
                 voice_activity_detection: false,
             }))
-            .await
-            .map_err(|err| CoreError::WebRtc(format!("创建 ICE Restart Offer 失败: {err}")))?;
+            .await;
+        let offer = match created {
+            Ok(offer) => offer,
+            Err(err) => {
+                self.restart_in_progress.store(false, Ordering::Release);
+                *self
+                    .restart_candidate_buffer
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = None;
+                {
+                    let mut state = self.remote_ice.lock().await;
+                    state.remote_desc_ready = true;
+                }
+                return Err(CoreError::WebRtc(format!("创建 ICE Restart Offer 失败: {err}")));
+            }
+        };
         let sdp = offer.sdp.clone();
-        self.pc
-            .set_local_description(offer)
-            .await
-            .map_err(|err| CoreError::WebRtc(format!("设置 ICE Restart 本地描述失败: {err}")))?;
+        if let Err(err) = self.pc.set_local_description(offer).await {
+            self.restart_in_progress.store(false, Ordering::Release);
+            *self
+                .restart_candidate_buffer
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = None;
+            {
+                let mut state = self.remote_ice.lock().await;
+                state.remote_desc_ready = true;
+            }
+            return Err(CoreError::WebRtc(format!("设置 ICE Restart 本地描述失败: {err}")));
+        }
         Ok(sdp)
+    }
+
+    /// 取出并关闭 Restart 本地候选缓冲；应在 RtcOffer 成功入队/发送之后调用。
+    pub fn take_restart_candidates(&self) -> Vec<(String, Option<String>, Option<u16>)> {
+        let taken = self
+            .restart_candidate_buffer
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+            .unwrap_or_default();
+        self.restart_in_progress.store(false, Ordering::Release);
+        taken
     }
 
     /// 应用远端 SDP Answer，并按顺序补放远端描述就绪前缓存的全部 Trickle ICE 候选。
@@ -1936,11 +2035,18 @@ impl ControllerPeer {
         if self.control_dc.ready_state() != RTCDataChannelState::Open {
             return Err(CoreError::InvalidState("control 通道尚未打开".into()));
         }
-        self.control_dc
-            .send_text(text)
-            .await
-            .map(|_| ())
-            .map_err(|err| CoreError::WebRtc(format!("发送 control 消息失败: {err}")))
+        let frames = match serde_json::from_str::<ControlMessage>(&text) {
+            Ok(message) => encode_control_message_frames(&message)
+                .map_err(CoreError::Protocol)?,
+            Err(_) => vec![text],
+        };
+        for frame in frames {
+            self.control_dc
+                .send_text(frame)
+                .await
+                .map_err(|err| CoreError::WebRtc(format!("发送 control 消息失败: {err}")))?;
+        }
+        Ok(())
     }
 
     fn start_stats_loop_once(&self) {

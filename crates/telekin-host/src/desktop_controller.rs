@@ -438,6 +438,11 @@ impl DesktopController {
         Ok((meta, frame))
     }
 
+    /// 外部 IPC/MCP 观测是否被当前人工接管策略允许。
+    pub fn allows_external_observation(&self) -> bool {
+        self.ownership.external_agent_allowed && !self.ownership.agent_paused
+    }
+
     /// 采集语义控件树和按观测模式选择的压缩图像。
     pub fn observe_hybrid(
         &mut self,

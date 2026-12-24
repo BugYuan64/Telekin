@@ -926,7 +926,7 @@ pub fn build_profile_ffmpeg_args_with_quality(
     bitrate_kbps: u32,
     quality: EncoderQualityLevel,
 ) -> (String, Vec<String>, &'static str) {
-    use ResolvedEncoder::{Amf, Mf, Nvenc, Qsv};
+    use ResolvedEncoder::Nvenc;
     let yuv444 = profile.chroma == ChromaSubsampling::Yuv444;
     let hdr10 = profile.color_depth == ColorDepth::Bit10Hdr10;
     if profile == VideoEncodeProfile::default() {
@@ -976,11 +976,12 @@ pub fn build_profile_ffmpeg_args_with_quality(
             ],
         ),
         VideoCodec::H265 => {
-            let name = match (hardware, yuv444, fallback_h264) {
-                (true, _, Nvenc) => "hevc_nvenc",
-                (true, false, Amf) => "hevc_amf",
-                (true, false, Qsv) => "hevc_qsv",
-                (true, false, Mf) if !hdr10 => "hevc_mf",
+            let preferred = caps.hevc_encoder.as_deref().unwrap_or("libx265");
+            let name = match preferred {
+                "hevc_nvenc" if hardware => "hevc_nvenc",
+                "hevc_amf" if hardware && !yuv444 => "hevc_amf",
+                "hevc_qsv" if hardware && !yuv444 => "hevc_qsv",
+                "hevc_mf" if hardware && !yuv444 && !hdr10 => "hevc_mf",
                 _ => "libx265",
             };
             match name {
@@ -1056,8 +1057,8 @@ pub fn build_profile_ffmpeg_args_with_quality(
         VideoCodec::Av1 => {
             let software = if hdr10 { "yuv420p10le" } else { "yuv420p" };
             let hardware_format = if hdr10 { "p010le" } else { "nv12" };
-            match (hardware, yuv444, fallback_h264) {
-                (_, true, _) => (
+            match (hardware, yuv444, caps.av1_encoder.as_deref()) {
+                (_, true, _) | (_, false, Some("libaom-av1")) => (
                     "libaom-av1",
                     "ivf",
                     if hdr10 { "yuv444p10le" } else { "yuv444p" },
@@ -1070,19 +1071,21 @@ pub fn build_profile_ffmpeg_args_with_quality(
                         "0",
                     ],
                 ),
-                (true, false, Amf) => (
+                (true, false, Some("av1_amf")) => (
                     "av1_amf",
                     "ivf",
                     hardware_format,
                     &["-usage", "ultralowlatency"],
                 ),
-                (true, false, Nvenc) => (
+                (true, false, Some("av1_nvenc")) => (
                     "av1_nvenc",
                     "ivf",
                     hardware_format,
                     &["-preset", "p1", "-tune", "ull", "-zerolatency", "1"],
                 ),
-                (true, false, Qsv) => ("av1_qsv", "ivf", hardware_format, &["-async_depth", "1"]),
+                (true, false, Some("av1_qsv")) => {
+                    ("av1_qsv", "ivf", hardware_format, &["-async_depth", "1"])
+                }
                 _ => (
                     "libsvtav1",
                     "ivf",
@@ -1716,6 +1719,8 @@ mod tests {
             supported_codecs: vec![VideoCodec::H264, VideoCodec::H265, VideoCodec::Av1],
             supports_yuv444: true,
             supports_hdr10: true,
+            hevc_encoder: Some("hevc_nvenc".into()),
+            av1_encoder: Some("av1_nvenc".into()),
         }
     }
 
@@ -1767,8 +1772,10 @@ mod tests {
             (ResolvedEncoder::Nvenc, "hevc_nvenc", "p010le"),
             (ResolvedEncoder::X264, "libx265", "yuv420p10le"),
         ] {
+            let mut caps = full_caps();
+            caps.hevc_encoder = Some(name.to_string());
             let (_, args, muxer) =
-                build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
+                build_profile_ffmpeg_args(profile, fallback, &caps, 30, 4000);
             assert_eq!(muxer, "avi");
             assert_eq!(option(&args, "-c:v"), name);
             assert_eq!(option(&args, "-pix_fmt"), pix_fmt);
@@ -1789,8 +1796,10 @@ mod tests {
             (ResolvedEncoder::Qsv, "av1_qsv", "p010le"),
             (ResolvedEncoder::X264, "libsvtav1", "yuv420p10le"),
         ] {
+            let mut caps = full_caps();
+            caps.av1_encoder = Some(name.to_string());
             let (_, args, muxer) =
-                build_profile_ffmpeg_args(profile, fallback, &full_caps(), 30, 4000);
+                build_profile_ffmpeg_args(profile, fallback, &caps, 30, 4000);
             assert_eq!(muxer, "ivf");
             assert_eq!(option(&args, "-c:v"), name);
             assert_eq!(option(&args, "-pix_fmt"), pix_fmt);
@@ -1804,8 +1813,10 @@ mod tests {
             codec: VideoCodec::Av1,
             ..Default::default()
         };
+        let mut caps = full_caps();
+        caps.av1_encoder = Some("libsvtav1".to_string());
         let (name, args, muxer) =
-            build_profile_ffmpeg_args(profile, ResolvedEncoder::X264, &full_caps(), 30, 4000);
+            build_profile_ffmpeg_args(profile, ResolvedEncoder::X264, &caps, 30, 4000);
         assert_eq!(name, "libsvtav1");
         assert_eq!(muxer, "ivf");
         assert_eq!(option(&args, "-b:v"), "4000k");

@@ -952,7 +952,7 @@ mod platform {
     use telekin_protocol::{MAX_TOUCH_POINTS, MouseButtonKind};
     use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -1149,7 +1149,7 @@ mod platform {
     /// 读取 Caps Lock、Num Lock、Scroll Lock 的低位开关状态。
     pub(super) fn query_lock_key_states() -> (bool, bool, bool) {
         let [caps_lock, num_lock, scroll_lock] = [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL]
-            .map(|vk| unsafe { GetKeyState(i32::from(vk.0)) & 1 != 0 });
+            .map(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) & 1 != 0 });
         (caps_lock, num_lock, scroll_lock)
     }
 

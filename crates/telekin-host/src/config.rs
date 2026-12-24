@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
-use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, VideoCodec, validate_host_id};
+use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, VideoCodec, validate_host_id, validate_signaling_url};
 
 /// 启动配置、运行期画质调整和信令能力通告共用的视频帧率上限。
 pub const MAX_STREAM_FPS: u32 = 120;
@@ -417,6 +417,7 @@ impl HostConfig {
         }
 
         validate_host_id(&cfg.host_id).map_err(|e| e.to_string())?;
+        validate_signaling_url(&cfg.signaling_url).map_err(|e| e.to_string())?;
         cfg.fps = cfg.fps.clamp(5, MAX_STREAM_FPS);
         cfg.bitrate_kbps = cfg.bitrate_kbps.clamp(300, MAX_STREAM_BITRATE_KBPS);
         if cfg.display_name.trim().is_empty() {

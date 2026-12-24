@@ -223,6 +223,7 @@ fun PairingScreen(
     DisposableEffect(Unit) {
         onDispose {
             handled.set(true)
+            coreBridge.cancelPairing()
             runCatching { cameraProvider?.unbindAll() }
             runCatching { analysisExecutor.shutdown() }
         }
@@ -258,7 +259,7 @@ fun PairingScreen(
             InkIconButton(
                 icon = LucideIcons.X,
                 contentDescription = "取消扫码",
-                onClick = onCancel,
+                onClick = { coreBridge.cancelPairing(); onCancel() },
                 bordered = true,
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -378,7 +379,7 @@ fun PairingScreen(
                 InkIconButton(
                     icon = LucideIcons.X,
                     contentDescription = "取消扫码",
-                    onClick = onCancel,
+                    onClick = { coreBridge.cancelPairing(); onCancel() },
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

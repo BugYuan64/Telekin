@@ -90,23 +90,10 @@ class PairingStore(context: Context) {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
         } catch (t: Throwable) {
-            Log.w(TAG, "初始化 EncryptedSharedPreferences 失败，尝试清理后重试", t)
-            runCatching { context.deleteSharedPreferences(ENCRYPTED_PREFS_NAME) }
-            try {
-                val masterKey = MasterKey.Builder(context)
-                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                    .build()
-                EncryptedSharedPreferences.create(
-                    context,
-                    ENCRYPTED_PREFS_NAME,
-                    masterKey,
-                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-                )
-            } catch (second: Throwable) {
-                Log.w(TAG, "清理后仍无法初始化加密存储", second)
-                null
-            }
+            // 不再自动删除 prefs：Keystore 临时不可用时保留原始密文数据，等待下次恢复；
+            // 本次会话退回内存存储并在设置页提示。
+            Log.w(TAG, "初始化 EncryptedSharedPreferences 失败，本次会话使用内存存储（保留原数据）", t)
+            null
         }
     }
 

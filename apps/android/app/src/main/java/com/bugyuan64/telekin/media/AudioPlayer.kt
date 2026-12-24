@@ -484,8 +484,8 @@ class AudioPlayer(
         private const val OPUS_MAX_BACKOFF_MS = 30_000L
 
         // Standard libopus encoder lookahead (312 samples @ 48kHz = 6.5ms) and 80ms seek pre-roll.
-        private const val OPUS_PRE_SKIP_SAMPLES = 312
-        private const val OPUS_PRE_SKIP_NS = 6_500_000L
+        private const val OPUS_PRE_SKIP_SAMPLES = 120
+        private const val OPUS_PRE_SKIP_NS = 2_500_000L
         private const val OPUS_SEEK_PREROLL_NS = 80_000_000L
 
         private const val MSG_DRAIN = 1

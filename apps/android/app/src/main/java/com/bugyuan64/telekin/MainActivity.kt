@@ -68,6 +68,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.bugyuan64.telekin.core.CoreBridge
 import com.bugyuan64.telekin.input.KeyActionListener
 import com.bugyuan64.telekin.input.KeyController
+import com.bugyuan64.telekin.input.MouseController
 import com.bugyuan64.telekin.ui.home.HomeScreen
 import com.bugyuan64.telekin.ui.pairing.PairingScreen
 import com.bugyuan64.telekin.ui.session.MainScreen
@@ -155,17 +156,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus && hardwareKeyboardActive) {
+        if (!hasFocus) {
             keyController.releaseAll()
+            MouseController.releaseAll()
             coreBridge.releaseAllKeys()
         }
     }
 
     override fun onStop() {
-        if (hardwareKeyboardActive) {
-            keyController.releaseAll()
-            coreBridge.releaseAllKeys()
-        }
+        keyController.releaseAll()
+        MouseController.releaseAll()
+        coreBridge.releaseAllKeys()
         super.onStop()
     }
 

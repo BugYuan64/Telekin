@@ -38,7 +38,6 @@ object MouseController {
         bridge = coreBridge
         heldButtons.clear()
         _buttons.value = emptySet()
-        _cursor.value = NormalizedPoint(0.5f, 0.5f)
         tokenCounter
     }
 

@@ -10,8 +10,8 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use telekin_protocol::{
-    ErrorCode, SignalingMessage, ed25519_verify, host_hello_sig_message, validate_device_id,
-    validate_host_id, validate_public_key_b64,
+    ErrorCode, SignalingMessage, ed25519_verify, host_hello_sig_message, now_unix_ms,
+    validate_device_id, validate_host_id, validate_public_key_b64,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -23,7 +23,9 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<SignalingState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(256 * 1024)
+        .max_frame_size(256 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: SignalingState) {
@@ -129,6 +131,15 @@ async fn dispatch_message(
                 let _ = tx.try_send(protocol_error(
                     ErrorCode::InvalidSignature,
                     "主机公钥格式无效",
+                ));
+                return;
+            }
+            // 拒绝过旧/未来的 HostHello 时间戳，降低签名重放窗口。
+            let now = now_unix_ms();
+            if timestamp_ms.abs_diff(now) > 600_000 {
+                let _ = tx.try_send(protocol_error(
+                    ErrorCode::InvalidSignature,
+                    "主机上线时间戳超出允许范围",
                 ));
                 return;
             }
@@ -306,12 +317,16 @@ async fn dispatch_message(
                 )
                 .await;
         }
-        SignalingMessage::RtcAnswer { session_id, sdp } => {
+        SignalingMessage::RtcAnswer {
+            session_id,
+            sdp,
+            signature,
+        } => {
             if !is_host {
                 let _ = tx.try_send(protocol_error(ErrorCode::Unauthorized, "仅主机可发送 RtcAnswer"));
                 return;
             }
-            state.relay_answer(conn_id, &session_id, sdp).await;
+            state.relay_answer(conn_id, &session_id, sdp, signature).await;
         }
         SignalingMessage::SessionClose { session_id, reason } => {
             state.close_session(conn_id, &session_id, reason).await;
@@ -404,12 +419,16 @@ async fn dispatch_message(
             }
             state.handle_session_request(conn_id, &msg_host_id).await;
         }
-        SignalingMessage::RtcOffer { session_id, sdp } => {
+        SignalingMessage::RtcOffer {
+            session_id,
+            sdp,
+            signature,
+        } => {
             if is_host {
                 let _ = tx.try_send(protocol_error(ErrorCode::InvalidPayload, "主机连接不能发送 RtcOffer"));
                 return;
             }
-            state.relay_offer(conn_id, &session_id, sdp).await;
+            state.relay_offer(conn_id, &session_id, sdp, signature).await;
         }
         SignalingMessage::RtcIceCandidate {
             session_id,

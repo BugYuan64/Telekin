@@ -191,7 +191,7 @@ fun SettingsScreen(
                 )
                 SwitchRow(
                     title = "语音降噪 / AEC",
-                    subtitle = "开启通信模式回声消除与麦克风协同",
+                    subtitle = "开启语音降噪与动态限幅（非真 AEC）",
                     icon = if (prefs.voiceAec) LucideIcons.Mic else LucideIcons.MicOff,
                     checked = prefs.voiceAec,
                     onCheckedChange = { coreBridge.setSessionVoiceAec(it) },

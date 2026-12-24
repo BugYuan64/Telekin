@@ -502,7 +502,7 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
     )
     DrawerSwitchRow(
         title = "语音降噪 / AEC",
-        subtitle = "开启通信模式回声消除",
+        subtitle = "开启语音降噪与动态限幅（非真 AEC）",
         checked = prefs.voiceAec,
         onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
     )
@@ -836,7 +836,8 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
     var apiOverrideOpen by rememberSaveable { mutableStateOf(false) }
     var apiBaseUrl by rememberSaveable { mutableStateOf("") }
     var model by rememberSaveable { mutableStateOf("") }
-    var apiKey by rememberSaveable { mutableStateOf("") }
+    // API Key 仅保存在内存组合状态，避免 rememberSaveable 写入系统保存态。
+    var apiKey by remember { mutableStateOf("") }
     var formHint by remember { mutableStateOf<String?>(null) }
 
     val connected = sessionState == FfiSessionState.CONNECTED

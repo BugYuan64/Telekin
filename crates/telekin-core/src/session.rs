@@ -16,7 +16,8 @@ use telekin_protocol::{
     MediaTransportMode, MouseButtonKind, PairingQrPayload, SignalingMessage, TouchEventPhase,
     TouchPoint, VideoCodec, auth_proof_sig_message, ed25519_sign, ed25519_verify,
     host_authorized_sig_message, pair_accepted_sig_message, public_key_fingerprint,
-    validate_device_id, validate_host_id, validate_public_key_b64, validate_signaling_url,
+    sdp_answer_sig_message, sdp_offer_sig_message, validate_device_id, validate_host_id,
+    validate_public_key_b64, validate_signaling_url,
 };
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
@@ -58,6 +59,8 @@ struct ClientInner {
     active_peer: SyncMutex<Option<Arc<ControllerPeer>>>,
     session: AsyncMutex<Option<ActiveSession>>,
     shutdown_flag: AtomicBool,
+    /// 进行中的连接握手取消标记，`disconnect` 置位以阻止迟到握手安装会话。
+    cancel_connect: AtomicBool,
 }
 
 impl ClientInner {
@@ -239,6 +242,7 @@ impl TelekinCoreClient {
                 active_peer: SyncMutex::new(None),
                 session: AsyncMutex::new(None),
                 shutdown_flag: AtomicBool::new(false),
+                cancel_connect: AtomicBool::new(false),
             }),
             runtime,
         })
@@ -318,6 +322,11 @@ impl TelekinCoreClient {
     pub fn pair_with_qr(&self, qr_uri: &str) -> CoreResult<PairingResult> {
         let qr = PairingQrPayload::parse_uri(qr_uri)
             .map_err(|err| CoreError::Protocol(err.to_string()))?;
+        if qr.expires_at_ms <= telekin_protocol::now_unix_ms() {
+            return Err(CoreError::Protocol(
+                "配对二维码已过期，请在电脑端刷新后重新扫描".into(),
+            ));
+        }
         let inner = Arc::clone(&self.inner);
         self.runtime.block_on(async move {
             let identity = inner
@@ -360,6 +369,7 @@ impl TelekinCoreClient {
 
     /// 断开当前会话与信令连接。
     pub fn disconnect(&self) -> CoreResult<()> {
+        self.inner.cancel_connect.store(true, Ordering::Release);
         let inner = Arc::clone(&self.inner);
         self.runtime.block_on(async move {
             clear_session(
@@ -393,11 +403,61 @@ impl TelekinCoreClient {
             let Some((session_id, peer, signaling_tx)) = session else {
                 return Ok(());
             };
-            let sdp = peer.request_ice_restart().await?;
-            signaling_tx
-                .send(SignalingMessage::RtcOffer { session_id, sdp })
+            let mut attempt = 0;
+            let sdp = loop {
+                match peer.request_ice_restart().await {
+                    Ok(sdp) => break sdp,
+                    Err(err) => {
+                        attempt += 1;
+                        let retryable = err.to_string().contains("Gathering") && attempt < 3;
+                        if !retryable {
+                            return Err(err);
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                }
+            };
+            let identity = inner
+                .config
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .identity
+                .clone();
+            let Some(identity) = identity else {
+                peer.take_restart_candidates();
+                return Err(CoreError::InvalidState("未配置控制端设备身份".into()));
+            };
+            let signature = ed25519_sign(
+                &identity.controller_private_key,
+                &sdp_offer_sig_message(&session_id, &sdp),
+            )
+            .map_err(|err| {
+                peer.take_restart_candidates();
+                CoreError::Protocol(format!("SDP Offer 签名失败: {err}"))
+            })?;
+            let offer_sent = signaling_tx
+                .send(SignalingMessage::RtcOffer {
+                    session_id: session_id.clone(),
+                    sdp,
+                    signature: Some(signature),
+                })
                 .await
-                .map_err(|_| CoreError::Network("发送 ICE Restart Offer 失败".into()))?;
+                .is_ok();
+            let candidates = peer.take_restart_candidates();
+            if !offer_sent {
+                return Err(CoreError::Network("发送 ICE Restart Offer 失败".into()));
+            }
+            for (candidate, sdp_mid, sdp_mline_index) in candidates {
+                signaling_tx
+                    .send(SignalingMessage::RtcIceCandidate {
+                        session_id: session_id.clone(),
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                    })
+                    .await
+                    .map_err(|_| CoreError::Network("发送 ICE Restart 候选失败".into()))?;
+            }
             Ok(())
         })
     }
@@ -426,14 +486,76 @@ impl TelekinCoreClient {
             else {
                 return Ok(());
             };
-            let message = SignalingMessage::ControllerUnbind {
-                host_id,
-                controller_id: identity.controller_id,
+            let hello = SignalingMessage::ControllerHello {
+                host_id: host_id.clone(),
+                controller_id: identity.controller_id.clone(),
+                controller_name: identity.controller_name.clone(),
+                controller_public_key: identity.controller_public_key.clone(),
             };
-            if let Ok(text) = serde_json::to_string(&message) {
+            if let Ok(text) = serde_json::to_string(&hello) {
                 let _ = ws.send(Message::Text(text.into())).await;
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut authorized = false;
+            while !authorized {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let Ok(Some(Ok(frame))) = tokio::time::timeout(remaining, ws.next()).await else {
+                    break;
+                };
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<SignalingMessage>(&text) else {
+                    continue;
+                };
+                match message {
+                    SignalingMessage::AuthChallenge {
+                        host_id: challenge_host,
+                        controller_id,
+                        nonce,
+                    } if challenge_host == host_id
+                        && controller_id == identity.controller_id =>
+                    {
+                        if let Ok(signature) = ed25519_sign(
+                            &identity.controller_private_key,
+                            &auth_proof_sig_message(&host_id, &controller_id, &nonce),
+                        ) {
+                            let proof = SignalingMessage::AuthProof {
+                                host_id: host_id.clone(),
+                                controller_id,
+                                signature,
+                            };
+                            if let Ok(text) = serde_json::to_string(&proof) {
+                                let _ = ws.send(Message::Text(text.into())).await;
+                            }
+                        }
+                    }
+                    SignalingMessage::ControllerAuthorized {
+                        host_id: auth_host,
+                        controller_id,
+                        ..
+                    } if auth_host == host_id && controller_id == identity.controller_id => {
+                        authorized = true;
+                    }
+                    SignalingMessage::PairRejected { .. } | SignalingMessage::Error { .. } => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if authorized {
+                let message = SignalingMessage::ControllerUnbind {
+                    host_id,
+                    controller_id: identity.controller_id,
+                };
+                if let Ok(text) = serde_json::to_string(&message) {
+                    let _ = ws.send(Message::Text(text.into())).await;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
             let _ = ws.close(None).await;
             Ok(())
         })
@@ -792,20 +914,30 @@ async fn connect_and_start(
         .current_stream_opts
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = stream_opts.clone();
+    inner.cancel_connect.store(false, Ordering::Release);
 
-    clear_session(
-        inner,
-        None,
-        SessionState::Closed,
-        Some("重新连接".into()),
-        true,
-    )
-    .await;
+    let has_active_session = inner.session.lock().await.is_some();
+    if has_active_session {
+        clear_session(
+            inner,
+            None,
+            SessionState::Closed,
+            Some("重新连接".into()),
+            true,
+        )
+        .await;
+    }
+    if inner.cancel_connect.load(Ordering::Acquire) {
+        return Err(CoreError::Network("连接已取消".into()));
+    }
     inner.set_signaling_state(SignalingState::Connecting);
     inner.set_session_state(SessionState::Connecting, Some(target.host_id.clone()), None);
 
     let connect_result = run_connect_handshake(inner, &identity, &target, stream_opts).await;
     if let Err(err) = connect_result {
+        if inner.cancel_connect.load(Ordering::Acquire) {
+            return Err(CoreError::Network("连接已取消".into()));
+        }
         inner.set_signaling_state(SignalingState::Error(err.to_string()));
         inner.set_session_state(
             SessionState::Failed,
@@ -827,6 +959,9 @@ async fn run_connect_handshake(
     target: &BoundHost,
     stream_opts: StreamOptions,
 ) -> CoreResult<()> {
+    if inner.cancel_connect.load(Ordering::Acquire) {
+        return Err(CoreError::Network("连接已取消".into()));
+    }
     let (ws_stream, _) = tokio::time::timeout(
         Duration::from_secs(15),
         connect_async(&target.signaling_url),
@@ -865,19 +1000,23 @@ async fn run_connect_handshake(
             writer.abort();
             return Err(CoreError::Network("连接主机超时".into()));
         }
-        let frame = match tokio::time::timeout(remaining, ws_stream.next()).await {
-            Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(err))) => {
+        let frame = loop {
+            if inner.cancel_connect.load(Ordering::Acquire) {
                 writer.abort();
-                return Err(CoreError::Network(format!("读取信令帧失败: {err}")));
+                return Err(CoreError::Network("连接已取消".into()));
             }
-            Ok(None) => {
-                writer.abort();
-                return Err(CoreError::Network("信令连接已关闭".into()));
-            }
-            Err(_) => {
-                writer.abort();
-                return Err(CoreError::Network("连接主机超时".into()));
+            let slice = remaining.min(Duration::from_millis(200));
+            match tokio::time::timeout(slice, ws_stream.next()).await {
+                Ok(Some(Ok(frame))) => break frame,
+                Ok(Some(Err(err))) => {
+                    writer.abort();
+                    return Err(CoreError::Network(format!("读取信令帧失败: {err}")));
+                }
+                Ok(None) => {
+                    writer.abort();
+                    return Err(CoreError::Network("信令连接已关闭".into()));
+                }
+                Err(_) => continue,
             }
         };
         let Message::Text(text) = frame else {
@@ -969,6 +1108,10 @@ async fn run_connect_handshake(
     };
 
     let (session_id, host_summary, ice_servers) = accepted;
+    if inner.cancel_connect.load(Ordering::Acquire) {
+        writer.abort();
+        return Err(CoreError::Network("连接已取消".into()));
+    }
     let (peer_events_tx, mut peer_events_rx) = mpsc::unbounded_channel();
     let peer = Arc::new(
         ControllerPeer::new(
@@ -980,14 +1123,25 @@ async fn run_connect_handshake(
         .await?,
     );
     let offer_sdp = peer.create_offer().await?;
+    let offer_signature = ed25519_sign(
+        &identity.controller_private_key,
+        &sdp_offer_sig_message(&session_id, &offer_sdp),
+    )
+    .map_err(|err| CoreError::Protocol(format!("SDP Offer 签名失败: {err}")))?;
     out_tx
         .send(SignalingMessage::RtcOffer {
             session_id: session_id.clone(),
             sdp: offer_sdp,
+            signature: Some(offer_signature),
         })
         .await
         .map_err(|_| CoreError::Network("发送 SDP Offer 失败".into()))?;
 
+    if inner.cancel_connect.load(Ordering::Acquire) {
+        peer.close().await;
+        writer.abort();
+        return Err(CoreError::Network("连接已取消".into()));
+    }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     {
         let mut guard = inner.session.lock().await;
@@ -1066,6 +1220,7 @@ async fn run_connect_handshake(
     {
         let inner_task = Arc::clone(inner);
         let sid = session_id.clone();
+        let host_public_key = target.host_public_key.clone();
         let peer_task = Arc::clone(&peer);
         let out_tx_task = out_tx;
         let listener_task = Arc::clone(&inner.listener);
@@ -1084,7 +1239,34 @@ async fn run_connect_handshake(
                                     continue;
                                 };
                                 match message {
-                                    SignalingMessage::RtcAnswer { session_id, sdp } if session_id == sid => {
+                                    SignalingMessage::RtcAnswer {
+                                        session_id,
+                                        sdp,
+                                        signature,
+                                    } if session_id == sid => {
+                                        let verified = signature.as_deref().is_some_and(|sig| {
+                                            ed25519_verify(
+                                                &host_public_key,
+                                                &sdp_answer_sig_message(&session_id, &sdp),
+                                                sig,
+                                            )
+                                            .is_ok()
+                                        });
+                                        if !verified {
+                                            listener_task.on_error(
+                                                "protocol".into(),
+                                                "主机 SDP Answer 签名校验失败".into(),
+                                            );
+                                            clear_session(
+                                                &inner_task,
+                                                Some(&sid),
+                                                SessionState::Failed,
+                                                Some("主机 SDP Answer 签名校验失败".into()),
+                                                true,
+                                            )
+                                            .await;
+                                            break;
+                                        }
                                         if let Err(err) = peer_task.apply_remote_answer(sdp).await {
                                             listener_task.on_error("webrtc".into(), err.to_string());
                                         }

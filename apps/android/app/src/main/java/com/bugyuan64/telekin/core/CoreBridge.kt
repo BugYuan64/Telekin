@@ -199,6 +199,14 @@ class CoreBridge(context: Context) {
     private val localWarmUpMutex = Mutex()
     private val disconnectLock = Any()
     private var activeDisconnectJob: Job? = null
+    @Volatile
+    private var connectionEpoch: Long = 0L
+    @Volatile
+    private var disconnectRequested: Boolean = false
+    private var pendingDisconnectClearBinding: Boolean = false
+    private val pairingLock = Any()
+    private var pairingEpoch: Long = 0L
+    private var pairingInFlight: Boolean = false
 
     @Volatile
     private var clientRef: TelekinClient? = null
@@ -353,6 +361,7 @@ class CoreBridge(context: Context) {
         }
 
         override fun onSessionState(state: FfiSessionState, hostId: String?, detail: String?) {
+            if (disconnectRequested) return
             _sessionState.value = state
             _sessionDetail.value = detail
             if (!hostId.isNullOrBlank()) {
@@ -368,7 +377,7 @@ class CoreBridge(context: Context) {
                     bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
                 }
                 FfiSessionState.FAILED -> {
-                    videoDecoder.auQueue.clear()
+                    videoDecoder.resetForSession()
                     audioPlayer.setVoiceAec(false, appContext)
                     _renderedFps.value = 0
                     _frameReady.value = false
@@ -585,37 +594,66 @@ class CoreBridge(context: Context) {
         caps
     }
 
+    /** 取消正在等待的扫码配对；返回配对页/离开页面时调用，阻止迟到结果写入绑定。 */
+    fun cancelPairing() {
+        synchronized(pairingLock) { pairingEpoch += 1 }
+    }
+
     suspend fun pairWithQr(qrUri: String): Result<PairWithQrOutcome> = withContext(Dispatchers.IO) {
         _errorMessage.value = null
-        val existingByQr = hostIdFromQrUri(qrUri)?.let { hostId ->
-            _bindings.value.firstOrNull { it.hostId == hostId }
-                ?: pairingStore.loadBindings().firstOrNull { it.hostId == hostId }
+        val startedEpoch: Long
+        synchronized(pairingLock) {
+            if (pairingInFlight) {
+                return@withContext Result.failure(RuntimeException("正在进行配对，请稍候"))
+            }
+            pairingInFlight = true
+            startedEpoch = pairingEpoch
         }
-        if (existingByQr != null) {
-            // 本机已经绑定该电脑：不再向电脑端重复发起配对请求，直接提示已绑定。
-            _bindings.value = pairingStore.loadBindings()
-            _signalingState.value = FfiSignalingState.DISCONNECTED
-            return@withContext Result.success(PairWithQrOutcome(existingByQr, alreadyBound = true))
-        }
-        _signalingState.value = FfiSignalingState.CONNECTING
         try {
-            val client = ensureClient()
-            applyIdentity(client)
-            val result: FfiPairingResult = client.pairWithQr(qrUri)
-            _signalingState.value = FfiSignalingState.DISCONNECTED
-            val binding = pairingStore.addBinding(result)
-            _bindings.value = pairingStore.loadBindings()
-            Result.success(PairWithQrOutcome(binding, alreadyBound = false))
-        } catch (t: Throwable) {
-            _signalingState.value = FfiSignalingState.ERROR
-            val msg = formatThrowable(t, "扫码配对失败")
-            _errorMessage.value = msg
-            Result.failure(RuntimeException(msg, t))
+            val existingByQr = hostIdFromQrUri(qrUri)?.let { hostId ->
+                _bindings.value.firstOrNull { it.hostId == hostId }
+                    ?: pairingStore.loadBindings().firstOrNull { it.hostId == hostId }
+            }
+            if (existingByQr != null) {
+                // 本机已经绑定该电脑：不再向电脑端重复发起配对请求，直接提示已绑定。
+                _bindings.value = pairingStore.loadBindings()
+                _signalingState.value = FfiSignalingState.DISCONNECTED
+                return@withContext Result.success(PairWithQrOutcome(existingByQr, alreadyBound = true))
+            }
+            _signalingState.value = FfiSignalingState.CONNECTING
+            try {
+                val client = ensureClient()
+                applyIdentity(client)
+                val result: FfiPairingResult = client.pairWithQr(qrUri)
+                if (synchronized(pairingLock) { startedEpoch != pairingEpoch }) {
+                    _signalingState.value = FfiSignalingState.DISCONNECTED
+                    return@withContext Result.failure(RuntimeException("配对已取消"))
+                }
+                _signalingState.value = FfiSignalingState.DISCONNECTED
+                val binding = pairingStore.addBinding(result)
+                _bindings.value = pairingStore.loadBindings()
+                Result.success(PairWithQrOutcome(binding, alreadyBound = false))
+            } catch (t: Throwable) {
+                _signalingState.value = FfiSignalingState.ERROR
+                val msg = formatThrowable(t, "扫码配对失败")
+                _errorMessage.value = msg
+                Result.failure(RuntimeException(msg, t))
+            }
+        } finally {
+            synchronized(pairingLock) { pairingInFlight = false }
         }
     }
 
     fun connectToBinding(binding: BoundHostInfo) {
         val opts = buildStreamOptionsFromPrefs()
+        val epoch: Long
+        val previousDisconnect: Job?
+        synchronized(disconnectLock) {
+            connectionEpoch += 1
+            epoch = connectionEpoch
+            previousDisconnect = activeDisconnectJob
+            disconnectRequested = false
+        }
         _currentStreamOptions.value = opts
         _activeBinding.value = binding
         _sessionHostId.value = binding.hostId
@@ -627,9 +665,12 @@ class CoreBridge(context: Context) {
         _agentRecentTasks.value = emptyList()
         _sessionState.value = FfiSessionState.CONNECTING
         _frameReady.value = false
+        videoDecoder.resetForSession()
         syncSessionForegroundService(FfiSessionState.CONNECTING)
 
         bridgeScope.launch {
+            previousDisconnect?.join()
+            if (epoch != connectionEpoch) return@launch
             try {
                 val client = ensureClient()
                 applyIdentity(client)
@@ -643,6 +684,7 @@ class CoreBridge(context: Context) {
                     opts = opts,
                 )
             } catch (t: Throwable) {
+                if (epoch != connectionEpoch) return@launch
                 val msg = formatThrowable(t, "发起连接失败")
                 _sessionDetail.value = msg
                 _errorMessage.value = msg
@@ -1132,7 +1174,16 @@ class CoreBridge(context: Context) {
     private fun launchDisconnectJob(clearActiveBinding: Boolean = false): Job {
         var jobToStart: Job? = null
         val job = synchronized(disconnectLock) {
-            activeDisconnectJob?.takeIf { it.isActive }?.let { return it }
+            activeDisconnectJob?.takeIf { it.isActive }?.let {
+                if (clearActiveBinding) {
+                    pendingDisconnectClearBinding = true
+                }
+                return it
+            }
+            connectionEpoch += 1
+            val jobEpoch = connectionEpoch
+            disconnectRequested = true
+            pendingDisconnectClearBinding = clearActiveBinding
             val created = bridgeScope.launch {
                 try {
                     clientRef?.releaseAllKeys()
@@ -1140,17 +1191,27 @@ class CoreBridge(context: Context) {
                 } catch (t: Throwable) {
                     Log.w(TAG, "断开连接失败", t)
                 } finally {
-                    _sessionState.value = FfiSessionState.IDLE
-                    resetSessionEphemeralState(clearHostId = true)
-                    if (clearActiveBinding) {
-                        _activeBinding.value = null
-                    }
-                    syncSessionForegroundService(FfiSessionState.IDLE)
                     val self = coroutineContext[Job]
+                    val apply: Boolean
+                    val shouldClearBinding: Boolean
                     synchronized(disconnectLock) {
+                        shouldClearBinding = pendingDisconnectClearBinding
+                        pendingDisconnectClearBinding = false
                         if (activeDisconnectJob === self) {
                             activeDisconnectJob = null
                         }
+                        apply = jobEpoch == connectionEpoch
+                        if (apply) {
+                            disconnectRequested = false
+                        }
+                    }
+                    if (apply) {
+                        _sessionState.value = FfiSessionState.IDLE
+                        resetSessionEphemeralState(clearHostId = true)
+                        if (shouldClearBinding) {
+                            _activeBinding.value = null
+                        }
+                        syncSessionForegroundService(FfiSessionState.IDLE)
                     }
                 }
             }
@@ -1248,7 +1309,7 @@ class CoreBridge(context: Context) {
         _cursorAsset.value = null
         _frameReady.value = false
         _remoteClipboard.value = ""
-        videoDecoder.auQueue.clear()
+        videoDecoder.resetForSession()
         audioPlayer.setVoiceAec(false, appContext)
     }
 
