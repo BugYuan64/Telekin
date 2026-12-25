@@ -347,12 +347,25 @@ impl CaptureControl {
     // 统一串行化 RTCP 和控制通道的重建决定，避免并发请求穿透冷却期或在自然 GOP 恢复前强杀编码器。
     fn request_keyframe(&self, tx: &watch::Sender<LiveStreamState>, force_initial: bool) {
         let mut state = self.keyframe_timing.lock().unwrap();
-        if state.last_idr_at.is_none() && state.wake_started_at.is_none() && !force_initial {
-            // 编码管线尚未产出首个 IDR（尚未启动或仍在预热）：只唤醒采集，不触发无意义的编码器重建。
+        let now = Instant::now();
+        if state.last_idr_at.is_none() && !force_initial {
+            // 编码管线尚未产出首个 IDR（尚未启动或仍在预热）：先唤醒采集，等待自然关键帧。
+            // 唤醒窗口（1.1s）耗尽仍无 IDR 时升级为重建编码器，避免控制端永久停在加载画面。
+            let wake_started = *state.wake_started_at.get_or_insert(now);
             self.force_capture_wake.store(true, Ordering::Relaxed);
+            let wake_elapsed = now.saturating_duration_since(wake_started);
+            let last_rebuild_elapsed = state
+                .last_rebuild_at
+                .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
+            if wake_elapsed >= Duration::from_millis(1100)
+                && last_rebuild_elapsed >= Duration::from_secs(4)
+            {
+                state.last_rebuild_at = Some(now);
+                state.wake_started_at = None;
+                tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
+            }
             return;
         }
-        let now = Instant::now();
         let last_idr_elapsed = state
             .last_idr_at
             .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
@@ -3393,16 +3406,24 @@ async fn run_video_pipeline(
                         raw_needs_keyframe = true;
                         let fps=routing.features.capture.live_fps.load(Ordering::Relaxed).clamp(5,MAX_STREAM_FPS);
                         let frame_duration=Duration::from_secs_f64(1./f64::from(fps));
-                        if profile == VideoEncodeProfile::default()
-                            && let Err(err) = video_track.write_sample(&Sample {
+                        let mut wrote_sample = false;
+                        if profile == VideoEncodeProfile::default() {
+                            if let Err(err) = video_track.write_sample(&Sample {
                                 data: unit.data, duration: frame_duration, ..Default::default()
                             }).await
-                        {
-                            debug!(error = %err, "写入 WebRTC 视频轨失败");
-                            break;
+                            {
+                                debug!(error = %err, "写入 WebRTC 视频轨失败");
+                                break;
+                            }
+                            wrote_sample = true;
                         }
+                        // RTP 路径必须同样记录已发送的关键帧：否则 `last_idr_at` 永远为空，
+                        // 控制端后续的关键帧请求只会唤醒采集而不会升级为编码器重建，
+                        // 静态桌面就会长期停在“正在加载画面”。
+                        sent_keyframe = unit.is_keyframe && wrote_sample;
                     }
                     if unit.is_keyframe && sent_keyframe {
+                        debug!(transport = ?state.transport_mode, "已发送关键帧，记录 IDR 时间");
                         routing.features.capture.record_idr();
                     }
                     enc_frames += 1;
@@ -3757,7 +3778,7 @@ mod tests {
         assert!(capture.keyframe_timing.lock().unwrap().last_idr_at.is_some());
         assert!(capture.keyframe_timing.lock().unwrap().wake_started_at.is_none());
 
-        // 模拟唤醒已持续超 1.1s 且 IDR 过期（None）且无冷却（None） -> 触发重建编码器。
+        // 即使 RTP 发送路径尚未记录任何 IDR，唤醒超时也必须升级重建，避免静态桌面永久等待。
         {
             let mut state = capture.keyframe_timing.lock().unwrap();
             state.last_idr_at = None;
@@ -3772,6 +3793,21 @@ mod tests {
         assert_eq!(tx.borrow().generation, 1);
         assert!(capture.keyframe_timing.lock().unwrap().last_rebuild_at.is_some());
 
+        // 模拟唤醒已持续超 1.1s 且 IDR 过期（None）且无冷却（None） -> 触发重建编码器。
+        {
+            let mut state = capture.keyframe_timing.lock().unwrap();
+            state.last_idr_at = None;
+            state.last_rebuild_at = None;
+            state.wake_started_at = Some(
+                Instant::now()
+                    .checked_sub(Duration::from_millis(1150))
+                    .expect("system uptime >= 1.15s"),
+            );
+        }
+        capture.request_keyframe(&tx, false);
+        assert_eq!(tx.borrow().generation, 2);
+        assert!(capture.keyframe_timing.lock().unwrap().last_rebuild_at.is_some());
+
         // 刚由 REMB/配置变更触发重建后，4s 冷却期内不会二次重建。
         capture.record_encoder_rebuild();
         {
@@ -3784,12 +3820,12 @@ mod tests {
             );
         }
         capture.request_keyframe(&tx, false);
-        assert_eq!(tx.borrow().generation, 1);
+        assert_eq!(tx.borrow().generation, 2);
 
         // 首次建连场景（force_initial=true）在初始 None 状态下立即触发重建。
         let fresh = CaptureControl::new(60);
         fresh.request_keyframe(&tx, true);
-        assert_eq!(tx.borrow().generation, 2);
+        assert_eq!(tx.borrow().generation, 3);
     }
 
     #[tokio::test]

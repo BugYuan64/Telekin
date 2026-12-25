@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.12.9)'
+        description: 'Release tag name (e.g. v0.12.10)'
         required: true
-        default: 'v0.12.9'
+        default: 'v0.12.10'
 
 permissions:
   contents: write
@@ -362,8 +362,9 @@ jobs:
           | **Windows (x64)** | 被控端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
-          ### 使用说明
-          ### v0.12.9 更新
+          ### v0.12.10 更新
+          - **修复首帧卡加载**：RTP 成功发送关键帧后正确记录 IDR 时间；首个 IDR 未产出时先唤醒采集，超时升级为重建编码器，保留重建冷却，避免静态桌面持续停在“正在加载画面”。
+          - **Android 解码恢复**：支持分别补齐缺失的 SPS/PPS；会话复位/强制恢复持续请求关键帧；加载满 5 秒后每 5 秒重试，直到首帧渲染。
           - **唯一签名与构建产物清理**：Android 所有 APK 打包任务（assemble/bundle/install/package）缺少签名配置即 fail-closed，配置后 debug/release 共用同一发布证书；CI 统一由 Gradle 签名并校验 `apksigner verify --print-certs`，移除手动二次签名；`verifyUniffiBindings` 改用系统临时目录并在校验后删除，`.gitignore` 增加 `*.idsig`。
           - **架构级安全与部署**：会话级 `require_consent` 本机确认（Tauri/CLI 弹窗按公钥信任）；Windows 服务 Session 0 检测并在活动用户会话启动/看护 `--service-worker`（隐藏窗口，托盘可按需显示）；Named Pipe 创建时通过 `SECURITY_ATTRIBUTES` 设置显式 DACL；Tauri 移除 webview 任意 `ffmpeg_path` 执行面；安装器改为 perMachine。
           - **麦克风上行**：Android 新增 `RECORD_AUDIO` 运行时权限与 `FOREGROUND_SERVICE_MICROPHONE` 前台服务类型，16kHz 单声道 16-bit PCM 20ms 帧经 `mic_up` DataChannel 发往 Windows，由被控端 `waveOut` 默认输出播放；Android 采集端尽力启用平台 `AcousticEchoCanceler`/`NoiseSuppressor`。

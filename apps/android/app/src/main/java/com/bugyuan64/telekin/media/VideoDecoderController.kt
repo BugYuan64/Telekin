@@ -731,10 +731,9 @@ class VideoDecoderController(
                 stallReported = false
                 disableLowLatencyHints = false
                 reconfigureIfReady(forceReconfigure = true)
-                if (codec == null) {
-                    lastKeyframeRequestAtMs = 0L
-                    requestKeyframeThrottled()
-                }
+                // 即使参数集仍不完整，也必须继续请求关键帧，不能只等下一次 GOP。
+                lastKeyframeRequestAtMs = 0L
+                requestKeyframeThrottled()
                 if (!auQueue.isEmpty) scheduleImmediateDrain()
             }
 
@@ -754,6 +753,8 @@ class VideoDecoderController(
                 renderedFramesInWindow = 0
                 fpsWindowStartMs = SystemClock.elapsedRealtime()
                 setFrameAvailable(false)
+                // 新 Surface 可能已建立但尚未收到参数集，复位后立即唤醒主机首帧。
+                requestKeyframeThrottled()
             }
 
             MSG_RELEASE -> {
@@ -893,17 +894,17 @@ class VideoDecoderController(
             reconfigureIfReady(forceReconfigure = true)
         } else if (
             au.isKeyframe &&
-            existingConfig.sps.isEmpty() &&
-            existingConfig.pps.isEmpty() &&
+            (existingConfig.sps.isEmpty() || existingConfig.pps.isEmpty()) &&
             (existingConfig.codecMime.equals(MIME_VIDEO_AVC, ignoreCase = true) ||
                 existingConfig.codecMime.equals(MIME_VIDEO_HEVC, ignoreCase = true))
         ) {
+            // 首配可能仅携带部分参数集（例如已收到 SPS、PPS 尚未到达）。只补缺失项，
+            // 否则 missingCsd 会让后续每个关键帧都被丢弃，加载遮罩永远无法解除。
             val (extractedSps, extractedPps) = extractInlineConfigForMime(existingConfig.codecMime, au.data)
-            if (extractedSps.isNotEmpty() || extractedPps.isNotEmpty()) {
-                desiredConfig = existingConfig.copy(
-                    sps = extractedSps,
-                    pps = extractedPps,
-                )
+            val nextSps = if (existingConfig.sps.isEmpty()) extractedSps else existingConfig.sps
+            val nextPps = if (existingConfig.pps.isEmpty()) extractedPps else existingConfig.pps
+            if (nextSps !== existingConfig.sps || nextPps !== existingConfig.pps) {
+                desiredConfig = existingConfig.copy(sps = nextSps, pps = nextPps)
                 reconfigureIfReady(forceReconfigure = true)
             }
         }

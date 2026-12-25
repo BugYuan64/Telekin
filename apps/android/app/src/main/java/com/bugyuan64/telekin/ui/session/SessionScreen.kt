@@ -269,7 +269,7 @@ fun SessionScreen(
         while (!coreBridge.frameReady.value) {
             delay(1000)
             loadingSeconds += 1
-            if (loadingSeconds == 5 || loadingSeconds == 12) {
+            if (loadingSeconds >= 5 && loadingSeconds % 5 == 0) {
                 coreBridge.recoverVideoPipeline()
             }
         }
