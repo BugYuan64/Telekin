@@ -1,4 +1,5 @@
 import java.io.File
+import java.nio.file.Files
 
 plugins {
     id("com.android.application")
@@ -44,15 +45,24 @@ val requireReleaseSigning = resolveConfigValue(
     listOf("TELEKIN_REQUIRE_RELEASE_SIGNING"),
 )?.equals("true", ignoreCase = true) == true
 
+val packagingRequested = gradle.startParameter.taskNames.any { task ->
+    val name = task.substringAfterLast(':').lowercase()
+    name.startsWith("assemble") ||
+        name.startsWith("bundle") ||
+        name.startsWith("install") ||
+        name.startsWith("package")
+}
+
 val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeystorePassword.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank()
 
-if (requireReleaseSigning && !hasReleaseSigning) {
+if ((requireReleaseSigning || packagingRequested) && !hasReleaseSigning) {
     throw GradleException(
-        "TELEKIN_REQUIRE_RELEASE_SIGNING=true but release keystore credentials are incomplete. " +
-            "Set TELEKIN_KEYSTORE_PATH, TELEKIN_KEYSTORE_PASSWORD, TELEKIN_KEY_ALIAS, and TELEKIN_KEY_PASSWORD.",
+        "APK packaging requires Android signing credentials (fail-closed, single signing key). " +
+            "Set TELEKIN_KEYSTORE_PATH, TELEKIN_KEYSTORE_PASSWORD, TELEKIN_KEY_ALIAS, and TELEKIN_KEY_PASSWORD " +
+            "(or ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD).",
     )
 }
 if (hasReleaseSigning && !File(releaseKeystorePath!!).isFile) {
@@ -67,8 +77,8 @@ android {
         applicationId = "com.bugyuan64.telekin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1208
-        versionName = "0.12.8"
+        versionCode = 1209
+        versionName = "0.12.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SIGNALING_WS_URL", "\"$telekinDefaultSignalingUrl\"")
@@ -106,6 +116,10 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // 配置了发布密钥时，debug 与 release 使用同一签名证书，避免本机/CI 构建签名不一致。
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -223,46 +237,48 @@ tasks.register("verifyUniffiBindings") {
         }
         val targetDir = resolveCargoTargetDir()
         val libFile = ensureHostUniffiCdylib(targetDir)
-        val tmpOut = layout.buildDirectory.dir("uniffi-verify").get().asFile
-        tmpOut.deleteRecursively()
-        tmpOut.mkdirs()
+        // 使用系统临时目录并在校验后删除，避免每次构建在项目内留下 uniffi-verify 副本。
+        val tmpOut = Files.createTempDirectory("telekin-uniffi-verify").toFile()
+        try {
+            project.exec {
+                workingDir = repoRootDir
+                environment("CARGO_TARGET_DIR", targetDir)
+                commandLine(
+                    "cargo",
+                    "run",
+                    "-p",
+                    "telekin-ffi",
+                    "--bin",
+                    "uniffi-bindgen",
+                    "--",
+                    "generate",
+                    "--library",
+                    libFile.absolutePath,
+                    "--language",
+                    "kotlin",
+                    "--out-dir",
+                    tmpOut.absolutePath,
+                    "--no-format",
+                )
+            }
 
-        project.exec {
-            workingDir = repoRootDir
-            environment("CARGO_TARGET_DIR", targetDir)
-            commandLine(
-                "cargo",
-                "run",
-                "-p",
-                "telekin-ffi",
-                "--bin",
-                "uniffi-bindgen",
-                "--",
-                "generate",
-                "--library",
-                libFile.absolutePath,
-                "--language",
-                "kotlin",
-                "--out-dir",
-                tmpOut.absolutePath,
-                "--no-format",
-            )
-        }
+            val generatedFile = File(tmpOut, "uniffi/telekin_core/telekin_core.kt")
+            if (!generatedFile.isFile) {
+                throw GradleException("uniffi-bindgen did not produce ${generatedFile.absolutePath}")
+            }
 
-        val generatedFile = File(tmpOut, "uniffi/telekin_core/telekin_core.kt")
-        if (!generatedFile.isFile) {
-            throw GradleException("uniffi-bindgen did not produce ${generatedFile.absolutePath}")
+            val expectedText = generatedFile.readText(Charsets.UTF_8).replace("\r\n", "\n")
+            val actualText = committedUniffiBindingFile.readText(Charsets.UTF_8).replace("\r\n", "\n")
+            if (expectedText != actualText) {
+                throw GradleException(
+                    "UniFFI Kotlin bindings are out of date with ${libFile.name}! " +
+                        "Run `./gradlew :app:generateUniffiBindings` and commit the updated telekin_core.kt.",
+                )
+            }
+            logger.lifecycle("UniFFI Kotlin bindings verified in sync with ${libFile.absolutePath}")
+        } finally {
+            tmpOut.deleteRecursively()
         }
-
-        val expectedText = generatedFile.readText(Charsets.UTF_8).replace("\r\n", "\n")
-        val actualText = committedUniffiBindingFile.readText(Charsets.UTF_8).replace("\r\n", "\n")
-        if (expectedText != actualText) {
-            throw GradleException(
-                "UniFFI Kotlin bindings are out of date with ${libFile.name}! " +
-                    "Run `./gradlew :app:generateUniffiBindings` and commit the updated telekin_core.kt.",
-            )
-        }
-        logger.lifecycle("UniFFI Kotlin bindings verified in sync with ${libFile.absolutePath}")
     }
 }
 

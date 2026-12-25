@@ -94,12 +94,19 @@ cargo ndk -t arm64-v8a -t armeabi-v7a -P 29 `
   -o apps/android/app/src/main/jniLibs `
   build --release -p telekin-ffi
 
-# 2. 重新生成/校验 UniFFI Kotlin 绑定并构建 APK
+# 2. 重新生成/校验 UniFFI Kotlin 绑定并运行单测（无需签名）
 cd apps/android
-.\gradlew.bat :app:verifyUniffiBindings :app:testDebugUnitTest :app:assembleDebug
+.\gradlew.bat :app:verifyUniffiBindings :app:testDebugUnitTest
+
+# 3. 打包 APK 必须配置唯一发布签名（debug/release 共用同一证书，缺失时 fail-closed）
+$env:TELEKIN_KEYSTORE_PATH = "D:\keys	elekin-release.jks"
+$env:TELEKIN_KEYSTORE_PASSWORD = "<KEYSTORE_PASSWORD>"
+$env:TELEKIN_KEY_ALIAS = "<KEY_ALIAS>"
+$env:TELEKIN_KEY_PASSWORD = "<KEY_PASSWORD>"
+.\gradlew.bat :app:assembleDebug   # 或 :app:assembleRelease
 ```
 
-> 发布签名：需配置 `TELEKIN_KEYSTORE_PATH` / `TELEKIN_KEYSTORE_PASSWORD` / `TELEKIN_KEY_ALIAS` / `TELEKIN_KEY_PASSWORD`（或 CI Secrets `ANDROID_KEYSTORE_BASE64` 等）；缺失时 CI 失败而不会生成临时自签证书。
+> 签名唯一性：所有 APK 打包任务（assemble/bundle/install/package）缺少签名配置会直接失败，不会生成临时 debug/unsigned 包；配置后 debug 与 release 使用同一证书。CI 使用 Secrets `ANDROID_KEYSTORE_BASE64` 等解码到临时文件后交给 Gradle 统一签名，不再在 workflow 里二次 `apksigner sign`。`verifyUniffiBindings` 的临时产物在系统临时目录并在校验后删除，不在项目内留下副本。
 
 ### 信令服务端
 

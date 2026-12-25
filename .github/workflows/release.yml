@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.12.8)'
+        description: 'Release tag name (e.g. v0.12.9)'
         required: true
-        default: 'v0.12.8'
+        default: 'v0.12.9'
 
 permissions:
   contents: write
@@ -250,61 +250,58 @@ jobs:
             apps/android/app/src/main/java/uniffi/telekin_core/telekin_core.kt \
             /tmp/uniffi-verify/uniffi/telekin_core/telekin_core.kt
 
-      - name: Test and build Android native release APK
-        working-directory: apps/android
-        env:
-          TELEKIN_DEFAULT_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
-        run: |
-          chmod +x ./gradlew
-          ./gradlew :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleRelease --no-daemon
-
-      - name: Align and sign Android APK for direct installation (fail-closed)
+      - name: Decode Android release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
             echo "ERROR: Android release signing secrets are required (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, optionally ANDROID_KEY_PASSWORD)." >&2
             exit 1
           fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/telekin-release.keystore"
 
+      - name: Test and build Android native release APK
+        working-directory: apps/android
+        env:
+          TELEKIN_DEFAULT_SIGNALING_WS_URL: ${{ vars.TELEKIN_DEFAULT_SIGNALING_WS_URL || '' }}
+          TELEKIN_KEYSTORE_PATH: ${{ runner.temp }}/telekin-release.keystore
+          TELEKIN_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TELEKIN_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TELEKIN_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleRelease --no-daemon
+
+      - name: Verify signed Android release APK
+        run: |
+          set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           OUT_DIR="release-assets/android"
           mkdir -p "$OUT_DIR"
 
-          RAW_APK=$(find apps/android/app/build/outputs/apk/release -type f -name "*.apk" | head -n 1 || true)
+          RAW_APK=$(find apps/android/app/build/outputs/apk/release -maxdepth 1 -type f -name "app-release.apk" | head -n 1 || true)
           if [ -z "$RAW_APK" ]; then
-            echo "ERROR: No built release APK found"
+            RAW_APK=$(find apps/android/app/build/outputs/apk/release -maxdepth 1 -type f -name "*.apk" ! -name "*unsigned*" | head -n 1 || true)
+          fi
+          if [ -z "$RAW_APK" ]; then
+            echo "ERROR: No signed release APK found" >&2
+            exit 1
+          fi
+          if echo "$RAW_APK" | grep -q "unsigned"; then
+            echo "ERROR: Refusing to publish unsigned APK: $RAW_APK" >&2
             exit 1
           fi
 
           BUILD_TOOLS=$(ls -1d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          ZIPALIGN="$BUILD_TOOLS/zipalign"
           APKSIGNER="$BUILD_TOOLS/apksigner"
+          "$APKSIGNER" verify --print-certs "$RAW_APK"
 
-          ALIGNED_APK="/tmp/telekin-aligned.apk"
           FINAL_APK="$OUT_DIR/Telekin-${TAG}-Android-universal.apk"
-          "$ZIPALIGN" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
-
-          KEYSTORE_PATH="/tmp/telekin-release.keystore"
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
-          KEY_ALIAS="$ANDROID_KEY_ALIAS"
-          KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
-
-          "$APKSIGNER" sign \
-            --ks "$KEYSTORE_PATH" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "pass:$KS_PASS" \
-            --key-pass "pass:$KEY_PASS" \
-            --out "$FINAL_APK" \
-            "$ALIGNED_APK"
-
-          "$APKSIGNER" verify --print-certs "$FINAL_APK"
-          rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
+          cp "$RAW_APK" "$FINAL_APK"
+          rm -f "$RUNNER_TEMP/telekin-release.keystore"
           ls -lh "$FINAL_APK"
 
       - name: Upload Android assets
@@ -366,7 +363,8 @@ jobs:
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### 使用说明
-          ### v0.12.8 更新
+          ### v0.12.9 更新
+          - **唯一签名与构建产物清理**：Android 所有 APK 打包任务（assemble/bundle/install/package）缺少签名配置即 fail-closed，配置后 debug/release 共用同一发布证书；CI 统一由 Gradle 签名并校验 `apksigner verify --print-certs`，移除手动二次签名；`verifyUniffiBindings` 改用系统临时目录并在校验后删除，`.gitignore` 增加 `*.idsig`。
           - **架构级安全与部署**：会话级 `require_consent` 本机确认（Tauri/CLI 弹窗按公钥信任）；Windows 服务 Session 0 检测并在活动用户会话启动/看护 `--service-worker`（隐藏窗口，托盘可按需显示）；Named Pipe 创建时通过 `SECURITY_ATTRIBUTES` 设置显式 DACL；Tauri 移除 webview 任意 `ffmpeg_path` 执行面；安装器改为 perMachine。
           - **麦克风上行**：Android 新增 `RECORD_AUDIO` 运行时权限与 `FOREGROUND_SERVICE_MICROPHONE` 前台服务类型，16kHz 单声道 16-bit PCM 20ms 帧经 `mic_up` DataChannel 发往 Windows，由被控端 `waveOut` 默认输出播放；Android 采集端尽力启用平台 `AcousticEchoCanceler`/`NoiseSuppressor`。
           - **画质与体验**：Android 新增“实验性 10-bit HDR10”开关（关闭强制 SDR）；质量/码率滑块拖动结束才提交；会话切换清理音频队列并输出 A/V 首帧基线日志；AEC 文案与真实能力对齐。
