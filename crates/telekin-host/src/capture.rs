@@ -352,6 +352,35 @@ pub unsafe fn copy_nv12_planes(
     Ok(())
 }
 
+/// 将 scRGB 线性光 8-bit 分量按 sRGB 传输函数编码回 sRGB 8-bit（HDR 桌面下 DXGI 桌面复制的 BGRA8 为线性光值）。
+#[cfg(any(windows, test))]
+fn linear_to_srgb_byte(value: u8) -> u8 {
+    let c = f64::from(value) / 255.0;
+    let encoded = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// 就地校正紧密排列 BGRA 帧的 R/G/B 通道（线性光 -> sRGB，保留 Alpha）。
+#[cfg(any(windows, test))]
+fn apply_linear_to_srgb_bgra(frame: &mut [u8]) {
+    static LUT: std::sync::LazyLock<[u8; 256]> = std::sync::LazyLock::new(|| {
+        let mut lut = [0u8; 256];
+        for (slot, i) in lut.iter_mut().zip(0..=255u8) {
+            *slot = linear_to_srgb_byte(i);
+        }
+        lut
+    });
+    for px in frame.chunks_exact_mut(4) {
+        px[0] = LUT[usize::from(px[0])];
+        px[1] = LUT[usize::from(px[1])];
+        px[2] = LUT[usize::from(px[2])];
+    }
+}
+
 /// 将全范围 BGRA 像素按 BT.709 演播室范围定点公式转换为 `(Y, U, V)`。
 #[inline]
 fn bgra_to_bt709_yuv(b: u8, g: u8, r: u8) -> (u8, u8, u8) {
@@ -949,13 +978,16 @@ mod win_capture {
     use tracing::{info, warn};
     use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
     use windows::Win32::Graphics::Direct3D::{
-        D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
+        D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN,
+        D3D_FEATURE_LEVEL_11_0, ID3DBlob,
     };
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV,
-        D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE,
+        D3D11_FILL_SOLID, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+        D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
         D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -963,12 +995,14 @@ mod win_capture {
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
         D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
         D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-        ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
-        ID3D11VideoProcessorInputView,
-        ID3D11VideoProcessorOutputView,
+        ID3D11DepthStencilView, ID3D11PixelShader, ID3D11RasterizerState,
+        ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+        ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+        ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
@@ -989,7 +1023,8 @@ mod win_capture {
 
     use super::{
         CapturedFrameRef, CursorSpriteCache, CursorSpriteCacheKey, FramePixelFormat, FramePixels,
-        FrameSource, HostCursorAsset, apply_cursor_xor_nv12, bgra_len, blend_cursor_bgra,
+        FrameSource, HostCursorAsset, apply_cursor_xor_nv12, apply_linear_to_srgb_bgra, bgra_len,
+        blend_cursor_bgra,
         blend_cursor_nv12, copy_nv12_planes, cursor_rows, nv12_len, scale_cursor_dimensions,
         validate_copy_bounds,
     };
@@ -1540,6 +1575,174 @@ mod win_capture {
         raw_list
     }
 
+    /// HDR 桌面下 DXGI Desktop Duplication 交付的 BGRA8 为线性光（scRGB）数值；
+    /// 在全屏三角形绘制中执行 linear -> sRGB 传输函数编码，输出写回 VideoProcessor 的 BGRA 输入纹理。
+    struct GpuSrgbEncodePass {
+        linear_in: ID3D11Texture2D,
+        linear_srv: ID3D11ShaderResourceView,
+        target_rtv: ID3D11RenderTargetView,
+        vertex_shader: ID3D11VertexShader,
+        pixel_shader: ID3D11PixelShader,
+        rasterizer_state: ID3D11RasterizerState,
+        viewport: D3D11_VIEWPORT,
+    }
+
+    impl GpuSrgbEncodePass {
+        fn new(
+            device: &ID3D11Device,
+            width: u32,
+            height: u32,
+            target: &ID3D11Texture2D,
+        ) -> Result<Self, String> {
+            const SHADER_SOURCE: &str = r#"
+struct VSOut { float4 pos : SV_Position; };
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+Texture2D<float4> Src : register(t0);
+float4 PSMain(VSOut i) : SV_Target0 {
+    int2 xy = int2(i.pos.xy);
+    float3 c = saturate(Src.Load(int3(xy, 0)).rgb);
+    float3 s = (c <= 0.0031308) ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return float4(s, 1.0);
+}
+"#;
+            let compile = |entry: &[u8], profile: &[u8]| -> Result<ID3DBlob, String> {
+                let mut blob: Option<ID3DBlob> = None;
+                let mut errors: Option<ID3DBlob> = None;
+                let result = unsafe {
+                    D3DCompile(
+                        SHADER_SOURCE.as_ptr().cast(),
+                        SHADER_SOURCE.len(),
+                        windows::core::PCSTR::from_raw(b"telekin_srgb_encode\0".as_ptr()),
+                        None,
+                        None,
+                        windows::core::PCSTR::from_raw(entry.as_ptr()),
+                        windows::core::PCSTR::from_raw(profile.as_ptr()),
+                        0,
+                        0,
+                        &mut blob,
+                        Some(&mut errors),
+                    )
+                };
+                if let Err(err) = result {
+                    let detail = errors
+                        .map(|blob| unsafe {
+                            let ptr = blob.GetBufferPointer().cast::<u8>();
+                            let len = blob.GetBufferSize();
+                            String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+                        })
+                        .unwrap_or_default();
+                    return Err(format!("编译 sRGB 着色器失败: {err} {detail}"));
+                }
+                blob.ok_or_else(|| "sRGB 着色器字节码为空".to_string())
+            };
+            let vs_blob = compile(b"VSMain\0", b"vs_5_0\0")?;
+            let ps_blob = compile(b"PSMain\0", b"ps_5_0\0")?;
+            let vs_bytes = unsafe {
+                std::slice::from_raw_parts(vs_blob.GetBufferPointer().cast::<u8>(), vs_blob.GetBufferSize())
+            };
+            let ps_bytes = unsafe {
+                std::slice::from_raw_parts(ps_blob.GetBufferPointer().cast::<u8>(), ps_blob.GetBufferSize())
+            };
+            let linear_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            unsafe {
+                let mut linear_in: Option<ID3D11Texture2D> = None;
+                device
+                    .CreateTexture2D(&linear_desc, None, Some(&mut linear_in))
+                    .map_err(|e| format!("创建 sRGB 线性输入纹理失败: {e}"))?;
+                let linear_in = linear_in.ok_or_else(|| "sRGB 线性输入纹理为空".to_string())?;
+                let mut linear_srv: Option<ID3D11ShaderResourceView> = None;
+                device
+                    .CreateShaderResourceView(&linear_in, None, Some(&mut linear_srv))
+                    .map_err(|e| format!("创建 sRGB 线性输入 SRV 失败: {e}"))?;
+                let linear_srv = linear_srv.ok_or_else(|| "sRGB 线性输入 SRV 为空".to_string())?;
+                let mut target_rtv: Option<ID3D11RenderTargetView> = None;
+                device
+                    .CreateRenderTargetView(target, None, Some(&mut target_rtv))
+                    .map_err(|e| format!("创建 sRGB 输出 RTV 失败: {e}"))?;
+                let target_rtv = target_rtv.ok_or_else(|| "sRGB 输出 RTV 为空".to_string())?;
+                let mut vertex_shader: Option<ID3D11VertexShader> = None;
+                device
+                    .CreateVertexShader(vs_bytes, None, Some(&mut vertex_shader))
+                    .map_err(|e| format!("创建 sRGB 顶点着色器失败: {e}"))?;
+                let vertex_shader = vertex_shader.ok_or_else(|| "sRGB 顶点着色器为空".to_string())?;
+                let mut pixel_shader: Option<ID3D11PixelShader> = None;
+                device
+                    .CreatePixelShader(ps_bytes, None, Some(&mut pixel_shader))
+                    .map_err(|e| format!("创建 sRGB 像素着色器失败: {e}"))?;
+                let pixel_shader = pixel_shader.ok_or_else(|| "sRGB 像素着色器为空".to_string())?;
+                let rasterizer_desc = D3D11_RASTERIZER_DESC {
+                    FillMode: D3D11_FILL_SOLID,
+                    CullMode: D3D11_CULL_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                };
+                let mut rasterizer_state: Option<ID3D11RasterizerState> = None;
+                device
+                    .CreateRasterizerState(&rasterizer_desc, Some(&mut rasterizer_state))
+                    .map_err(|e| format!("创建 sRGB 光栅化状态失败: {e}"))?;
+                let rasterizer_state =
+                    rasterizer_state.ok_or_else(|| "sRGB 光栅化状态为空".to_string())?;
+                Ok(Self {
+                    linear_in,
+                    linear_srv,
+                    target_rtv,
+                    vertex_shader,
+                    pixel_shader,
+                    rasterizer_state,
+                    viewport: D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: width as f32,
+                        Height: height as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    },
+                })
+            }
+        }
+
+        /// 将 DXGI 线性 BGRA 纹理编码为 sRGB 并写入绑定到 VideoProcessor 的目标 BGRA 纹理。
+        fn run(
+            &self,
+            context: &ID3D11DeviceContext,
+            src_tex: &ID3D11Texture2D,
+        ) -> Result<(), String> {
+            unsafe {
+                context.CopyResource(&self.linear_in, src_tex);
+                context.OMSetRenderTargets(
+                    Some(&[Some(self.target_rtv.clone())]),
+                    None::<&ID3D11DepthStencilView>,
+                );
+                context.RSSetViewports(Some(&[self.viewport]));
+                context.RSSetState(&self.rasterizer_state);
+                context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context.VSSetShader(&self.vertex_shader, None);
+                context.PSSetShader(&self.pixel_shader, None);
+                context.PSSetShaderResources(0, Some(&[Some(self.linear_srv.clone())]));
+                context.Draw(3, 0);
+                context.PSSetShaderResources(0, Some(&[None]));
+                context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            }
+            Ok(())
+        }
+    }
+
     /// 使用 D3D11 VideoProcessor 在 GPU 上完成全范围 BGRA -> BT.709 演播室范围 NV12 转换与缩放。
     pub(super) struct GpuNv12Converter {
         video_context: ID3D11VideoContext,
@@ -1549,6 +1752,7 @@ mod win_capture {
         nv12_rt: ID3D11Texture2D,
         output_view: ID3D11VideoProcessorOutputView,
         nv12_staging: ID3D11Texture2D,
+        srgb_pass: Option<GpuSrgbEncodePass>,
         src_width: u32,
         src_height: u32,
         out_width: u32,
@@ -1556,6 +1760,7 @@ mod win_capture {
     }
 
     impl GpuNv12Converter {
+        #[cfg(test)]
         pub(super) fn new(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
@@ -1563,6 +1768,20 @@ mod win_capture {
             src_height: u32,
             out_width: u32,
             out_height: u32,
+        ) -> Result<Self, String> {
+            Self::new_with_options(
+                device, context, src_width, src_height, out_width, out_height, false,
+            )
+        }
+
+        pub(super) fn new_with_options(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            src_width: u32,
+            src_height: u32,
+            out_width: u32,
+            out_height: u32,
+            linear_to_srgb: bool,
         ) -> Result<Self, String> {
             if src_width == 0 || src_height == 0 {
                 return Err("无效的 GPU NV12 输入尺寸".to_string());
@@ -1638,7 +1857,7 @@ mod win_capture {
                     },
                 },
             };
-            let create_bgra_input = |bind_flags: u32| -> Result<(ID3D11Texture2D, ID3D11VideoProcessorInputView), String> {
+            let create_bgra_input = |bind_flags: u32| -> Result<(ID3D11Texture2D, ID3D11VideoProcessorInputView, u32), String> {
                 let in_desc = D3D11_TEXTURE2D_DESC {
                     Width: src_width,
                     Height: src_height,
@@ -1670,10 +1889,11 @@ mod win_capture {
                 .map_err(|e| format!("CreateVideoProcessorInputView 失败: {e}"))?;
                 let input_view =
                     input_view.ok_or_else(|| "D3D11VideoProcessorInputView 为空".to_string())?;
-                Ok((bgra_in, input_view))
+                Ok((bgra_in, input_view, bind_flags))
             };
-            let (bgra_in, input_view) = create_bgra_input(D3D11_BIND_RENDER_TARGET.0 as u32)
-                .or_else(|_| create_bgra_input(0))?;
+            let (bgra_in, input_view, bgra_bind_flags) =
+                create_bgra_input(D3D11_BIND_RENDER_TARGET.0 as u32)
+                    .or_else(|_| create_bgra_input(0))?;
 
             let rt_desc = D3D11_TEXTURE2D_DESC {
                 Width: out_width,
@@ -1781,6 +2001,15 @@ mod win_capture {
                 );
             }
 
+            let srgb_pass = if linear_to_srgb {
+                if bgra_bind_flags & (D3D11_BIND_RENDER_TARGET.0 as u32) == 0 {
+                    return Err("GPU sRGB 编码需要可渲染的 BGRA 输入纹理".to_string());
+                }
+                Some(GpuSrgbEncodePass::new(device, src_width, src_height, &bgra_in)?)
+            } else {
+                None
+            };
+
             Ok(Self {
                 video_context,
                 processor,
@@ -1789,6 +2018,7 @@ mod win_capture {
                 nv12_rt,
                 output_view,
                 nv12_staging,
+                srgb_pass,
                 src_width,
                 src_height,
                 out_width,
@@ -1797,10 +2027,22 @@ mod win_capture {
         }
 
         /// 将源 BGRA GPU 纹理经 VideoProcessor 转换缩放至 NV12，并读回紧密排列的 CPU 缓冲区。
+        #[cfg(test)]
         pub(super) fn convert_to_nv12(
             &self,
             context: &ID3D11DeviceContext,
             src_tex: &ID3D11Texture2D,
+            dst: &mut [u8],
+        ) -> Result<(), String> {
+            self.convert_to_nv12_with_input(context, src_tex, false, dst)
+        }
+
+        /// 与 [`Self::convert_to_nv12`] 相同；`linear_input=true` 时先对 HDR 线性 BGRA 做 sRGB 编码。
+        pub(super) fn convert_to_nv12_with_input(
+            &self,
+            context: &ID3D11DeviceContext,
+            src_tex: &ID3D11Texture2D,
+            linear_input: bool,
             dst: &mut [u8],
         ) -> Result<(), String> {
             let required_len = nv12_len(self.out_width, self.out_height)
@@ -1809,9 +2051,17 @@ mod win_capture {
                 return Err("NV12 目标缓冲区不足".to_string());
             }
 
-            // 显存内零拷贝到已绑定 InputView 的持久 BGRA 纹理（对 DXGI 共享纹理同样安全）。
-            unsafe {
-                context.CopyResource(&self.bgra_in, src_tex);
+            if linear_input {
+                let pass = self
+                    .srgb_pass
+                    .as_ref()
+                    .ok_or_else(|| "GPU sRGB 编码管线未初始化".to_string())?;
+                pass.run(context, src_tex)?;
+            } else {
+                // 显存内零拷贝到已绑定 InputView 的持久 BGRA 纹理（对 DXGI 共享纹理同样安全）。
+                unsafe {
+                    context.CopyResource(&self.bgra_in, src_tex);
+                }
             }
 
             // `D3D11_VIDEO_PROCESSOR_STREAM.pInputSurface` 使用 `ManuallyDrop`，
@@ -1950,6 +2200,8 @@ mod win_capture {
         staging: Option<ID3D11Texture2D>,
         nv12_converter: Option<GpuNv12Converter>,
         preferred_output: Option<(u32, u32, bool)>,
+        /// HDR 桌面（DXGI 桌面复制模式为 scRGB FP16）下交付的 BGRA8 为线性光，需编码回 sRGB。
+        linear_hdr: bool,
         width: u32,
         height: u32,
         last_frame: Vec<u8>,
@@ -2013,6 +2265,15 @@ mod win_capture {
                 let dup_desc = duplication.GetDesc();
                 let width = dup_desc.ModeDesc.Width.max(monitor.width);
                 let height = dup_desc.ModeDesc.Height.max(monitor.height);
+                // Windows HDR 桌面由 DWM 以 scRGB FP16 合成；此时桌面复制仍返回 BGRA8，
+                // 但像素值是线性光数值。按模式格式识别并在后续管线中编码回 sRGB。
+                let linear_hdr = dup_desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                if linear_hdr {
+                    info!(
+                        monitor = monitor.index,
+                        "检测到 HDR 桌面（scRGB 线性桌面复制），启用 linear->sRGB 颜色校正"
+                    );
+                }
 
                 let frame_len = dxgi_frame_len(width, height)?;
                 let staging = create_staging_texture(&device, width, height)?;
@@ -2025,6 +2286,7 @@ mod win_capture {
                     staging: Some(staging),
                     nv12_converter: None,
                     preferred_output: None,
+                    linear_hdr,
                     width,
                     height,
                     last_frame: vec![0u8; frame_len],
@@ -2185,6 +2447,13 @@ mod win_capture {
 
                             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
                             tex.GetDesc(&mut tex_desc);
+                            if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                                // 非 BGRA8 桌面复制纹理（如直接 FP16）目前不支持转换，退回 GDI 避免黑屏。
+                                return Err(format!(
+                                    "不支持的 DXGI 桌面复制纹理格式: {:?}",
+                                    tex_desc.Format
+                                ));
+                            }
                             let (new_w, new_h) = (tex_desc.Width, tex_desc.Height);
                             if (new_w, new_h) != (self.width, self.height) {
                                 let checked_bgra_len = dxgi_frame_len(new_w, new_h)?;
@@ -2207,13 +2476,14 @@ mod win_capture {
                                             "新桌面分辨率无法构造有效偶数 NV12 输出".to_string()
                                         })
                                         .and_then(|nv12_bytes| {
-                                            GpuNv12Converter::new(
+                                            GpuNv12Converter::new_with_options(
                                                 &self.device,
                                                 &self.context,
                                                 new_w,
                                                 new_h,
                                                 target_w,
                                                 target_h,
+                                                self.linear_hdr,
                                             )
                                             .map(|conv| (conv, nv12_bytes))
                                         }) {
@@ -2242,8 +2512,13 @@ mod win_capture {
                             }
 
                             if let Some(err) = self.nv12_converter.as_ref().and_then(|conv| {
-                                conv.convert_to_nv12(&self.context, &tex, &mut self.last_frame)
-                                    .err()
+                                conv.convert_to_nv12_with_input(
+                                    &self.context,
+                                    &tex,
+                                    self.linear_hdr,
+                                    &mut self.last_frame,
+                                )
+                                .err()
                             }) {
                                 warn!(
                                     error = %err,
@@ -2289,6 +2564,9 @@ mod win_capture {
                                 // 校验失败时仍须解除映射，再由外层归还桌面复制帧。
                                 self.context.Unmap(staging, 0);
                                 result?;
+                                if self.linear_hdr {
+                                    apply_linear_to_srgb_bgra(&mut self.last_frame);
+                                }
                             }
                             Ok(())
                         })();
@@ -2319,7 +2597,12 @@ mod win_capture {
                         if let Some(err) = self.nv12_converter.as_ref().and_then(|conv| {
                             create_bgra_texture_from_slice(&self.device, width, height, bgra)
                                 .and_then(|tex| {
-                                    conv.convert_to_nv12(&self.context, &tex, &mut self.last_frame)
+                                    conv.convert_to_nv12_with_input(
+                                        &self.context,
+                                        &tex,
+                                        false,
+                                        &mut self.last_frame,
+                                    )
                                 })
                                 .err()
                         }) {
@@ -2458,13 +2741,14 @@ mod win_capture {
                 return (req_w, req_h, FramePixelFormat::Nv12);
             }
 
-            match GpuNv12Converter::new(
+            match GpuNv12Converter::new_with_options(
                 &self.device,
                 &self.context,
                 self.width,
                 self.height,
                 req_w,
                 req_h,
+                self.linear_hdr,
             ) {
                 Ok(conv) => {
                     self.nv12_converter = Some(conv);
@@ -2940,5 +3224,60 @@ mod tests {
                 "{name}: V={sample_v}, expected {exp_v}±4"
             );
         }
+    }
+
+    #[test]
+    fn linear_to_srgb_lut_matches_srgb_transfer_function() {
+        assert_eq!(super::linear_to_srgb_byte(0), 0);
+        assert_eq!(super::linear_to_srgb_byte(255), 255);
+        let mid = super::linear_to_srgb_byte(55);
+        assert!((127..=129).contains(&mid), "55 linear -> {mid}");
+        let mut px = vec![55, 55, 55, 77, 0, 0, 0, 1, 255, 255, 255, 200];
+        super::apply_linear_to_srgb_bgra(&mut px);
+        assert_eq!(&px[0..3], &[mid, mid, mid]);
+        assert_eq!(px[3], 77);
+        assert_eq!(&px[4..8], &[0, 0, 0, 1]);
+        assert_eq!(&px[8..12], &[255, 255, 255, 200]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_srgb_encode_pass_converts_linear_bgra_to_srgb_nv12() {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+
+        let Ok((device, context)) =
+            win_capture::create_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE)
+        else {
+            return;
+        };
+        let Ok(converter) = win_capture::GpuNv12Converter::new_with_options(
+            &device, &context, 64, 64, 32, 32, true,
+        ) else {
+            return;
+        };
+        let mut src_bgra = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            src_bgra.extend_from_slice(&[55, 55, 55, 255]);
+        }
+        let src_tex =
+            win_capture::create_bgra_texture_from_slice(&device, 64, 64, &src_bgra).unwrap();
+        let mut nv12 = vec![0u8; nv12_len(32, 32).unwrap()];
+        converter
+            .convert_to_nv12_with_input(&context, &src_tex, true, &mut nv12)
+            .expect("HDR linear -> sRGB -> NV12");
+        let sample_y = nv12[16 * 32 + 16];
+        assert!(sample_y.abs_diff(126) <= 4, "Y={sample_y}, expected 126±4");
+
+        let mut black = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..(64 * 64) {
+            black.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        let black_tex =
+            win_capture::create_bgra_texture_from_slice(&device, 64, 64, &black).unwrap();
+        converter
+            .convert_to_nv12_with_input(&context, &black_tex, true, &mut nv12)
+            .unwrap();
+        let black_y = nv12[16 * 32 + 16];
+        assert!(black_y.abs_diff(16) <= 4, "black Y={black_y}, expected 16±4");
     }
 }

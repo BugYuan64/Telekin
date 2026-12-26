@@ -386,7 +386,7 @@ pub fn h264_encoder_args_for_quality(
                 "-bf",
                 "0",
                 "-x264-params",
-                "repeat-headers=1",
+                "repeat-headers=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             ])
         }
     }
@@ -453,6 +453,22 @@ pub fn build_input_ffmpeg_args(
             "-i",
             "pipe:0",
             "-an",
+        ]
+        .map(str::to_owned),
+    );
+
+    // 输出侧显式声明 SDR BT.709 有限范围，确保编码器写入完整 VUI 色彩描述。
+    // HDR10 编码分支会在其后追加 BT.2020/PQ 参数覆盖 primaries/transfer/matrix。
+    args.extend(
+        [
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
         ]
         .map(str::to_owned),
     );
@@ -1980,14 +1996,18 @@ mod tests {
         assert_eq!(option(&nv12_args, "-s:v"), "1920x1080");
         assert_eq!(option(&nv12_args, "-r"), "60");
         assert_eq!(option(&nv12_args, "-i"), "pipe:0");
-        // 颜色标记必须位于 `-i pipe:0` 之前作为输入参数
-        let color_range_pos = nv12_args.iter().position(|a| a == "-color_range").unwrap();
+        // 输入侧颜色标记必须位于 `-i pipe:0` 之前；输出侧（编码器）颜色标记位于其后。
         let input_pos = nv12_args.iter().position(|a| a == "-i").unwrap();
-        assert!(color_range_pos < input_pos);
+        let first_color_range_pos = nv12_args.iter().position(|a| a == "-color_range").unwrap();
+        let last_color_range_pos = nv12_args.iter().rposition(|a| a == "-color_range").unwrap();
+        assert!(first_color_range_pos < input_pos);
+        assert!(last_color_range_pos > input_pos);
+        assert_eq!(option(&nv12_args, "-color_primaries"), "bt709");
+        assert_eq!(option(&nv12_args, "-color_trc"), "bt709");
         // GPU 已缩放到目标尺寸时不得注入 `-vf scale`
         assert!(!nv12_args.iter().any(|a| a == "-vf"));
 
-        // FFmpeg 负责缩放的 BGRA 输入
+        // FFmpeg 负责缩放的 BGRA 输入（输入侧不声明，输出侧显式声明 BT.709 有限范围）
         let ffmpeg_scaled_bgra = EncoderParams {
             src_width: 2560,
             src_height: 1440,
@@ -1998,8 +2018,12 @@ mod tests {
         };
         let bgra_args = build_input_ffmpeg_args(ffmpeg_scaled_bgra, InputPixelFormat::Bgra);
         assert_eq!(option(&bgra_args, "-pix_fmt"), "bgra");
-        assert!(!bgra_args.iter().any(|a| a == "-color_range"));
-        assert!(!bgra_args.iter().any(|a| a == "-colorspace"));
+        let bgra_input_pos = bgra_args.iter().position(|a| a == "-i").unwrap();
+        let bgra_color_range_pos = bgra_args.iter().position(|a| a == "-color_range").unwrap();
+        assert!(bgra_color_range_pos > bgra_input_pos);
+        assert_eq!(option(&bgra_args, "-colorspace"), "bt709");
+        assert_eq!(option(&bgra_args, "-color_primaries"), "bt709");
+        assert_eq!(option(&bgra_args, "-color_trc"), "bt709");
         assert_eq!(option(&bgra_args, "-s:v"), "2560x1440");
         assert_eq!(option(&bgra_args, "-vf"), "scale=1920:1080");
 
@@ -2161,7 +2185,10 @@ mod tests {
             assert_eq!(option(&args, "-profile:v"), profile);
             assert_eq!(option(&args, "-tune"), "zerolatency");
             assert_eq!(option(&args, "-bf"), "0");
-            assert_eq!(option(&args, "-x264-params"), "repeat-headers=1");
+            assert_eq!(
+                option(&args, "-x264-params"),
+                "repeat-headers=1:colorprim=bt709:transfer=bt709:colormatrix=bt709"
+            );
         }
 
         // QSV: veryfast/baseline -> faster/main -> medium/high

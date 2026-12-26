@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.12.11)'
+        description: 'Release tag name (e.g. v0.12.12)'
         required: true
-        default: 'v0.12.11'
+        default: 'v0.12.12'
 
 permissions:
   contents: write
@@ -362,7 +362,9 @@ jobs:
           | **Windows (x64)** | 被控端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
-          ### v0.12.11 更新
+          ### v0.12.12 更新
+          - **修复 HDR 桌面偏暗/偏色**：Windows HDR 桌面下 DXGI 桌面复制交付的是线性（scRGB）BGRA8 像素，直接编码会使 Android 画面明显偏暗；现按桌面模式自动识别并执行 linear->sRGB 校正（GPU 着色器路径，失败时自动回退 CPU 查表），编码侧写入完整 BT.709 有限范围 VUI 描述，Android 解码器显式声明 BT.709/SDR/limited 颜色元数据。
+          - **全屏状态栏可拖动/可隐藏**：横屏顶部 HUD 支持任意拖动并限制在屏幕范围内；新增隐藏按钮，隐藏后保留可拖动的小胶囊作为恢复入口，原有折叠工具栏与诊断信息保持可用。
           - **默认信令服务器地址更新**：Windows 被控端与 Android 控制端内置默认信令地址改为 \`wss://remote.yuanhouse.icu/ws\`（信令服务已迁移至独立 Docker 部署：Caddy + telekin-signaling + coturn，协议仍为 v3，无需改动客户端协议）。
           - **修复首帧卡加载**：RTP 成功发送关键帧后正确记录 IDR 时间；首个 IDR 未产出时先唤醒采集，超时升级为重建编码器，保留重建冷却，避免静态桌面持续停在“正在加载画面”。
           - **Android 解码恢复**：支持分别补齐缺失的 SPS/PPS；会话复位/强制恢复持续请求关键帧；加载满 5 秒后每 5 秒重试，直到首帧渲染。

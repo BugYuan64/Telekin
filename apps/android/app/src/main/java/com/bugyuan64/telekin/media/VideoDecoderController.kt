@@ -1227,11 +1227,17 @@ class VideoDecoderController(
                 }
             }
 
-            if (cfg.hdr10) {
-                format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
-                format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
-                format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            }
+            // 主机管线统一输出 BT.709 有限范围（HDR10 为 BT.2020/PQ），显式声明颜色元数据，
+            // 避免解码器因 SPS VUI 未描述传输函数而自行推断造成画面偏暗/偏色。
+            format.setInteger(
+                MediaFormat.KEY_COLOR_STANDARD,
+                if (cfg.hdr10) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709,
+            )
+            format.setInteger(
+                MediaFormat.KEY_COLOR_TRANSFER,
+                if (cfg.hdr10) MediaFormat.COLOR_TRANSFER_ST2084 else MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+            )
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
 
             if (enableLowLatencyHints) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

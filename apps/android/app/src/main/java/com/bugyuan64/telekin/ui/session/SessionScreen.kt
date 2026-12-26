@@ -24,12 +24,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -68,8 +71,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.bugyuan64.telekin.core.CoreBridge
 import com.bugyuan64.telekin.input.HapticCue
 import com.bugyuan64.telekin.input.MouseController
@@ -141,6 +146,11 @@ fun SessionScreen(
     val inputEnabled = sessionState == FfiSessionState.CONNECTED && frameReady
 
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
+    var hudHidden by rememberSaveable { mutableStateOf(false) }
+    var hudMoved by rememberSaveable { mutableStateOf(false) }
+    var hudXState by rememberSaveable { mutableFloatStateOf(0f) }
+    var hudYState by rememberSaveable { mutableFloatStateOf(0f) }
+    var hudSize by remember { mutableStateOf(IntSize.Zero) }
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
     var drawerInitialTab by remember { mutableStateOf(DrawerTab.OPS) }
     var keyboardOpen by rememberSaveable { mutableStateOf(false) }
@@ -310,6 +320,14 @@ fun SessionScreen(
         )
     }
 
+    val statusBarInsetPx = WindowInsets.statusBars.getTop(density).toFloat()
+    val hudMaxX = (stageSize.width - hudSize.width).coerceAtLeast(0).toFloat()
+    val hudMaxY = (stageSize.height - hudSize.height).coerceAtLeast(0).toFloat()
+    val hudDefaultX = ((stageSize.width - hudSize.width) / 2f).coerceAtLeast(0f)
+    val hudDefaultY = (statusBarInsetPx + with(density) { 8.dp.toPx() }).coerceIn(0f, hudMaxY)
+    val hudX = if (hudMoved) hudXState.coerceIn(0f, hudMaxX) else hudDefaultX
+    val hudY = if (hudMoved) hudYState.coerceIn(0f, hudMaxY) else hudDefaultY
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -442,10 +460,19 @@ fun SessionScreen(
                     drawerInitialTab = DrawerTab.AGENT
                     drawerOpen = true
                 },
+                hidden = hudHidden,
+                onToggleHidden = { hudHidden = !hudHidden },
+                onDragBy = { delta ->
+                    val nextX = (hudX + delta.x).coerceIn(0f, hudMaxX)
+                    val nextY = (hudY + delta.y).coerceIn(0f, hudMaxY)
+                    hudXState = nextX
+                    hudYState = nextY
+                    hudMoved = true
+                },
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 8.dp),
+                    .align(Alignment.TopStart)
+                    .offset { IntOffset(hudX.roundToInt(), hudY.roundToInt()) }
+                    .onSizeChanged { hudSize = it },
             )
         }
 

@@ -3,6 +3,7 @@ package com.bugyuan64.telekin.ui.session
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,11 +19,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -56,10 +60,20 @@ fun SessionHud(
     featureState: FfiHostFeatureState? = null,
     agentActive: Boolean = false,
     onOpenAgent: () -> Unit = {},
+    hidden: Boolean = false,
+    onToggleHidden: () -> Unit = {},
+    onDragBy: (Offset) -> Unit = {},
 ) {
     val tokens = TelekinTheme.tokens
     var minimized by rememberSaveable { mutableStateOf(false) }
     var diagnosticsOpen by rememberSaveable { mutableStateOf(false) }
+    val currentOnDragBy by rememberUpdatedState(onDragBy)
+    val dragModifier = Modifier.pointerInput(Unit) {
+        detectDragGestures { change, dragAmount ->
+            change.consume()
+            currentOnDragBy(dragAmount)
+        }
+    }
 
     val rttMs = stats?.rttMs?.toInt()
     val effectiveFps = if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)
@@ -72,7 +86,42 @@ fun SessionHud(
         else -> tokens.statusDanger
     }
 
-    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+    if (hidden) {
+        // 隐藏状态：保留一个可拖动的小胶囊作为恢复入口，避免完全找不到状态栏。
+        Row(
+            modifier = modifier
+                .then(dragModifier)
+                .inkSurface(
+                    fill = tokens.surface,
+                    borderColor = tokens.textPrimary,
+                    borderWidth = 2.dp,
+                    radius = 16.dp,
+                    seed = 6,
+                )
+                .clickable { onToggleHidden() }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .background(if (agentActive) tokens.accentPrimary else healthColor, CircleShape),
+            )
+            InkIcon(
+                icon = LucideIcons.Eye,
+                contentDescription = "显示状态栏",
+                tint = tokens.textSecondary,
+                size = 16.dp,
+            )
+        }
+        return
+    }
+
+    Column(
+        modifier = modifier.then(dragModifier),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Row(
             modifier = Modifier
                 .inkSurface(
@@ -86,6 +135,12 @@ fun SessionHud(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            InkIcon(
+                icon = LucideIcons.Grip,
+                contentDescription = "拖动状态栏",
+                tint = tokens.textSecondary.copy(alpha = 0.65f),
+                size = 14.dp,
+            )
             Row(
                 modifier = Modifier
                     .clickable {
@@ -159,6 +214,13 @@ fun SessionHud(
                     minimized = !minimized
                     if (minimized) diagnosticsOpen = false
                 },
+                tint = tokens.textSecondary,
+                size = 32.dp,
+            )
+            InkIconButton(
+                icon = LucideIcons.EyeOff,
+                contentDescription = "隐藏状态栏",
+                onClick = onToggleHidden,
                 tint = tokens.textSecondary,
                 size = 32.dp,
             )
