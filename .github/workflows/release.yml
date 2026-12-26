@@ -363,12 +363,12 @@ jobs:
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
           ### v0.12.11 更新
-          - **默认信令服务器地址更新**：Windows 被控端与 Android 控制端内置默认信令地址改为 `wss://remote.yuanhouse.icu/ws`（信令服务已迁移至独立 Docker 部署：Caddy + telekin-signaling + coturn，协议仍为 v3，无需改动客户端协议）。
+          - **默认信令服务器地址更新**：Windows 被控端与 Android 控制端内置默认信令地址改为 \`wss://remote.yuanhouse.icu/ws\`（信令服务已迁移至独立 Docker 部署：Caddy + telekin-signaling + coturn，协议仍为 v3，无需改动客户端协议）。
           - **修复首帧卡加载**：RTP 成功发送关键帧后正确记录 IDR 时间；首个 IDR 未产出时先唤醒采集，超时升级为重建编码器，保留重建冷却，避免静态桌面持续停在“正在加载画面”。
           - **Android 解码恢复**：支持分别补齐缺失的 SPS/PPS；会话复位/强制恢复持续请求关键帧；加载满 5 秒后每 5 秒重试，直到首帧渲染。
-          - **唯一签名与构建产物清理**：Android 所有 APK 打包任务（assemble/bundle/install/package）缺少签名配置即 fail-closed，配置后 debug/release 共用同一发布证书；CI 统一由 Gradle 签名并校验 `apksigner verify --print-certs`，移除手动二次签名；`verifyUniffiBindings` 改用系统临时目录并在校验后删除，`.gitignore` 增加 `*.idsig`。
-          - **架构级安全与部署**：会话级 `require_consent` 本机确认（Tauri/CLI 弹窗按公钥信任）；Windows 服务 Session 0 检测并在活动用户会话启动/看护 `--service-worker`（隐藏窗口，托盘可按需显示）；Named Pipe 创建时通过 `SECURITY_ATTRIBUTES` 设置显式 DACL；Tauri 移除 webview 任意 `ffmpeg_path` 执行面；安装器改为 perMachine。
-          - **麦克风上行**：Android 新增 `RECORD_AUDIO` 运行时权限与 `FOREGROUND_SERVICE_MICROPHONE` 前台服务类型，16kHz 单声道 16-bit PCM 20ms 帧经 `mic_up` DataChannel 发往 Windows，由被控端 `waveOut` 默认输出播放；Android 采集端尽力启用平台 `AcousticEchoCanceler`/`NoiseSuppressor`。
+          - **唯一签名与构建产物清理**：Android 所有 APK 打包任务（assemble/bundle/install/package）缺少签名配置即 fail-closed，配置后 debug/release 共用同一发布证书；CI 统一由 Gradle 签名并校验 \`apksigner verify --print-certs\`，移除手动二次签名；\`verifyUniffiBindings\` 改用系统临时目录并在校验后删除，\`.gitignore\` 增加 \`*.idsig\`。
+          - **架构级安全与部署**：会话级 \`require_consent\` 本机确认（Tauri/CLI 弹窗按公钥信任）；Windows 服务 Session 0 检测并在活动用户会话启动/看护 \`--service-worker\`（隐藏窗口，托盘可按需显示）；Named Pipe 创建时通过 \`SECURITY_ATTRIBUTES\` 设置显式 DACL；Tauri 移除 webview 任意 \`ffmpeg_path\` 执行面；安装器改为 perMachine。
+          - **麦克风上行**：Android 新增 \`RECORD_AUDIO\` 运行时权限与 \`FOREGROUND_SERVICE_MICROPHONE\` 前台服务类型，16kHz 单声道 16-bit PCM 20ms 帧经 \`mic_up\` DataChannel 发往 Windows，由被控端 \`waveOut\` 默认输出播放；Android 采集端尽力启用平台 \`AcousticEchoCanceler\`/\`NoiseSuppressor\`。
           - **画质与体验**：Android 新增“实验性 10-bit HDR10”开关（关闭强制 SDR）；质量/码率滑块拖动结束才提交；会话切换清理音频队列并输出 A/V 首帧基线日志；AEC 文案与真实能力对齐。
           - **连接与媒体**：SDP Offer/Answer 设备签名校验、ICE Restart 候选顺序修复、media_raw 关键帧空闲超时与有序交付、控制通道大消息分片、Android 会话纪元与解码器重置、编码器按实际后端探测，以及此前 v0.12.7 的安全与稳定性修复。
           - **Windows 被控端**：直接安装即可使用，安装包已内置裁剪静态版 FFmpeg，无需单独安装 FFmpeg 或配置路径。无边框暖白极简窗口仅保留最外层 3px 墨线边框，内部用淡细线分隔、按钮图标不套圆圈；顶部可拖动，右上角自定义最小化/关闭到托盘；主界面显示「你好，<电脑名>」、设备状态、已绑定设备列表（点击查看详情）、「允许远程连接」开关与「绑定设备」按钮。点击「绑定设备」弹出二维码，手机扫码后实时显示扫描/等待确认反馈，并在电脑弹窗选择「允许本次 / 始终信任 / 拒绝」。被控时显示「正在被操控」与实时操控时长；已绑定手机、Windows 服务/Agent 接入与高级文件目录收在右上角齿轮设置 →「系统与 Agent」中。
