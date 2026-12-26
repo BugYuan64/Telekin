@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "telekin-core"
-version = "0.12.10"
+version = "0.12.11"
 dependencies = [
  "axum",
  "bytes",
@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "telekin-ffi"
-version = "0.12.10"
+version = "0.12.11"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "telekin-host"
-version = "0.12.10"
+version = "0.12.11"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "telekin-mcp"
-version = "0.12.10"
+version = "0.12.11"
 dependencies = [
  "clap",
  "serde",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "telekin-protocol"
-version = "0.12.10"
+version = "0.12.11"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "telekin-signaling"
-version = "0.12.10"
+version = "0.12.11"
 dependencies = [
  "axum",
  "clap",

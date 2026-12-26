@@ -11,7 +11,7 @@ val telekinDefaultSignalingUrl: String =
     (project.findProperty("TELEKIN_DEFAULT_SIGNALING_WS_URL") as String?)
         ?.takeIf { it.isNotBlank() }
         ?: System.getenv("TELEKIN_DEFAULT_SIGNALING_WS_URL")?.takeIf { it.isNotBlank() }
-        ?: "wss://remote.wsnbb.shop/ws"
+        ?: "wss://remote.yuanhouse.icu/ws"
 
 fun resolveConfigValue(propName: String, envNames: List<String>): String? {
     val fromProp = (project.findProperty(propName) as String?)?.trim()?.takeIf { it.isNotEmpty() }
@@ -77,8 +77,8 @@ android {
         applicationId = "com.bugyuan64.telekin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1210
-        versionName = "0.12.10"
+        versionCode = 1211
+        versionName = "0.12.11"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SIGNALING_WS_URL", "\"$telekinDefaultSignalingUrl\"")

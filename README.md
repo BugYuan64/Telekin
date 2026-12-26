@@ -17,7 +17,7 @@ Telekin 是一个 **Android 控制 Windows 桌面** 的远程桌面工程：内�
   - **Agent 交互面板**：实时显示人工 / 内置 Agent / 外部 MCP Agent 三方控制权与纪元，支持一键人工接管、外部 MCP 授权开关、内置 Agent 任务派发（目标、观测模式、最大步数、试运行、API 覆盖）、取消任务、进度条/步骤时间线、操控总结与近期任务历史。
 - **Windows 被控端**：手绘墨线极简风无边框 Tauri 静态页（无 React/Node，米白纸面、粗墨线、Lucide 图标与极简动效，顶部可拖动并带自定义最小化/关闭到托盘按钮）：窗口只保留最外层 3px 墨线可识别边框，内部仅用淡细线分隔、按钮图标不套圆圈；主界面显示「你好，<电脑名>」、设备状态、已绑定设备列表（点击可查看设备详情弹窗）、「允许远程连接」开关与「绑定设备」按钮；点击后弹出「设备绑定码」二维码弹窗（倒计时/刷新/复制配对链接，手机扫描后实时显示蓝框扫描线/等待确认/成功动效）；被手机控制时隐藏主界面，显示「正在被操控」与本次连接实时操控时长；已绑定手机、Windows 服务与 Agent/MCP 开关、高级文件目录收进窗口右上角齿轮设置 → 系统与 Agent，最小化/关闭按钮贴齐窗口右上角；信令服务器固定内置，编码器固定 auto，**裁剪静态版 FFmpeg 随安装包内置**（用户无需另装）。Windows 与 Android 采用统一的蓝色渐变圆角方块 + 白色 T 极简现代图标，Android 通知栏使用同款单色 T 图标。系统托盘常驻。内核保留 DXGI/GDI 抓屏 + 系统光标合成、全量编码（AMF/NVENC/QSV/MF/x264 与 H.264/H.265 AV1/4:4:4/HDR10 媒体通道）、GPU NV12 转换、WASAPI Loopback + Opus 音频高级模式、SendInput 键鼠/文本/触控输入、剪贴板富文本/图片、文件传输、虚拟显示器/隐私黑屏、Windows 服务/SAS、游戏手柄/虚拟 HID 驱动与 GPU 策略。
 - **Agent 辅助远控（保留）**：`telekin-host` 内置 `AgentControlHub`、`DesktopController`、二合一观测（缩放截图 + Windows UIA 控件树）、`builtin_agent` 与 Windows 命名管道 IPC 服务；外部 Agent 可通过独立 crate `telekin-mcp`（MCP `2024-11-05` stdio，12 个桌面观测/控制工具）经 `\\.\pipe\telekin-host-ipc` 接入；人工、内置 Agent、外部 MCP Agent 三方严格互斥，人工可随时一键抢占。
-- **服务端零持久化（东京 VPS 可选部署）**：`telekin-signaling` 仅提供 `GET /api/health` 与 `GET /ws`，只在内存维护在线主机/会话/挑战状态并转发信令；无账号、无邮件、无数据库、无设备目录、无静态前端。重启后两端凭本地身份自动重连。
+- **服务端零持久化（生产 VPS 可选部署）**：`telekin-signaling` 仅提供 `GET /api/health` 与 `GET /ws`，只在内存维护在线主机/会话/挑战状态并转发信令；无账号、无邮件、无数据库、无设备目录、无静态前端。重启后两端凭本地身份自动重连。
 - **连接与网络（代理零修改）**：
   - ICE 仅收集 **UDP4 + UDP6** 候选并禁用 loopback 候选；过滤回环、未指定、链路本地、组播/广播、`0.0.0.0/8` 与 Fake-IP `198.18.0.0/15`，IPv6 仅保留全局单播 `2000::/3`（排除 ULA 与链路本地）。
   - 虚拟/代理网卡过滤：Android/Unix 按接口名屏蔽常见 TUN/TAP/WireGuard/PPP/容器/虚拟机/代理网卡；Windows 被控端通过 `GetAdaptersAddresses` 按网卡名称、描述和类型屏蔽对应 IP：存在真实物理网卡时过滤全部虚拟/代理网卡，若系统只有虚拟网卡（虚拟机或 CI 运行器）则只过滤代理/TUN/VPN 隧道，避免误伤唯一连通路径。只影响 Telekin 自身的 ICE 候选，不修改系统代理、TUN 或路由表。
@@ -154,4 +154,4 @@ cargo build --release -p telekin-signaling --target x86_64-unknown-linux-musl
 - 协议版本 v3 为二维码配对/设备签名版本，与旧 v2 账号版不兼容；升级后需重新扫码绑定。
 - 已移除：旧版网页控制端 `apps/web`、账号注册/登录/在线设备目录、服务端数据库/邮件/数据卷、Android 键位映射/虚拟摇杆/技能轮盘/宏/快捷指令等按确认精简的交互功能。
 - 已保留并恢复：Agent 辅助远控栈（主机 `AgentControlHub`/`desktop_controller`/`builtin_agent`/`observation_image`/`ui_tree`/`ipc_server` + `telekin-mcp` + Android Agent 面板）、Windows 服务/SAS、虚拟显示器/隐私屏、文件传输、剪贴板富文本/图片、WASAPI 高级音频、游戏手柄/虚拟 HID、驱动与 GPU 策略、HEVC/AV1/4:4:4/HDR10 高级媒体通道（`media_raw`/`media_key` 二进制分片）。
-- 服务端部署：当前东京 VPS 生产实例运行 v0.12.8 严格协议信令（2026-12-25 部署，零持久化信令 + 自建 STUN/TURN/UDP，保留共享 Caddy 反代）；健康检查返回 `protocol_version=3`、`persistent_storage=false`，旧 `/` 与 `/api/devices` 返回 404，旧版 `web/`、`data/` 与过期备份已清理。
+- 服务端部署：当前生产实例运行 v0.12.10 严格协议信令（2026-12-26 迁移至北京 VPS，零持久化信令 + 自建 STUN/TURN/UDP + Docker Caddy 反向代理）；健康检查返回 `protocol_version=3`、`persistent_storage=false`，旧 `/` 与 `/api/devices` 返回 404。v0.12.11 起 Windows/Android 内置默认信令地址为 `wss://remote.yuanhouse.icu/ws`。

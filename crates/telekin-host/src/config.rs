@@ -196,7 +196,7 @@ fn default_pair_ttl_secs() -> u64 {
     180
 }
 
-pub const DEFAULT_SIGNALING_URL: &str = "wss://remote.wsnbb.shop/ws";
+pub const DEFAULT_SIGNALING_URL: &str = "wss://remote.yuanhouse.icu/ws";
 
 fn default_signaling_url() -> String {
     DEFAULT_SIGNALING_URL.to_string()
