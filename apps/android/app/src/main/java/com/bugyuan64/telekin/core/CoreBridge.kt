@@ -1249,7 +1249,10 @@ class CoreBridge(context: Context) {
         x: Double? = null,
         y: Double? = null,
     ) {
-        if (pressed && !_frameReady.value) return
+        if (pressed && !_frameReady.value) {
+            Log.w(TAG, "首帧未就绪，丢弃鼠标按键按下: $button")
+            return
+        }
         val client = clientRef ?: return
         inputScope.launch {
             runCatching {
@@ -1259,6 +1262,8 @@ class CoreBridge(context: Context) {
                     x = x?.coerceIn(0.0, 1.0),
                     y = y?.coerceIn(0.0, 1.0),
                 )
+            }.onFailure {
+                Log.w(TAG, "发送鼠标按键失败: $button pressed=$pressed", it)
             }
         }
     }

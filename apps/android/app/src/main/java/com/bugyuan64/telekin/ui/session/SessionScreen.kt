@@ -140,7 +140,7 @@ fun SessionScreen(
     var loadingSeconds by remember { mutableStateOf(0) }
     val cursorShape by coreBridge.cursorShape.collectAsState()
     val cursorAsset by coreBridge.cursorAsset.collectAsState()
-    val pressedButtons by MouseController.buttons.collectAsState()
+    val pressedButtons by MouseController.visualButtons.collectAsState()
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "远程电脑"
     val inputEnabled = sessionState == FfiSessionState.CONNECTED && frameReady

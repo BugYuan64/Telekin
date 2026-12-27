@@ -513,7 +513,13 @@ impl InputInjector {
         if let (Some(x), Some(y)) = (nx, ny) {
             count = self.move_mouse(x, y);
             if pressed && count == 0 {
-                return 0;
+                // 定位失败时仍继续注入按键：宁可落在当前光标位置，也不能让中键/右键静默丢失。
+                tracing::debug!(
+                    ?button,
+                    x,
+                    y,
+                    "鼠标按键附带定位未被平台接受，仍在当前光标位置注入按键"
+                );
             }
         }
         let accepted = self.send(InputEvent::MouseButton(button, pressed));
@@ -1251,6 +1257,21 @@ mod tests {
         }
     }
 
+    /// 拒绝所有指针移动但接受按键事件的后端，用于验证中键/右键点击不会因定位失败被丢弃。
+    struct RejectMoveInput(std::sync::Arc<std::sync::Mutex<Vec<InputEvent>>>);
+
+    impl InputBackend for RejectMoveInput {
+        fn send(&mut self, event: InputEvent) -> u32 {
+            match &event {
+                InputEvent::AbsoluteMove(..) | InputEvent::RelativeMove(..) => 0,
+                _ => {
+                    self.0.lock().unwrap().push(event);
+                    1
+                }
+            }
+        }
+    }
+
     fn secondary_monitor() -> MonitorInfo {
         MonitorInfo {
             index: 1,
@@ -1313,6 +1334,30 @@ mod tests {
         assert_eq!(events[0], InputEvent::AbsoluteMove(0, 0));
         assert_eq!(events[3], InputEvent::AbsoluteMove(32759, 32752));
         assert_eq!(pixel_to_normalized(0, 0, 1, 1), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn middle_and_right_buttons_are_injected_even_when_positioning_fails() {
+        let backend = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut input = InputInjector::with_backend(
+            secondary_monitor(),
+            false,
+            Box::new(RejectMoveInput(backend.clone())),
+        );
+        // 按下时附带的绝对定位返回 0，但按下与抬起仍必须送达平台。
+        assert_eq!(input.mouse_button(MouseButtonKind::Middle, true, Some(0.4), Some(0.5)), 1);
+        assert_eq!(input.mouse_button(MouseButtonKind::Middle, false, Some(0.4), Some(0.5)), 1);
+        assert_eq!(input.mouse_button(MouseButtonKind::Right, true, Some(0.4), Some(0.5)), 1);
+        assert_eq!(input.mouse_button(MouseButtonKind::Right, false, Some(0.4), Some(0.5)), 1);
+        assert_eq!(
+            *backend.lock().unwrap(),
+            vec![
+                InputEvent::MouseButton(MouseButtonKind::Middle, true),
+                InputEvent::MouseButton(MouseButtonKind::Middle, false),
+                InputEvent::MouseButton(MouseButtonKind::Right, true),
+                InputEvent::MouseButton(MouseButtonKind::Right, false),
+            ]
+        );
     }
 
     #[test]

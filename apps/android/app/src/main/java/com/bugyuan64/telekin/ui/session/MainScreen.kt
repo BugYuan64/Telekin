@@ -121,7 +121,7 @@ fun MainScreen(
     val consentState by coreBridge.consentState.collectAsState()
     val prefs by coreBridge.prefsStore.state.collectAsState()
     val cursorPosition by MouseController.cursor.collectAsState()
-    val pressedButtons by MouseController.buttons.collectAsState()
+    val pressedButtons by MouseController.visualButtons.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
     var loadingSeconds by remember { mutableStateOf(0) }
 
@@ -739,7 +739,10 @@ private fun TouchpadMouseButton(
     modifier: Modifier = Modifier,
 ) {
     val tokens = TelekinTheme.tokens
-    var pressed by remember { mutableStateOf(false) }
+    val view = LocalView.current
+    val visualButtons by MouseController.visualButtons.collectAsState()
+    val pressed = button in visualButtons
+    var signalPressed by remember { mutableStateOf(false) }
     val fill by animateColorAsState(
         targetValue = if (pressed) tokens.accentPrimary else Color.Transparent,
         animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
@@ -752,8 +755,8 @@ private fun TouchpadMouseButton(
     )
     DisposableEffect(button, enabled) {
         onDispose {
-            if (pressed) {
-                pressed = false
+            if (signalPressed) {
+                signalPressed = false
                 if (enabled) {
                     val cur = MouseController.currentCursor
                     MouseController.button(button, false, cur.x, cur.y)
@@ -769,16 +772,20 @@ private fun TouchpadMouseButton(
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
-                    val cur = MouseController.currentCursor
-                    MouseController.button(button, true, cur.x, cur.y)
+                    if (!signalPressed) {
+                        signalPressed = true
+                        val cur = MouseController.currentCursor
+                        MouseController.button(button, true, cur.x, cur.y)
+                        runCatching { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
+                    }
                     try {
                         waitForUpOrCancellation()
                     } finally {
-                        if (pressed) {
-                            pressed = false
+                        if (signalPressed) {
+                            signalPressed = false
                             val end = MouseController.currentCursor
                             MouseController.button(button, false, end.x, end.y)
+                            runCatching { view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
                         }
                     }
                 }
