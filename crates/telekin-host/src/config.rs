@@ -603,6 +603,11 @@ pub fn legacy_state_dir() -> Option<PathBuf> {
 /// 把旧 `%APPDATA%\Telekin` 中的主机文件一次性迁移到当前状态目录。
 /// 仅迁移目标中尚不存在的文件；内容相同的旧文件会被清理，内容不同则保留旧文件避免覆盖。
 pub fn migrate_legacy_state() -> Result<usize, String> {
+    // 显式设置 TELEKIN_STATE_DIR（测试/便携/运维覆盖）时，不触碰用户真实旧目录，
+    // 避免测试进程或临时覆盖把正常用户数据迁移/清理到临时目录。
+    if non_empty_env(STATE_DIR_ENV).is_some() {
+        return Ok(0);
+    }
     let Some(legacy) = legacy_state_dir() else {
         return Ok(0);
     };
