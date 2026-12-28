@@ -35,6 +35,12 @@ class VideoQueuePolicyTest {
     )
 
     @Test
+    fun defaultQueueToleratesTurnAndWanJitterBursts() {
+        assertEquals(4, VideoAuQueue.DEFAULT_MAX_DEPTH)
+        assertEquals(350L, VideoAuQueue.DEFAULT_STALE_DELTA_THRESHOLD_MS)
+    }
+
+    @Test
     fun enforcesDepth2CapAndDropsOldestNonKeyframe() {
         val queue = VideoAuQueue(maxDepth = 2, staleDeltaThresholdMs = 120L)
         queue.offer(makeAu(ptsUs = 100L, isKeyframe = false, receivedAtMs = 1_000L))

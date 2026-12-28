@@ -48,7 +48,7 @@ impl Default for HostSettings {
 }
 
 fn settings_path() -> std::path::PathBuf {
-    telekin_host::config::state_dir().join("host-settings.json")
+    telekin_host::config::state_dir().join(telekin_host::config::HOST_SETTINGS_FILE)
 }
 
 fn load_settings() -> HostSettings {
@@ -502,6 +502,27 @@ impl HostManager {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct HostDataInfo {
+    state_dir: String,
+    legacy_state_dir: Option<String>,
+    host_id: Option<String>,
+    trusted_controller_count: usize,
+}
+
+fn host_data_info(manager: &Arc<HostManager>) -> HostDataInfo {
+    HostDataInfo {
+        state_dir: telekin_host::config::state_dir()
+            .display()
+            .to_string(),
+        legacy_state_dir: telekin_host::config::legacy_state_dir()
+            .filter(|legacy| *legacy != telekin_host::config::state_dir())
+            .map(|legacy| legacy.display().to_string()),
+        host_id: manager.snapshot().host_id,
+        trusted_controller_count: trusted_controllers().len(),
+    }
+}
+
 fn trusted_controllers() -> Vec<TrustedControllerDto> {
     let store = TrustedControllerStore::load(&telekin_host::config::state_dir());
     store
@@ -644,6 +665,46 @@ fn list_trusted_controllers() -> Vec<TrustedControllerDto> {
 }
 
 #[tauri::command]
+fn get_host_data_info(manager: State<'_, Arc<HostManager>>) -> HostDataInfo {
+    host_data_info(manager.inner())
+}
+
+#[tauri::command]
+fn clear_host_identity_and_bindings(
+    manager: State<'_, Arc<HostManager>>,
+) -> Result<HostDataInfo, String> {
+    let _ = manager.stop();
+    let dir = telekin_host::config::state_dir();
+    let mut targets = vec![dir];
+    if let Some(legacy) = telekin_host::config::legacy_state_dir()
+        && legacy != telekin_host::config::state_dir()
+    {
+        targets.push(legacy);
+    }
+    for target in targets {
+        for name in [
+            telekin_host::config::HOST_IDENTITY_FILE,
+            telekin_host::config::TRUSTED_CONTROLLERS_FILE,
+        ] {
+            let path = target.join(name);
+            if path.is_file() {
+                std::fs::remove_file(&path)
+                    .map_err(|err| format!("删除 {} 失败: {err}", path.display()))?;
+            }
+        }
+    }
+    manager.inner.update_status(|status| {
+        status.host_id = None;
+        status.fingerprint = None;
+        status.qr_svg = None;
+        status.qr_uri = None;
+        status.expires_at_ms = None;
+        status.trusted_controller_count = 0;
+    });
+    Ok(host_data_info(manager.inner()))
+}
+
+#[tauri::command]
 fn revoke_controller(manager: State<'_, Arc<HostManager>>, controller_id: String) -> bool {
     let sent = manager.send_command(HostCommand::RevokeController(controller_id.clone()));
     if !sent {
@@ -738,6 +799,9 @@ pub fn run() {
     tauri::Builder::default()
         .manage(Arc::clone(&manager))
         .setup(move |app| {
+            if let Err(err) = telekin_host::config::migrate_legacy_state() {
+                tracing::warn!(%err, "迁移旧版主机状态目录失败");
+            }
             setup_manager.attach(app.handle().clone());
             setup_tray(app.handle(), Arc::clone(&setup_manager))?;
             if service_worker_mode()
@@ -763,6 +827,8 @@ pub fn run() {
             stop_host,
             refresh_qr,
             list_trusted_controllers,
+            get_host_data_info,
+            clear_host_identity_and_bindings,
             revoke_controller,
             revoke_all_controllers,
             respond_pairing,

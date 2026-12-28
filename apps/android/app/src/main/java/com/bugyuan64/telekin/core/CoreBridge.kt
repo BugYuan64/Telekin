@@ -230,8 +230,24 @@ class CoreBridge(context: Context) {
     private val decoderFallbackLock = Any()
     private val attemptedDecoderFallbackKeys = HashSet<String>()
 
-    @Volatile
-    var onRemoteCursorCallback: ((FfiCursorState) -> Unit)? = null
+    private val remoteCursorListenersLock = Any()
+    private val remoteCursorListeners = LinkedHashMap<Long, (FfiCursorState) -> Unit>()
+    private var nextRemoteCursorListenerToken = 0L
+
+    /** 订阅主机下行光标位置/形态变化；返回可用于解除订阅的 token。 */
+    fun addRemoteCursorListener(listener: (FfiCursorState) -> Unit): Long = synchronized(remoteCursorListenersLock) {
+        nextRemoteCursorListenerToken += 1L
+        val token = nextRemoteCursorListenerToken
+        remoteCursorListeners[token] = listener
+        token
+    }
+
+    fun removeRemoteCursorListener(token: Long) {
+        synchronized(remoteCursorListenersLock) {
+            remoteCursorListeners.remove(token)
+        }
+    }
+
     private val micLock = Any()
     @Volatile
     private var micUplink: MicUplink? = null
@@ -268,6 +284,13 @@ class CoreBridge(context: Context) {
 
     private val _sessionDetail = MutableStateFlow<String?>(null)
     val sessionDetail: StateFlow<String?> = _sessionDetail.asStateFlow()
+
+    /** 最近一次连接的阶段耗时摘要（认证/通道/首帧），用于诊断面板与日志定位加载耗时。 */
+    private val _connectionTiming = MutableStateFlow<String?>(null)
+    val connectionTiming: StateFlow<String?> = _connectionTiming.asStateFlow()
+    private val connectTimingLock = Any()
+    private var connectStartedAtMs: Long = 0L
+    private val connectStages = LinkedHashMap<String, Long>()
 
     private val _hostInfo = MutableStateFlow<FfiHostSummary?>(null)
     val hostInfo: StateFlow<FfiHostSummary?> = _hostInfo.asStateFlow()
@@ -354,7 +377,10 @@ class CoreBridge(context: Context) {
         onDecoderConfigFallback = { codecMime, hdr10, yuv444, reason ->
             handleDecoderConfigFallback(codecMime, hdr10, yuv444, reason)
         },
-        onFrameAvailabilityChanged = { ready -> _frameReady.value = ready },
+        onFrameAvailabilityChanged = { ready ->
+            _frameReady.value = ready
+            if (ready) recordConnectionStage("first_frame")
+        },
     )
 
     val audioPlayer: AudioPlayer = AudioPlayer(
@@ -377,6 +403,13 @@ class CoreBridge(context: Context) {
             if (disconnectRequested) return
             _sessionState.value = state
             _sessionDetail.value = detail
+            when (state) {
+                FfiSessionState.AUTHENTICATING -> recordConnectionStage("auth")
+                FfiSessionState.PENDING_CONSENT -> recordConnectionStage("consent")
+                FfiSessionState.NEGOTIATING -> recordConnectionStage("negotiate")
+                FfiSessionState.CONNECTED -> recordConnectionStage("connected")
+                else -> Unit
+            }
             if (!hostId.isNullOrBlank()) {
                 _sessionHostId.value = hostId
                 if (_activeBinding.value == null) {
@@ -471,7 +504,13 @@ class CoreBridge(context: Context) {
         }
 
         override fun onCursor(cursor: FfiCursorState) {
-            onRemoteCursorCallback?.invoke(cursor)
+            val listeners = synchronized(remoteCursorListenersLock) {
+                remoteCursorListeners.values.toList()
+            }
+            listeners.forEach { listener ->
+                runCatching { listener(cursor) }
+                    .onFailure { Log.w(TAG, "远程光标回调失败", it) }
+            }
             val hidden = !cursor.visible || cursor.shape == FfiCursorShape.HIDDEN
             if (_cursorHidden.value != hidden) {
                 _cursorHidden.value = hidden
@@ -537,6 +576,37 @@ class CoreBridge(context: Context) {
         override fun onError(code: String, message: String) {
             _errorMessage.value = formatFfiError(code, message)
         }
+    }
+
+    private fun beginConnectionTiming() {
+        synchronized(connectTimingLock) {
+            connectStartedAtMs = SystemClock.elapsedRealtime()
+            connectStages.clear()
+            _connectionTiming.value = null
+        }
+    }
+
+    private fun recordConnectionStage(stage: String) {
+        val started = synchronized(connectTimingLock) {
+            if (connectStartedAtMs <= 0L) return
+            val elapsed = (SystemClock.elapsedRealtime() - connectStartedAtMs).coerceAtLeast(0L)
+            connectStages[stage] = elapsed
+            val summary = connectStages.entries.joinToString(" · ") { (key, value) ->
+                val label = when (key) {
+                    "connect" -> "发起"
+                    "auth" -> "认证"
+                    "consent" -> "确认"
+                    "negotiate" -> "协商"
+                    "connected" -> "通道"
+                    "first_frame" -> "首帧"
+                    else -> key
+                }
+                "$label ${value}ms"
+            }
+            _connectionTiming.value = summary
+            summary
+        }
+        Log.i(TAG, "connect_timing $started")
     }
 
     fun restoreSession() {
@@ -697,6 +767,8 @@ class CoreBridge(context: Context) {
             disconnectRequested = false
         }
         _currentStreamOptions.value = opts
+        beginConnectionTiming()
+        recordConnectionStage("connect")
         _activeBinding.value = binding
         _sessionHostId.value = binding.hostId
         _sessionDetail.value = null
@@ -1519,10 +1591,10 @@ class CoreBridge(context: Context) {
     private fun observeNetworkKind() {
         val kind = detectNetworkKind()
         _currentNetworkKind.value = kind
-        val previousFps = prefsStore.defaultFps
-        prefsStore.applyNetworkDefaultFpsIfUncustomized(kind)
-        if (prefsStore.defaultFps != previousFps && isSessionActive(_sessionState.value)) {
-            refreshStreamOptionsFromPrefs()
+        // 只在无活跃会话时按网络类型套用默认 FPS；活跃会话中切换网络不自动改流配置，
+        // 避免触发主机重建编码器造成帧率骤降。
+        if (!isSessionActive(_sessionState.value)) {
+            prefsStore.applyNetworkDefaultFpsIfUncustomized(kind)
         }
         val cm = runCatching { appContext.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
@@ -1537,12 +1609,8 @@ class CoreBridge(context: Context) {
         val kind = detectNetworkKind()
         val previous = _currentNetworkKind.value
         _currentNetworkKind.value = kind
-        if (previous != kind) {
-            val previousFps = prefsStore.defaultFps
+        if (previous != kind && !isSessionActive(_sessionState.value)) {
             prefsStore.applyNetworkDefaultFpsIfUncustomized(kind)
-            if (prefsStore.defaultFps != previousFps && isSessionActive(_sessionState.value)) {
-                refreshStreamOptionsFromPrefs()
-            }
         }
     }
 

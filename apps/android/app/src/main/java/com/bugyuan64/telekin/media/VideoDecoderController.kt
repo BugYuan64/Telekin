@@ -17,6 +17,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /**
  * Single encoded video access unit delivered from `telekin-core`.
@@ -58,11 +59,12 @@ data class EncodedAu(
  * Low-latency bounded video AU queue (pure JVM-testable, zero Android dependencies).
  *
  * Policy:
- * - Capped to [maxDepth] (default 2) so decode latency cannot accumulate.
+ * - Capped to [maxDepth] (default 4) so decode latency cannot accumulate while
+ *   tolerating short TURN/WAN jitter bursts without keyframe resync storms.
  * - Always preserves the latest keyframe over delta frames when full.
  * - Supports [requeueFront] so a keyframe rejected on temporary codec input saturation stays
  *   ahead of newer delta frames.
- * - On dequeue ([poll]), drops non-keyframes older than [staleDeltaThresholdMs] (default 120ms)
+ * - On dequeue ([poll]), drops non-keyframes older than [staleDeltaThresholdMs] (default 350ms)
  *   and increments [droppedStale].
  */
 class VideoAuQueue(
@@ -174,8 +176,8 @@ class VideoAuQueue(
     }
 
     companion object {
-        const val DEFAULT_MAX_DEPTH = 2
-        const val DEFAULT_STALE_DELTA_THRESHOLD_MS = 120L
+        const val DEFAULT_MAX_DEPTH = 4
+        const val DEFAULT_STALE_DELTA_THRESHOLD_MS = 350L
     }
 }
 
@@ -498,6 +500,7 @@ class VideoDecoderController(
     private var lastReportedHeight: Int = 0
     private var renderedFramesInWindow: Int = 0
     private var fpsWindowStartMs: Long = SystemClock.elapsedRealtime()
+    private var smoothedRenderedFps: Float = 0f
     private var preferSoftwareCodec: Boolean = false
     private var disableLowLatencyHints: Boolean = false
     private var configuredAtMs: Long = 0L
@@ -506,6 +509,7 @@ class VideoDecoderController(
     private var stallReported: Boolean = false
     private var drainTicksRemaining: Int = 0
     private var frameAvailable: Boolean = false
+    private var deferredDetach: DetachSurfaceRequest? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
     private fun setFrameAvailable(available: Boolean) {
@@ -550,8 +554,12 @@ class VideoDecoderController(
             return
         }
         val targetId = surface?.let { System.identityHashCode(it) }
-        surfaceCoordinator.onDetachRequested(targetId)
-        workerHandler.removeMessages(MSG_DRAIN)
+        // 竖屏/横屏切换或布局重建会先销毁旧 TextureView、紧接着创建新 TextureView。
+        // 当前仍在解码的活跃 Surface 先延迟释放，等新 Surface 到达后通过
+        // MediaCodec.setOutputSurface 热切换，避免释放重建解码器与等待新关键帧。
+        val canDeferHandoff = targetId != null &&
+            surfaceCoordinator.activeSurfaceIdentity() == targetId &&
+            !surfaceCoordinator.surfaceDetaching
         val req = DetachSurfaceRequest(
             targetSurface = surface,
             targetSurfaceId = targetId,
@@ -559,6 +567,14 @@ class VideoDecoderController(
             releaseSurface = releaseSurface,
             onDetached = onDetached,
         )
+        if (canDeferHandoff) {
+            val deferredMsg = workerHandler.obtainMessage(MSG_DEFER_DETACH, req)
+            if (workerHandler.sendMessageAtFrontOfQueue(deferredMsg)) {
+                return
+            }
+        }
+        surfaceCoordinator.onDetachRequested(targetId)
+        workerHandler.removeMessages(MSG_DRAIN)
         val msg = workerHandler.obtainMessage(MSG_DETACH_SURFACE, req)
         if (!workerHandler.sendMessageAtFrontOfQueue(msg)) {
             surfaceCoordinator.onDetachDispatchFailed()
@@ -657,39 +673,48 @@ class VideoDecoderController(
             }
 
             MSG_DETACH_SURFACE -> {
-                val req = msg.obj as? DetachSurfaceRequest
-                try {
-                    val target = req?.targetSurface
-                    val targetId = req?.targetSurfaceId
-                    val coordinatorSaysRelease = surfaceCoordinator.onWorkerHandleDetach(targetId)
-                    if (coordinatorSaysRelease || target == null || activeSurface === target) {
-                        activeSurface = null
-                        activeSurfaceId = null
-                        stopAndReleaseCodec()
-                        recoveryTracker.markWaitingForKeyframe()
-                    }
-                } finally {
-                    surfaceCoordinator.onWorkerFinishDetach(released.get())
-                    req?.latch?.countDown()
-                }
-                req?.completed?.set(true)
-                req?.let { detachReq ->
-                    if (!detachReq.timedOut.get()) {
-                        if (detachReq.releaseSurface) {
-                            detachReq.targetSurface?.let { runCatching { it.release() } }
+                finalizeDetachNow(msg.obj as? DetachSurfaceRequest)
+            }
+
+            MSG_DEFER_DETACH -> {
+                val req = msg.obj as? DetachSurfaceRequest ?: return
+                val target = req.targetSurface
+                if (target != null &&
+                    activeSurface === target &&
+                    codec != null &&
+                    !released.get() &&
+                    !surfaceCoordinator.surfaceDetaching
+                ) {
+                    // 旧 Surface 暂时保持有效，解码器继续输出到旧 Surface，等待新 Surface 热切换。
+                    deferredDetach?.let { previous ->
+                        if (previous !== req) {
+                            if (previous.targetSurface === target) {
+                                // 同一 Surface 的重复 detach 请求：保留原延迟请求，仅完成重复请求。
+                                completeDetachRequest(req)
+                                return
+                            }
+                            deferredDetach = null
+                            completeDetachRequest(previous)
                         }
-                        detachReq.onDetached?.let { cb -> mainHandler.post { runCatching { cb() } } }
                     }
+                    deferredDetach = req
+                    workerHandler.sendMessageDelayed(
+                        workerHandler.obtainMessage(MSG_FINALIZE_DEFERRED_DETACH, req),
+                        SURFACE_HANDOFF_TIMEOUT_MS,
+                    )
+                    return
                 }
-                // A new Surface may have arrived while the previous detach was still pending.
-                val pending = pendingAttachRequest
-                pendingAttachRequest = null
-                if (!released.get() && pending != null && !surfaceCoordinator.surfaceDetaching) {
-                    tryCommitAttach(pending)
-                }
-                if (!released.get() && !surfaceCoordinator.surfaceDetaching && activeSurface != null && !auQueue.isEmpty) {
-                    scheduleImmediateDrain()
-                }
+                // 已不是活跃 Surface（例如 attach 先于 detach 完成），按普通 detach 收尾。
+                surfaceCoordinator.onDetachRequested(req.targetSurfaceId)
+                finalizeDetachNow(req)
+            }
+
+            MSG_FINALIZE_DEFERRED_DETACH -> {
+                val req = msg.obj as? DetachSurfaceRequest ?: return
+                if (deferredDetach !== req) return
+                deferredDetach = null
+                surfaceCoordinator.onDetachRequested(req.targetSurfaceId)
+                finalizeDetachNow(req)
             }
 
             MSG_CONFIG -> {
@@ -740,6 +765,7 @@ class VideoDecoderController(
             MSG_RESET -> {
                 auQueue.clear()
                 pendingAttachRequest = null
+                dropDeferredDetach()
                 desiredConfig = null
                 configuredConfig = null
                 stopAndReleaseCodec()
@@ -752,12 +778,14 @@ class VideoDecoderController(
                 lastReportedHeight = 0
                 renderedFramesInWindow = 0
                 fpsWindowStartMs = SystemClock.elapsedRealtime()
+                smoothedRenderedFps = 0f
                 setFrameAvailable(false)
                 // 新 Surface 可能已建立但尚未收到参数集，复位后立即唤醒主机首帧。
                 requestKeyframeThrottled()
             }
 
             MSG_RELEASE -> {
+                dropDeferredDetach()
                 activeSurface = null
                 activeSurfaceId = null
                 pendingAttachRequest = null
@@ -765,6 +793,73 @@ class VideoDecoderController(
                 stopAndReleaseCodec()
                 (msg.obj as? CountDownLatch)?.countDown()
             }
+        }
+    }
+
+    private fun trySetOutputSurface(activeCodec: MediaCodec, surface: Surface): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return try {
+            activeCodec.setOutputSurface(surface)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "MediaCodec.setOutputSurface failed; falling back to decoder rebuild", t)
+            false
+        }
+    }
+
+    private fun completeDetachRequest(req: DetachSurfaceRequest?) {
+        if (req == null || req.completed.get()) return
+        req.completed.set(true)
+        req.latch?.countDown()
+        if (!req.timedOut.get()) {
+            if (req.releaseSurface) {
+                req.targetSurface?.let { runCatching { it.release() } }
+            }
+            req.onDetached?.let { cb -> mainHandler.post { runCatching { cb() } } }
+        }
+    }
+
+    /** 会话复位/释放时丢弃尚未等到新 Surface 的延迟 detach，避免旧 Surface 泄漏。 */
+    private fun dropDeferredDetach() {
+        val pending = deferredDetach ?: return
+        deferredDetach = null
+        if (activeSurface === pending.targetSurface) {
+            activeSurface = null
+            activeSurfaceId = null
+        }
+        val targetId = pending.targetSurfaceId
+        if (targetId != null) {
+            surfaceCoordinator.onDetachRequested(targetId)
+            surfaceCoordinator.onWorkerHandleDetach(targetId)
+            surfaceCoordinator.onWorkerFinishDetach(released.get())
+        }
+        completeDetachRequest(pending)
+    }
+
+    private fun finalizeDetachNow(req: DetachSurfaceRequest?) {
+        val target = req?.targetSurface
+        val targetId = req?.targetSurfaceId
+        try {
+            val coordinatorSaysRelease = surfaceCoordinator.onWorkerHandleDetach(targetId)
+            if (coordinatorSaysRelease || target == null || activeSurface === target) {
+                activeSurface = null
+                activeSurfaceId = null
+                stopAndReleaseCodec()
+                recoveryTracker.markWaitingForKeyframe()
+            }
+        } finally {
+            surfaceCoordinator.onWorkerFinishDetach(released.get())
+            req?.latch?.countDown()
+            completeDetachRequest(req)
+        }
+        // A new Surface may have arrived while the previous detach was still pending.
+        val pending = pendingAttachRequest
+        pendingAttachRequest = null
+        if (!released.get() && pending != null && !surfaceCoordinator.surfaceDetaching) {
+            tryCommitAttach(pending)
+        }
+        if (!released.get() && !surfaceCoordinator.surfaceDetaching && activeSurface != null && !auQueue.isEmpty) {
+            scheduleImmediateDrain()
         }
     }
 
@@ -778,18 +873,47 @@ class VideoDecoderController(
             }
             return
         }
-        if (activeSurface !== req.surface) {
-            activeSurface = req.surface
-            activeSurfaceId = req.surfaceId
-            surfaceCoordinator.markAttached(req.surfaceId)
-            reconfigureIfReady(forceReconfigure = true)
-            // Surface 挂接后若尚未配置解码器，立即请求关键帧以提前唤醒主机编码器。
-            if (codec == null) {
-                lastKeyframeRequestAtMs = 0L
-                requestKeyframeThrottled()
+        if (activeSurface === req.surface) return
+        val previousSurface = activeSurface
+        val activeCodec = codec
+        if (previousSurface != null && activeCodec != null) {
+            // 同一会话内切换竖屏/横屏或重建 TextureView：优先热切换输出 Surface，
+            // 保留 MediaCodec 已配置状态与参考帧，无需重新等待关键帧。
+            if (trySetOutputSurface(activeCodec, req.surface)) {
+                activeSurface = req.surface
+                activeSurfaceId = req.surfaceId
+                surfaceCoordinator.markAttached(req.surfaceId)
+                deferredDetach?.let { pending ->
+                    deferredDetach = null
+                    completeDetachRequest(pending)
+                }
+                Log.i(TAG, "switched decoder output surface without restart surface=${req.surfaceId}")
+                scheduleImmediateDrain()
+                return
             }
-            scheduleImmediateDrain()
+            // 个别厂商解码器不支持热切换：回收旧解码器后按新 Surface 重新配置。
+            stopAndReleaseCodec()
+            recoveryTracker.markWaitingForKeyframe()
+            deferredDetach?.let { pending ->
+                deferredDetach = null
+                completeDetachRequest(pending)
+            }
+        } else {
+            deferredDetach?.let { pending ->
+                deferredDetach = null
+                completeDetachRequest(pending)
+            }
         }
+        activeSurface = req.surface
+        activeSurfaceId = req.surfaceId
+        surfaceCoordinator.markAttached(req.surfaceId)
+        reconfigureIfReady(forceReconfigure = true)
+        // Surface 挂接后若尚未配置解码器，立即请求关键帧以提前唤醒主机编码器。
+        if (codec == null) {
+            lastKeyframeRequestAtMs = 0L
+            requestKeyframeThrottled()
+        }
+        scheduleImmediateDrain()
     }
 
     private fun drainPipeline() {
@@ -1373,10 +1497,16 @@ class VideoDecoderController(
         val now = SystemClock.elapsedRealtime()
         val elapsedMs = now - fpsWindowStartMs
         if (elapsedMs >= FPS_REPORT_INTERVAL_MS) {
-            val fps = ((renderedFramesInWindow * 1000L) / elapsedMs.coerceAtLeast(1L)).toInt()
+            val instantFps = ((renderedFramesInWindow * 1000L) / elapsedMs.coerceAtLeast(1L)).toInt()
             renderedFramesInWindow = 0
             fpsWindowStartMs = now
-            onRenderedFps(fps)
+            // 平滑 1 秒瞬时窗口，避免静止画面省流补帧与动态画面之间出现 2↔60 的显示跳变。
+            smoothedRenderedFps = when {
+                instantFps <= 0 -> 0f
+                smoothedRenderedFps <= 0f -> instantFps.toFloat()
+                else -> smoothedRenderedFps * 0.75f + instantFps * 0.25f
+            }
+            onRenderedFps(smoothedRenderedFps.roundToInt())
         }
     }
 
@@ -1437,6 +1567,8 @@ class VideoDecoderController(
         private const val MSG_RELEASE = 6
         private const val MSG_FORCE_RECOVER = 7
         private const val MSG_RESET = 8
+        private const val MSG_DEFER_DETACH = 9
+        private const val MSG_FINALIZE_DEFERRED_DETACH = 10
 
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
         private const val MAX_OUTPUT_DRAIN_PER_TICK = 8
@@ -1446,6 +1578,7 @@ class VideoDecoderController(
         private const val DECODE_STALL_TIMEOUT_MS = 2_000L
         private const val FPS_REPORT_INTERVAL_MS = 1_000L
         private const val SURFACE_DETACH_TIMEOUT_MS = 2_000L
+        private const val SURFACE_HANDOFF_TIMEOUT_MS = 2_000L
         private const val RELEASE_TIMEOUT_MS = 800L
 
         private const val HEVC_NAL_VPS = 32

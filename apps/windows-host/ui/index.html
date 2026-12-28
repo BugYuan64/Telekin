@@ -1675,6 +1675,19 @@
               <button id="saveFileDirBtn" class="mini-btn" type="button">保存</button>
             </div>
           </div>
+
+          <div class="section-card" style="margin-top:10px">
+            <div class="settings-row">
+              <div class="grow">
+                <div class="title">本机数据目录</div>
+                <div class="sub" id="dataDirLabel">正在读取...</div>
+                <div class="sub">主机身份、已绑定手机与设置保存在该目录。程序目录可写时保存为程序目录下的 TelekinData；删除程序目录会同时删除这些数据。</div>
+              </div>
+            </div>
+            <div class="input-row">
+              <button id="clearDataBtn" class="mini-btn danger" type="button">清空本机身份与绑定</button>
+            </div>
+          </div>
         </section>
 
         <section>
@@ -1686,7 +1699,7 @@
             <div class="about-row"><span class="k">主机指纹</span><span class="v mono" id="aboutFingerprint">--</span></div>
             <div class="about-row"><span class="k">协议</span><span class="v">协议 v3 · 二维码配对 · 设备签名鉴权</span></div>
             <div class="about-row"><span class="k">内置组件</span><span class="v">裁剪版 FFmpeg 8.1.4（许可说明见安装目录 FFMPEG_NOTICE.txt）</span></div>
-            <div class="about-row"><span class="k">本机数据</span><span class="v">绑定关系与设置仅保存在本机</span></div>
+            <div class="about-row"><span class="k">本机数据</span><span class="v mono" id="aboutDataDir">绑定关系与设置仅保存在本机</span></div>
           </div>
         </section>
       </div>
@@ -1731,6 +1744,7 @@
     const $ = (id) => document.getElementById(id);
 
     let settings = { allow_remote: true, ipc_enabled: true, file_receive_dir: "" };
+    let dataInfo = null;
     let status = null;
     let caps = null;
     let trusted = [];
@@ -2446,7 +2460,36 @@
       $("sheetModal").classList.add("show");
       renderSettingsSheet();
       refreshTrusted().catch(() => {});
+      refreshDataInfo().catch(() => {});
       refreshCapabilities(false).catch(() => {});
+    }
+
+    async function refreshDataInfo() {
+      dataInfo = await invoke("get_host_data_info");
+      renderDataInfo();
+    }
+
+    function renderDataInfo() {
+      const dir = dataInfo?.state_dir || "--";
+      $("dataDirLabel").textContent = dir;
+      $("aboutDataDir").textContent = dir;
+    }
+
+    async function clearHostData() {
+      if (!confirm("确定清空本机主机身份和全部已绑定手机吗？清空后手机需要重新扫码绑定。")) return;
+      try {
+        dataInfo = await invoke("clear_host_identity_and_bindings");
+        renderDataInfo();
+        await refreshTrusted();
+        status = await invoke("get_host_status");
+        renderStatus(status);
+        toast("已清空本机身份与绑定，请重新扫码配对");
+        if (settings.allow_remote) {
+          await startHost();
+        }
+      } catch (err) {
+        showError(err);
+      }
     }
 
     function closeSheet() {
@@ -2467,6 +2510,7 @@
       }
       $("fileDirInput").disabled = false;
       renderCapabilities();
+      renderDataInfo();
       renderAbout();
     }
 
@@ -2597,6 +2641,7 @@
         settings = normalizeSettings(await invoke("get_host_settings"));
         renderSettingsSheet();
 
+        await refreshDataInfo().catch(() => {});
         await refreshTrusted();
         lastTrustedCount = trusted.length;
         trustedSnapshotReady = true;
@@ -2650,6 +2695,7 @@
     $("refreshServiceBtn").addEventListener("click", () => refreshCapabilities(true));
     $("ipcSwitch").addEventListener("change", onIpcSwitchChange);
     $("saveFileDirBtn").addEventListener("click", saveFileDir);
+    $("clearDataBtn").addEventListener("click", clearHostData);
     $("fileDirInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); saveFileDir(); }
     });

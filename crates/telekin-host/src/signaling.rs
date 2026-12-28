@@ -170,6 +170,9 @@ pub async fn run_host_agent(
     // 统一由被控端运行时确保 Windows UDP 入站放行规则，覆盖桌面壳、服务与 CLI。
     // 无管理员权限时静默失败，不阻塞启动；仅在 Windows 生效。
     let _ = crate::net::ensure_self_firewall_rule();
+    if let Err(err) = crate::config::migrate_legacy_state() {
+        warn!(%err, "迁移旧版主机状态目录失败");
+    }
     let state_dir = crate::config::state_dir();
     let mut identity = match HostIdentity::load_or_create(&state_dir, &config.display_name) {
         Ok(identity) => identity,

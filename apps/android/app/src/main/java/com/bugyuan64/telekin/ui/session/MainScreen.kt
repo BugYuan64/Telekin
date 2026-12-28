@@ -42,6 +42,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -75,6 +76,7 @@ import com.bugyuan64.telekin.input.NormalizedPoint
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.input.TouchActionListener
 import com.bugyuan64.telekin.input.TouchController
+import com.bugyuan64.telekin.input.computeContainedVideoRect
 import com.bugyuan64.telekin.ui.theme.InkBadge
 import com.bugyuan64.telekin.ui.theme.InkButton
 import com.bugyuan64.telekin.ui.theme.InkButtonStyle
@@ -122,7 +124,11 @@ fun MainScreen(
     val prefs by coreBridge.prefsStore.state.collectAsState()
     val cursorPosition by MouseController.cursor.collectAsState()
     val pressedButtons by MouseController.visualButtons.collectAsState()
+    val cursorShape by coreBridge.cursorShape.collectAsState()
+    val cursorAsset by coreBridge.cursorAsset.collectAsState()
+    val cursorHidden by coreBridge.cursorHidden.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
+    val lastLocalCursorMoveAtMs = remember { mutableLongStateOf(0L) }
     var loadingSeconds by remember { mutableStateOf(0) }
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "Windows 电脑"
@@ -136,6 +142,7 @@ fun MainScreen(
         sessionState == FfiSessionState.IDLE
 
     var touchpadSize by remember { mutableStateOf(IntSize.Zero) }
+    var previewSize by remember { mutableStateOf(IntSize.Zero) }
 
     DisposableEffect(coreBridge) {
         val token = MouseController.attach(coreBridge)
@@ -149,6 +156,11 @@ fun MainScreen(
         TouchController(
             listener = object : TouchActionListener {
                 override fun onCursorMoved(position: NormalizedPoint) {
+                    MouseController.setCursor(position.x, position.y)
+                    lastLocalCursorMoveAtMs.longValue = SystemClock.elapsedRealtime()
+                }
+
+                override fun onRemoteCursorMoved(position: NormalizedPoint) {
                     MouseController.setCursor(position.x, position.y)
                 }
 
@@ -191,6 +203,23 @@ fun MainScreen(
 
     DisposableEffect(touchController) {
         onDispose { touchController.reset() }
+    }
+
+    RemoteCursorSyncEffect(coreBridge, touchController, lastLocalCursorMoveAtMs)
+
+    val previewVideoBox = remember(previewSize, videoSize) {
+        computeContainedVideoRect(
+            stageW = previewSize.width.toFloat(),
+            stageH = previewSize.height.toFloat(),
+            videoW = videoSize.first,
+            videoH = videoSize.second,
+        )
+    }
+    // 视频预览按实际主机画幅保持比例，避免非 16:9 桌面被拉伸导致光标映射偏移。
+    val previewAspectRatio = if (videoSize.first > 0 && videoSize.second > 0) {
+        (videoSize.first.toFloat() / videoSize.second.toFloat()).coerceIn(1.2f, 2.4f)
+    } else {
+        16f / 9f
     }
 
     LaunchedEffect(prefs, density.density) {
@@ -318,7 +347,8 @@ fun MainScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
+                        .aspectRatio(previewAspectRatio)
+                        .onSizeChanged { previewSize = it }
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color.Black),
                 ) {
@@ -427,6 +457,22 @@ fun MainScreen(
                             )
                         }
                     }
+
+                    if (connected && frameReady && previewSize.width > 0 && previewSize.height > 0) {
+                        RemoteCursorOverlay(
+                            cursorPosition = cursorPosition,
+                            videoBox = previewVideoBox,
+                            stageWidthPx = previewSize.width.toFloat(),
+                            stageHeightPx = previewSize.height.toFloat(),
+                            videoSize = videoSize,
+                            cursorShape = cursorShape,
+                            cursorAsset = cursorAsset,
+                            cursorHidden = cursorHidden,
+                            pressedButtons = pressedButtons,
+                            density = density,
+                            modifier = Modifier.align(Alignment.TopStart),
+                        )
+                    }
                 }
             }
         }
@@ -523,8 +569,8 @@ fun MainScreen(
                         )
                         CompactStatCell(
                             icon = LucideIcons.Zap,
-                            label = "帧率",
-                            value = "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)} FPS",
+                            label = "帧率/目标",
+                            value = "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)}/${streamOpts.fps.toInt()} FPS",
                             modifier = Modifier.weight(1f),
                         )
                         CompactStatCell(

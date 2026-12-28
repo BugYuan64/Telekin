@@ -1,8 +1,6 @@
 package com.bugyuan64.telekin.ui.session
 
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
@@ -82,9 +80,7 @@ import com.bugyuan64.telekin.input.NormalizedPoint
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.input.TouchActionListener
 import com.bugyuan64.telekin.input.TouchController
-import com.bugyuan64.telekin.input.DEFAULT_HOST_CURSOR_PX
 import com.bugyuan64.telekin.input.computeContainedVideoRect
-import com.bugyuan64.telekin.input.computeCursorDisplayGeometry
 import com.bugyuan64.telekin.ui.overlay.FloatingMouseOverlay
 import com.bugyuan64.telekin.ui.overlay.PcKeyboardOverlay
 import com.bugyuan64.telekin.ui.overlay.TrackpadMouseButtons
@@ -99,12 +95,8 @@ import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiConsentState
 import uniffi.telekin_core.FfiConsentStatus
 import uniffi.telekin_core.FfiControlOwnershipState
-import uniffi.telekin_core.FfiCursorShape
 import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
-
-private val CURSOR_FILL_COLOR = Color(0xFFFCFBF9)
-private val CURSOR_STROKE_COLOR = Color(0xFF0A0A0A)
 
 /**
  * 手机全屏横屏观看页：完整远控手势、键盘、鼠标悬浮键、HUD、控制中心与状态覆盖层。
@@ -137,6 +129,7 @@ fun SessionScreen(
     val ownershipState by coreBridge.ownershipState.collectAsState()
     val agentTask by coreBridge.agentTask.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
+    val connectionTiming by coreBridge.connectionTiming.collectAsState()
     var loadingSeconds by remember { mutableStateOf(0) }
     val cursorShape by coreBridge.cursorShape.collectAsState()
     val cursorAsset by coreBridge.cursorAsset.collectAsState()
@@ -158,7 +151,7 @@ fun SessionScreen(
     var showDisconnectDialog by remember { mutableStateOf(false) }
 
     val cursorPosition by MouseController.cursor.collectAsState()
-    val cursorHiddenState = remember { mutableStateOf(coreBridge.cursorHidden.value) }
+    val cursorHidden by coreBridge.cursorHidden.collectAsState()
     val zoomState = remember { mutableFloatStateOf(1f) }
     val panXState = remember { mutableFloatStateOf(0f) }
     val panYState = remember { mutableFloatStateOf(0f) }
@@ -171,6 +164,10 @@ fun SessionScreen(
                 override fun onCursorMoved(position: NormalizedPoint) {
                     MouseController.setCursor(position.x, position.y)
                     lastLocalCursorMoveAtMs.longValue = SystemClock.elapsedRealtime()
+                }
+
+                override fun onRemoteCursorMoved(position: NormalizedPoint) {
+                    MouseController.setCursor(position.x, position.y)
                 }
 
                 override fun onPointerMove(x: Float, y: Float) {
@@ -247,27 +244,15 @@ fun SessionScreen(
 
     DisposableEffect(coreBridge, touchController) {
         val mouseToken = MouseController.attach(coreBridge)
-        val mainHandler = Handler(Looper.getMainLooper())
-        coreBridge.onRemoteCursorCallback = { remote ->
-            mainHandler.post {
-                val hidden = !remote.visible || remote.shape == FfiCursorShape.HIDDEN
-                if (cursorHiddenState.value != hidden) {
-                    cursorHiddenState.value = hidden
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastLocalCursorMoveAtMs.longValue > REMOTE_CURSOR_SYNC_IDLE_MS) {
-                    touchController.syncCursorFromRemote(remote.x.toFloat(), remote.y.toFloat())
-                }
-            }
-        }
         onDispose {
             MouseController.releaseAll()
             MouseController.detach(mouseToken)
-            coreBridge.onRemoteCursorCallback = null
             touchController.reset()
             onSuppressHardwareKeyboardChanged(false)
         }
     }
+
+    RemoteCursorSyncEffect(coreBridge, touchController, lastLocalCursorMoveAtMs)
 
     LaunchedEffect(drawerOpen, keyboardOpen) {
         onSuppressHardwareKeyboardChanged(drawerOpen || keyboardOpen)
@@ -303,22 +288,6 @@ fun SessionScreen(
 
     val videoWidthDp = with(density) { videoBox.width.coerceAtLeast(1f).toDp() }
     val videoHeightDp = with(density) { videoBox.height.coerceAtLeast(1f).toDp() }
-    // 光标位图只在形状匹配时生效；形状切换后主机尚未下发新位图时退回内置光标。
-    val activeCursorAsset = cursorAsset?.takeIf { it.shape == cursorShape }
-    val cursorGeometry = remember(videoBox, videoSize, activeCursorAsset, density.density, zoomState.floatValue) {
-        computeCursorDisplayGeometry(
-            videoWidthPx = videoBox.width,
-            videoHeightPx = videoBox.height,
-            hostFrameWidthPx = videoSize.first,
-            hostFrameHeightPx = videoSize.second,
-            cursorWidthPx = activeCursorAsset?.widthPx?.toFloat() ?: DEFAULT_HOST_CURSOR_PX,
-            cursorHeightPx = activeCursorAsset?.heightPx?.toFloat() ?: DEFAULT_HOST_CURSOR_PX,
-            hotspotXPx = activeCursorAsset?.hotspotXPx?.toFloat() ?: 0f,
-            hotspotYPx = activeCursorAsset?.hotspotYPx?.toFloat() ?: 0f,
-            density = density.density,
-            zoom = zoomState.floatValue,
-        )
-    }
 
     val statusBarInsetPx = WindowInsets.statusBars.getTop(density).toFloat()
     val hudMaxX = (stageSize.width - hudSize.width).coerceAtLeast(0).toFloat()
@@ -358,29 +327,21 @@ fun SessionScreen(
         }
 
         if (sessionState == FfiSessionState.CONNECTED && stageSize.width > 0 && stageSize.height > 0) {
-            VirtualCursorIndicator(
-                shape = cursorShape,
+            RemoteCursorOverlay(
+                cursorPosition = cursorPosition,
+                videoBox = videoBox,
+                stageWidthPx = stageSize.width.toFloat(),
+                stageHeightPx = stageSize.height.toFloat(),
+                videoSize = videoSize,
+                cursorShape = cursorShape,
+                cursorAsset = cursorAsset,
+                cursorHidden = cursorHidden,
                 pressedButtons = pressedButtons,
-                geometry = cursorGeometry,
-                asset = activeCursorAsset,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .graphicsLayer {
-                        alpha = if (cursorHiddenState.value) 0f else 1f
-                        val pos = cursorPosition
-                        val z = zoomState.floatValue
-                        val px = panXState.floatValue
-                        val py = panYState.floatValue
-                        val stageW = stageSize.width.toFloat()
-                        val stageH = stageSize.height.toFloat()
-                        val rawX = videoBox.left + pos.x * videoBox.width
-                        val rawY = videoBox.top + pos.y * videoBox.height
-                        // 热点对齐：把位图左上角回退到热点偏移，保证点击落点与视觉一致。
-                        val hotspotXPx = cursorGeometry.hotspotXDp * density.density
-                        val hotspotYPx = cursorGeometry.hotspotYDp * density.density
-                        translationX = (rawX - stageW * 0.5f) * z + stageW * 0.5f + px - hotspotXPx
-                        translationY = (rawY - stageH * 0.5f) * z + stageH * 0.5f + py - hotspotYPx
-                    },
+                density = density,
+                zoom = zoomState.floatValue,
+                panX = panXState.floatValue,
+                panY = panYState.floatValue,
+                modifier = Modifier.align(Alignment.TopStart),
             )
         }
 
@@ -444,6 +405,7 @@ fun SessionScreen(
                     }M"
                 },
                 renderedFps = renderedFps,
+                connectTiming = connectionTiming,
                 videoSize = videoSize,
                 keyboardOpen = keyboardOpen,
                 onOpenDrawer = {
@@ -874,5 +836,3 @@ private fun AgentTakeoverBanner(
         )
     }
 }
-
-private const val REMOTE_CURSOR_SYNC_IDLE_MS = 450L

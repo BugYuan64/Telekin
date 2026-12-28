@@ -34,6 +34,11 @@ interface TouchActionListener {
     /** Called synchronously on cursor update for zero-recomposition `graphicsLayer` positioning. */
     fun onCursorMoved(position: NormalizedPoint)
 
+    /** Called when cursor is synchronized from remote host (not a local touch movement). */
+    fun onRemoteCursorMoved(position: NormalizedPoint) {
+        onCursorMoved(position)
+    }
+
     /** Dispatches normalized `(0..1, 0..1)` remote pointer movement. */
     fun onPointerMove(x: Float, y: Float)
 
@@ -198,7 +203,7 @@ class TouchController(
     fun syncCursorFromRemote(x: Float, y: Float) {
         if (!x.isFinite() || !y.isFinite()) return
         cursor = NormalizedPoint(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
-        listener.onCursorMoved(cursor)
+        listener.onRemoteCursorMoved(cursor)
     }
 
     fun resetViewportTransform() {

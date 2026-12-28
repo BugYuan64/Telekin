@@ -486,24 +486,174 @@ pub fn new_hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process:
 }
 
 
-/// 默认状态目录：`%APPDATA%\Telekin`（Windows）或 `~/.config/telekin`。
-pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("TELEKIN_STATE_DIR")
-        && !dir.trim().is_empty()
+/// 环境变量显式覆盖状态目录（测试、便携部署与运维使用）。
+pub const STATE_DIR_ENV: &str = "TELEKIN_STATE_DIR";
+
+/// 便携模式下与程序同目录的数据目录名称。
+pub const PORTABLE_DATA_DIR_NAME: &str = "TelekinData";
+
+/// 主机持久化文件名（迁移与清理共用，避免状态目录改名后遗留旧数据）。
+pub const HOST_IDENTITY_FILE: &str = "host-identity.json";
+pub const TRUSTED_CONTROLLERS_FILE: &str = "trusted-controllers.json";
+pub const HOST_SETTINGS_FILE: &str = "host-settings.json";
+const LEGACY_STATE_FILES: [&str; 3] = [
+    HOST_IDENTITY_FILE,
+    TRUSTED_CONTROLLERS_FILE,
+    HOST_SETTINGS_FILE,
+];
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// 探针检查目录可写：必要时创建目录并写入一个临时文件后立即删除。
+fn directory_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".telekin-write-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
     {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn resolve_state_dir_from(
+    exe_dir: Option<&Path>,
+    local_appdata: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        let portable = dir.join(PORTABLE_DATA_DIR_NAME);
+        if directory_is_writable(&portable) {
+            return portable;
+        }
+    }
+    if let Some(local) = local_appdata {
+        return local.join("Telekin").join("data");
+    }
+    if let Some(home) = home {
+        return home.join(".config").join("telekin");
+    }
+    PathBuf::from(PORTABLE_DATA_DIR_NAME)
+}
+
+/// 状态目录解析（Windows 便携优先）：
+/// 1. `TELEKIN_STATE_DIR` 显式覆盖；
+/// 2. 可执行文件同目录 `TelekinData\`（目录可写时，删除程序目录即删除绑定数据）；
+/// 3. `%LOCALAPPDATA%\Telekin\data`（Program Files 等只读目录的兜底）；
+/// 4. 非 Windows 保持 `~/.config/telekin`。
+pub fn state_dir() -> PathBuf {
+    if let Some(dir) = non_empty_env(STATE_DIR_ENV) {
         return PathBuf::from(dir);
     }
-    if let Ok(appdata) = std::env::var("APPDATA")
-        && !appdata.trim().is_empty()
+    #[cfg(windows)]
     {
-        return PathBuf::from(appdata).join("Telekin");
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        let local_appdata = non_empty_env("LOCALAPPDATA").map(PathBuf::from);
+        let home = non_empty_env("HOME").map(PathBuf::from);
+        return resolve_state_dir_from(
+            exe_dir.as_deref(),
+            local_appdata.as_deref(),
+            home.as_deref(),
+        );
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+    #[cfg(not(windows))]
     {
-        return PathBuf::from(home).join(".config").join("telekin");
+        if let Some(home) = non_empty_env("HOME") {
+            return PathBuf::from(home).join(".config").join("telekin");
+        }
+        PathBuf::from(".telekin")
     }
-    PathBuf::from(".telekin")
+}
+
+/// 旧版本固定使用的 `%APPDATA%\Telekin` 状态目录；仅 Windows 需要迁移清理。
+pub fn legacy_state_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        non_empty_env("APPDATA").map(|dir| PathBuf::from(dir).join("Telekin"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 把旧 `%APPDATA%\Telekin` 中的主机文件一次性迁移到当前状态目录。
+/// 仅迁移目标中尚不存在的文件；内容相同的旧文件会被清理，内容不同则保留旧文件避免覆盖。
+pub fn migrate_legacy_state() -> Result<usize, String> {
+    let Some(legacy) = legacy_state_dir() else {
+        return Ok(0);
+    };
+    let target = state_dir();
+    if legacy == target {
+        return Ok(0);
+    }
+    migrate_legacy_state_dirs(&legacy, &target)
+}
+
+fn migrate_legacy_state_dirs(legacy: &Path, target: &Path) -> Result<usize, String> {
+    if !legacy.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(target)
+        .map_err(|err| format!("创建状态目录 {} 失败: {err}", target.display()))?;
+    let mut migrated = 0usize;
+    for name in LEGACY_STATE_FILES {
+        let src = legacy.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = target.join(name);
+        if dst.exists() {
+            let identical = match (std::fs::read(&src), std::fs::read(&dst)) {
+                (Ok(old), Ok(new)) => old == new,
+                _ => false,
+            };
+            if identical {
+                let _ = std::fs::remove_file(&src);
+            }
+            continue;
+        }
+        let raw = std::fs::read(&src)
+            .map_err(|err| format!("读取旧状态文件 {} 失败: {err}", src.display()))?;
+        let tmp = target.join(format!("{name}.{}.migrate.tmp", std::process::id()));
+        std::fs::write(&tmp, &raw)
+            .map_err(|err| format!("写入迁移临时文件 {} 失败: {err}", tmp.display()))?;
+        std::fs::rename(&tmp, &dst)
+            .map_err(|err| format!("保存迁移文件 {} 失败: {err}", dst.display()))?;
+        let saved = std::fs::read(&dst)
+            .map_err(|err| format!("校验迁移文件 {} 失败: {err}", dst.display()))?;
+        if saved != raw {
+            return Err(format!("迁移文件校验不一致: {}", dst.display()));
+        }
+        let _ = std::fs::remove_file(&src);
+        migrated += 1;
+    }
+    // 只有在旧目录为空时才移除它，不触碰用户其他文件。
+    let _ = std::fs::remove_dir(legacy);
+    Ok(migrated)
 }
 
 /// 从命令行构建配对/被控配置（用于新前端与测试）。
@@ -721,5 +871,94 @@ audio_device_id = "{0.0.0.00000000}.{test-audio-endpoint}"
             Some(std::path::Path::new("custom-policy.json"))
         );
         assert_eq!(cfg.audio_device_id.as_deref(), Some("wasapi-endpoint-1"));
+    }
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "telekin-config-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn migrates_legacy_state_files_into_new_directory() {
+        let root = temp_test_dir("migrate");
+        let legacy = root.join("legacy");
+        let portable = root.join("portable");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(super::HOST_IDENTITY_FILE), b"identity").unwrap();
+        std::fs::write(legacy.join(super::TRUSTED_CONTROLLERS_FILE), b"trusted").unwrap();
+        std::fs::write(legacy.join(super::HOST_SETTINGS_FILE), b"settings").unwrap();
+        std::fs::write(legacy.join("unrelated.txt"), b"keep").unwrap();
+
+        let migrated = super::migrate_legacy_state_dirs(&legacy, &portable).unwrap();
+        assert_eq!(migrated, 3);
+        assert_eq!(
+            std::fs::read(portable.join(super::HOST_IDENTITY_FILE)).unwrap(),
+            b"identity"
+        );
+        assert_eq!(
+            std::fs::read(portable.join(super::TRUSTED_CONTROLLERS_FILE)).unwrap(),
+            b"trusted"
+        );
+        assert_eq!(
+            std::fs::read(portable.join(super::HOST_SETTINGS_FILE)).unwrap(),
+            b"settings"
+        );
+        assert!(!legacy.join(super::HOST_IDENTITY_FILE).exists());
+        // 旧目录仍有用户其他文件时不得删除目录或文件。
+        assert!(legacy.join("unrelated.txt").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn migration_never_overwrites_existing_target_and_cleans_identical_file() {
+        let root = temp_test_dir("migrate-existing");
+        let legacy = root.join("legacy");
+        let target = root.join("target");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(legacy.join(super::HOST_IDENTITY_FILE), b"old").unwrap();
+        std::fs::write(target.join(super::HOST_IDENTITY_FILE), b"new").unwrap();
+        std::fs::write(legacy.join(super::HOST_SETTINGS_FILE), b"same").unwrap();
+        std::fs::write(target.join(super::HOST_SETTINGS_FILE), b"same").unwrap();
+
+        let migrated = super::migrate_legacy_state_dirs(&legacy, &target).unwrap();
+        assert_eq!(migrated, 0);
+        assert_eq!(
+            std::fs::read(target.join(super::HOST_IDENTITY_FILE)).unwrap(),
+            b"new"
+        );
+        assert!(legacy.join(super::HOST_IDENTITY_FILE).exists());
+        assert!(!legacy.join(super::HOST_SETTINGS_FILE).exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_portable_directory_first_and_falls_back_to_local_appdata() {
+        let root = temp_test_dir("resolve");
+        let exe_dir = root.join("install");
+        let local_appdata = root.join("local");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let resolved = super::resolve_state_dir_from(
+            Some(&exe_dir),
+            Some(&local_appdata),
+            None,
+        );
+        assert_eq!(resolved, exe_dir.join(super::PORTABLE_DATA_DIR_NAME));
+
+        let fallback = super::resolve_state_dir_from(None, Some(&local_appdata), None);
+        assert_eq!(fallback, local_appdata.join("Telekin").join("data"));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

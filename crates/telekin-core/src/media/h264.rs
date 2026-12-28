@@ -29,8 +29,10 @@ pub const MAX_AU_NALUS: usize = 256;
 /// SPS / PPS 参数集 NALU 最大允许字节数（4 KiB）。
 pub const MAX_PARAMETER_SET_BYTES: usize = 4096;
 
-/// 默认陈旧非关键帧丢弃阈值（120 毫秒）。
-pub const STALE_NON_KEYFRAME_THRESHOLD: Duration = Duration::from_millis(120);
+/// 默认陈旧非关键帧丢弃阈值（350 毫秒）。
+/// 仅作为极端延迟保护；TURN/WAN 链路抖动下需要给非关键帧更宽裕的组装时间，
+/// 避免因单次到达延迟就丢弃参考帧并触发关键帧恢复风暴。
+pub const STALE_NON_KEYFRAME_THRESHOLD: Duration = Duration::from_millis(350);
 
 /// 解包单个 RTP 包产生的输出事件。
 #[derive(Debug, Default, Clone)]

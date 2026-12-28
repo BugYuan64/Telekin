@@ -868,7 +868,7 @@ impl ControllerPeer {
                                             }
                                             received_initial_keyframe = true;
                                         }
-                                        // 丢弃超过 120ms 才完成拼装的陈旧非关键帧，保留关键帧以保证恢复。
+                                        // 丢弃超过陈旧阈值才完成拼装的极端延迟非关键帧，保留关键帧以保证恢复。
                                         if !au.keyframe
                                             && au_started_at.is_some_and(|t| {
                                                 t.elapsed() > STALE_NON_KEYFRAME_THRESHOLD

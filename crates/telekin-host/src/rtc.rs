@@ -98,6 +98,27 @@ struct CachedCodecProbe {
 
 static CODEC_PROBE_CACHE: SyncMutex<Option<CachedCodecProbe>> = SyncMutex::new(None);
 
+/// 进程级记录最近一次在实际采集输入上失败后回退的编码器，避免每次新会话都重新等待
+/// 硬件编码器首帧超时（例如 AMF 在当前桌面分辨率/驱动下无法出帧时直接使用 libx264）。
+static RUNTIME_ENCODER_FALLBACK: SyncMutex<Option<ResolvedEncoder>> = SyncMutex::new(None);
+
+/// 首帧等待上限：硬件编码器在真实采集输入上迟迟不出帧时尽快回退，避免连接加载过久。
+const ENCODER_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn preferred_runtime_encoder(initial: ResolvedEncoder) -> ResolvedEncoder {
+    RUNTIME_ENCODER_FALLBACK
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or(initial)
+}
+
+fn remember_runtime_encoder_fallback(encoder: ResolvedEncoder) {
+    if let Ok(mut guard) = RUNTIME_ENCODER_FALLBACK.lock() {
+        *guard = Some(encoder);
+    }
+}
+
 fn cached_codec_probe(
     ffmpeg_path: &str,
     policy_path: Option<&std::path::Path>,
@@ -240,6 +261,45 @@ fn is_client_trusted(
         || config_trusted.iter().any(|entry| entry.trim() == trimmed)
 }
 
+/// 等待控制端首个 StreamConfig 到达（最多 500ms）：主机默认 30fps/4Mbps 通常与控制端
+/// 画质档位不同，如果先按默认参数启动编码器再应用配置，会导致一次不必要的编码器重建。
+async fn wait_for_initial_stream_config(
+    rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *rx.borrow() {
+        return true;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if *rx.borrow() {
+            return true;
+        }
+        if *shutdown_rx.borrow() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return true;
+                }
+            }
+            _ = tokio::time::sleep(remaining) => return true,
+        }
+    }
+}
+
 /// 在本机确认放行前挂起媒体与桌面同步管线，会话关闭时立即退出。
 async fn wait_for_consent(
     approved: &AtomicBool,
@@ -338,6 +398,10 @@ impl CaptureControl {
         self.force_capture_wake.store(false, Ordering::Relaxed);
     }
 
+    fn has_sent_idr(&self) -> bool {
+        self.keyframe_timing.lock().unwrap().last_idr_at.is_some()
+    }
+
     fn record_encoder_rebuild(&self) {
         let mut state = self.keyframe_timing.lock().unwrap();
         state.last_rebuild_at = Some(Instant::now());
@@ -380,7 +444,11 @@ impl CaptureControl {
                 .map(|started| now.saturating_duration_since(started)),
             force_initial,
         ) {
-            KeyframeRequestAction::IgnoreRecentIdr => (),
+            KeyframeRequestAction::IgnoreRecentIdr => {
+                // 即使最近 500ms 内刚发过 IDR，也可能发生在解码端尚未就绪之前；
+                // 轻量唤醒采集按目标帧率补帧，让下一个自然 GOP 边界尽快产出新 IDR。
+                self.force_capture_wake.store(true, Ordering::Relaxed);
+            }
             KeyframeRequestAction::WakeCaptureOnly => {
                 state.wake_started_at.get_or_insert(now);
                 self.force_capture_wake.store(true, Ordering::Relaxed);
@@ -1091,6 +1159,7 @@ impl HostRtcSession {
         gpu_policy: EvaluatedCodecPolicy,
         consent: SessionConsentOptions,
     ) -> Result<Self, String> {
+        let session_started_at = Instant::now();
         let mut media_engine = MediaEngine::default();
 
         let video_rtcp_feedback = vec![
@@ -1286,6 +1355,7 @@ impl HostRtcSession {
             monitors: Arc::new(monitors),
             generation: 0,
         });
+        let (initial_config_tx, initial_config_rx) = watch::channel(false);
 
         // 1. 监听 Trickle ICE 本地候选并经信令转发给控制端
         {
@@ -1312,6 +1382,7 @@ impl HostRtcSession {
         // 2. 暂时断线时释放人工输入；连接失败或关闭时结束推流并恢复显示设置。
         {
             let sid = session_id.clone();
+            let session_started_at_for_pc = session_started_at;
             let sd_tx = shutdown_tx.clone();
             let input_ref = Arc::clone(&input);
             let file_receiver_ref = Arc::clone(&file_receiver);
@@ -1332,6 +1403,11 @@ impl HostRtcSession {
                     info!(session_id = %sid, state = ?state, "WebRTC 连接状态变更");
                     match state {
                         RTCPeerConnectionState::Connected => {
+                            info!(
+                                session_id = %sid,
+                                elapsed_ms = session_started_at_for_pc.elapsed().as_millis() as u64,
+                                "WebRTC 会话媒体通道已连接"
+                            );
                             features.reconnect(&sd_tx);
                             let _ = media_ready_tx.send(true);
                             features.capture.request_keyframe(&cfg_tx, true);
@@ -1511,7 +1587,8 @@ impl HostRtcSession {
                             let Ok((packets, _)) = res else { break; };
                             for remb in packets.iter().filter_map(|p| p.as_any().downcast_ref::<ReceiverEstimatedMaximumBitrate>()) {
                                 let sample=(remb.bitrate/1000.0).round().clamp(300.0,MAX_STREAM_BITRATE_KBPS as f32) as u32;
-                                if tracker.observe(sample, &cfg_tx) {
+                                // 会话首帧/首个 IDR 尚未送出前不因 REMB 重建编码器，避免加载阶段抖动。
+                                if capture.has_sent_idr() && tracker.observe(sample, &cfg_tx) {
                                     capture.record_encoder_rebuild();
                                 }
                             }
@@ -1696,6 +1773,8 @@ impl HostRtcSession {
             let host_name_ref = config.display_name.clone();
             let takeover_signal = takeover_signal.clone();
             let cfg_tx = stream_cfg_tx.clone();
+            let initial_config_tx = initial_config_tx.clone();
+            let session_started_at = session_started_at;
             let features = Arc::clone(&features);
             let test_pattern = config.test_pattern;
             let dc_slot = Arc::clone(&control_dc_slot);
@@ -1711,13 +1790,18 @@ impl HostRtcSession {
                 let host_name_ref = host_name_ref.clone();
                 let takeover_signal = takeover_signal.clone();
                 let cfg_tx = cfg_tx.clone();
+                let initial_config_tx = initial_config_tx.clone();
                 let features = Arc::clone(&features);
                 let dc_slot = Arc::clone(&dc_slot);
                 let file_receiver_ref = Arc::clone(&file_receiver_ref);
                 let consent_approved_ref = Arc::clone(&consent_approved_ref);
 
                 Box::pin(async move {
-                    info!(channel = %label, "已接入控制端 DataChannel");
+                    info!(
+                        channel = %label,
+                        elapsed_ms = session_started_at.elapsed().as_millis() as u64,
+                        "已接入控制端 DataChannel"
+                    );
                     if label == MEDIA_CHANNEL_LABEL {
                         *features.media_dc_slot.lock().await = Some(Arc::clone(&dc));
                         // 仅二进制视频路由需要在媒体通道打开时检查首帧。
@@ -1926,6 +2010,7 @@ impl HostRtcSession {
                         let hub_for_msg = Arc::clone(&agent_hub_ref);
                         let client_name_for_msg = client_name_ref.clone();
                         let cfg_tx_for_msg = cfg_tx.clone();
+                        let initial_config_tx_for_msg = initial_config_tx.clone();
                         let features_for_msg = Arc::downgrade(&features);
                         let file_receiver_for_msg = Arc::clone(&file_receiver_ref);
                         let consent_approved_for_msg = Arc::clone(&consent_approved_ref);
@@ -1941,6 +2026,7 @@ impl HostRtcSession {
                             let client_name_for_msg = client_name_for_msg.clone();
                             let takeover_signal = takeover_signal.clone();
                             let cfg_tx_for_msg = cfg_tx_for_msg.clone();
+                            let initial_config_tx_for_msg = initial_config_tx_for_msg.clone();
                             let features_for_msg = features_for_msg.clone();
                             let file_receiver_for_msg = Arc::clone(&file_receiver_for_msg);
                             let consent_approved_for_msg = Arc::clone(&consent_approved_for_msg);
@@ -2304,6 +2390,14 @@ impl HostRtcSession {
                                             video_changed || audio_changed || fps_changed
                                         });
                                         drop(input);
+                                        let _ = initial_config_tx_for_msg.send(true);
+                                        info!(
+                                            elapsed_ms = session_started_at.elapsed().as_millis() as u64,
+                                            fps = next_fps,
+                                            bitrate_kbps = next_bitrate,
+                                            rebuilt = video_rebuilt,
+                                            "已应用控制端初始串流配置"
+                                        );
                                         if video_rebuilt {
                                             features.capture.record_encoder_rebuild();
                                         }
@@ -2472,6 +2566,7 @@ impl HostRtcSession {
             let consent_approved = Arc::clone(&consent_approved);
             let consent_notify = Arc::clone(&consent_notify);
             let media_ready_rx = media_ready_rx.clone();
+            let initial_config_rx = initial_config_rx.clone();
             tokio::spawn(async move {
                 run_video_pipeline(
                     cfg_clone,
@@ -2486,6 +2581,7 @@ impl HostRtcSession {
                     live_rx,
                     sd_rx,
                     media_ready_rx,
+                    initial_config_rx,
                     consent_approved,
                     consent_notify,
                 )
@@ -2921,6 +3017,12 @@ impl VideoRouting {
     }
 }
 
+/// 静止桌面最小保活帧率：目标帧率的 1/4，限制在 5~10 FPS。
+/// 避免画面静止时每 500ms 仅补 1 帧（2 FPS）造成帧率显示与关键帧恢复大幅抖动。
+fn static_keepalive_fps(target_fps: u32) -> u32 {
+    (target_fps / 4).clamp(5, 10)
+}
+
 /// 将采集器实际像素格式和后端名映射为控制端展示标签。
 fn capture_pixel_format_label(format: FramePixelFormat, backend: &str) -> &'static str {
     match format {
@@ -3056,6 +3158,7 @@ fn run_capture_thread(
             .clamp(5, MAX_STREAM_FPS);
         let embed = control.live_embed_cursor.load(Ordering::Relaxed);
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+        let idle_interval = Duration::from_secs_f64(1.0 / f64::from(static_keepalive_fps(fps)));
         let wait_ms = (interval.as_millis() as u32).clamp(4, 33);
         desktop_check = desktop_check.wrapping_add(1);
         if follow_input_desktop && desktop_check.is_multiple_of(30) {
@@ -3093,7 +3196,7 @@ fn run_capture_thread(
                 }
                 let need_repeat = warmup_frames > 0
                     || wake_burst_until.is_some()
-                    || last_frame_written_at.elapsed() >= Duration::from_millis(500);
+                    || last_frame_written_at.elapsed() >= idle_interval;
                 if !need_repeat {
                     if source.pixel_format() != *expected_fmt {
                         info!(
@@ -3184,6 +3287,7 @@ async fn run_video_pipeline(
     mut live_rx: watch::Receiver<LiveStreamState>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut media_ready_rx: watch::Receiver<bool>,
+    mut initial_config_rx: watch::Receiver<bool>,
     consent_approved: Arc<AtomicBool>,
     consent_notify: Arc<Notify>,
 ) {
@@ -3193,8 +3297,18 @@ async fn run_video_pipeline(
     if !wait_for_media_ready(&mut media_ready_rx, &mut shutdown_rx).await {
         return;
     }
+    if !wait_for_initial_stream_config(
+        &mut initial_config_rx,
+        Duration::from_millis(500),
+        &mut shutdown_rx,
+    )
+    .await
+    {
+        return;
+    }
     // 首次建连若硬件编码器长时间不出首帧，自动回退 libx264，避免控制端长期停在加载画面。
-    let mut active_encoder = resolved_encoder;
+    let mut active_encoder = preferred_runtime_encoder(resolved_encoder);
+    let pipeline_started_at = Instant::now();
     let start = Instant::now();
     let mut frame_id = 0u32;
     let (commands, receiver) = std::sync::mpsc::channel::<CaptureCommand>();
@@ -3307,6 +3421,7 @@ async fn run_video_pipeline(
                 } else if active_encoder != ResolvedEncoder::X264 {
                     warn!(error = %err, encoder = active_encoder.label(), "编码器启动失败，回退 libx264");
                     active_encoder = ResolvedEncoder::X264;
+                    remember_runtime_encoder_fallback(ResolvedEncoder::X264);
                     continue;
                 } else {
                     warn!(error = %err, "启动 H.264 编码子管线失败，1 秒后重试");
@@ -3344,8 +3459,9 @@ async fn run_video_pipeline(
         let mut raw_needs_keyframe = true;
         let mut preset_health = EncoderPresetHealthTracker::default();
         let mut saw_encoded_unit = false;
+        let mut logged_first_keyframe = false;
         let mut first_frame_timed_out = false;
-        let first_frame_deadline = tokio::time::sleep(Duration::from_secs(4));
+        let first_frame_deadline = tokio::time::sleep(ENCODER_FIRST_FRAME_TIMEOUT);
         tokio::pin!(first_frame_deadline);
 
         loop {
@@ -3425,6 +3541,15 @@ async fn run_video_pipeline(
                     if unit.is_keyframe && sent_keyframe {
                         debug!(transport = ?state.transport_mode, "已发送关键帧，记录 IDR 时间");
                         routing.features.capture.record_idr();
+                        if !logged_first_keyframe {
+                            logged_first_keyframe = true;
+                            info!(
+                                elapsed_ms = pipeline_started_at.elapsed().as_millis() as u64,
+                                encoder = active_encoder.label(),
+                                transport = ?state.transport_mode,
+                                "编码管线已发送首个关键帧"
+                            );
+                        }
                     }
                     enc_frames += 1;
                     let win_elapsed = enc_win_start.elapsed();
@@ -3479,9 +3604,11 @@ async fn run_video_pipeline(
             } else if active_encoder != ResolvedEncoder::X264 {
                 warn!(
                     encoder = active_encoder.label(),
-                    "编码器 4 秒内未输出首帧，自动回退 libx264"
+                    timeout_ms = ENCODER_FIRST_FRAME_TIMEOUT.as_millis() as u64,
+                    "编码器在首帧等待上限内未输出画面，自动回退 libx264（跨会话记忆）"
                 );
                 active_encoder = ResolvedEncoder::X264;
+                remember_runtime_encoder_fallback(ResolvedEncoder::X264);
             } else {
                 warn!("libx264 首帧超时，重建编码管线");
                 tokio::time::sleep(Duration::from_millis(250)).await;
@@ -3615,6 +3742,16 @@ pub(crate) fn select_monitor(monitors: &[MonitorInfo], index: u32) -> MonitorInf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_keepalive_fps_stays_inside_5_to_10_band() {
+        assert_eq!(static_keepalive_fps(5), 5);
+        assert_eq!(static_keepalive_fps(15), 5);
+        assert_eq!(static_keepalive_fps(20), 5);
+        assert_eq!(static_keepalive_fps(30), 7);
+        assert_eq!(static_keepalive_fps(60), 10);
+        assert_eq!(static_keepalive_fps(120), 10);
+    }
 
     #[test]
     fn pointer_coalesces_moves_and_wheel() {

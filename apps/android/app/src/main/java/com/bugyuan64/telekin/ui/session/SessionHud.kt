@@ -49,6 +49,7 @@ fun SessionHud(
     stats: FfiSessionStats?,
     qualitySummary: String = "",
     renderedFps: Int,
+    connectTiming: String? = null,
     videoSize: Pair<Int, Int>,
     keyboardOpen: Boolean,
     onOpenDrawer: () -> Unit,
@@ -244,7 +245,9 @@ fun SessionHud(
                 DiagRow("主机", hostName)
                 DiagRow("分辨率", "${videoSize.first}×${videoSize.second}")
                 DiagRow("渲染帧率", "${effectiveFps} FPS")
+                DiagRow("目标/流参数", qualitySummary.ifBlank { "--" })
                 DiagRow("主机采集/编码", "${stats?.captureFps?.toInt() ?: 0} / ${stats?.encodeFps?.toInt() ?: 0} FPS")
+                DiagRow("连接阶段", connectTiming ?: "--")
                 DiagRow("码率", "${stats?.bitrateKbps?.toInt() ?: 0} kbps")
                 DiagRow("编码器", stats?.encoder?.ifBlank { "--" } ?: "--")
                 DiagRow("ICE 路径", iceBadge.ifBlank { "unknown" })
