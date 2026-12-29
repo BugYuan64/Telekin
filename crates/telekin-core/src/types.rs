@@ -348,6 +348,9 @@ pub trait CoreListener: Send + Sync + 'static {
 
     fn on_feature_state(&self, _state: HostFeatureState) {}
 
+    /// 被控端功能操作执行结果回执（如内置 Agent 启动失败、隐私屏或游戏手柄开关失败等）。
+    fn on_feature_action_result(&self, _ok: bool, _feature: String, _message: String) {}
+
     fn on_file_transfer(&self, _transfer: FileTransferSnapshot) {}
 
     fn on_host_info(&self, _host: HostSummary) {}

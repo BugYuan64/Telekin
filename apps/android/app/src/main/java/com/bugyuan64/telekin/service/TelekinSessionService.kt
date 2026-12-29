@@ -49,6 +49,8 @@ class TelekinSessionService : LifecycleService() {
 
     private var networkCallbackRegistered = false
     private val initialNetworkSeen = AtomicBoolean(false)
+    @Volatile
+    private var baselineNetwork: Network? = null
     private val disconnectInProgress = AtomicBoolean(false)
     @Volatile
     private var isForeground = false
@@ -67,18 +69,34 @@ class TelekinSessionService : LifecycleService() {
     }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            initialNetworkSeen.set(true)
-            scheduleTrailingNetworkChange()
-        }
-
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                initialNetworkSeen.set(true)
+            // 注册默认网络回调时系统会立即对已存在网络回调一次 onAvailable，这不是网络切换。
+            if (!initialNetworkSeen.getAndSet(true) && baselineNetwork == null) {
+                baselineNetwork = network
+                return
+            }
+            if (baselineNetwork != network) {
+                baselineNetwork = network
                 scheduleTrailingNetworkChange()
             }
         }
 
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            // 仅在已验证网络发生切换（不同 Network 句柄）或从丢失恢复时触发，避免重复 validated 回调触发 ICE Restart。
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                val prev = baselineNetwork
+                if (prev != network) {
+                    baselineNetwork = network
+                    if (initialNetworkSeen.getAndSet(true)) {
+                        scheduleTrailingNetworkChange()
+                    }
+                }
+            }
+        }
+
         override fun onLost(network: Network) {
+            if (baselineNetwork == network) {
+                baselineNetwork = null
+            }
             if (initialNetworkSeen.get()) {
                 scheduleTrailingNetworkChange()
             }
@@ -494,6 +512,8 @@ class TelekinSessionService : LifecycleService() {
     private fun unregisterNetworkObserver() {
         if (!networkCallbackRegistered) return
         networkCallbackRegistered = false
+        baselineNetwork = null
+        initialNetworkSeen.set(false)
         mainHandler.removeCallbacks(networkChangeRunnable)
         try {
             connectivityManager?.unregisterNetworkCallback(networkCallback)

@@ -10,7 +10,8 @@ use telekin_protocol::{
     AgentAction, AgentActionOutcome, AgentActionRequest, AgentActionStatus, AgentErrorCode,
     AgentReportSnapshot, AgentStepRecord, AgentTaskReport, AgentTaskStatus, ControlOwnershipMode,
     ControlOwnershipState, HybridObservation, HybridObserveOptions, MAX_AGENT_REPORT_STEPS,
-    MAX_BUILTIN_AGENT_STEPS, MonitorInfo, ObservationChannelHint, action_is_element_targeted,
+    MAX_BUILTIN_AGENT_STEPS, MonitorInfo, ObservationChannelHint, action_channel_hint,
+    action_labels, action_status_label,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -204,6 +205,46 @@ impl AgentControlHub {
         }
     }
 
+    /// 判断当前是否正由 Agent（内置或外部）持有控制权。
+    pub async fn is_agent_owned(&self) -> bool {
+        self.controller.lock().await.ownership_state().mode.is_agent()
+    }
+
+    /// 人类在 Agent 控制期间主动点击/触摸/按键时自动接管：
+    /// 复用 `request_human_takeover` 完整释放租约、取消内置任务令牌并归档报告，避免卡 `Running`。
+    pub async fn interrupt_for_human_input(&self) -> ControlOwnershipState {
+        self.request_human_takeover(Some("human_input".into())).await
+    }
+
+    /// 远控会话断开时停止正在运行的内置 Agent 并释放租约（归档为 `Cancelled`）。
+    ///
+    /// 外部 MCP 租约由其自身 IPC 连接生命周期管理；此处只清理本机内置 Agent，防止手机划掉后台后
+    /// Windows 上仍在无人监督地继续点击桌面。
+    pub async fn stop_builtin_for_session_close(&self) -> bool {
+        self.interrupt_builtin_token();
+        let mut controller = self.controller.lock().await;
+        if controller.ownership_state().mode != ControlOwnershipMode::BuiltinAgent {
+            return false;
+        }
+        let lease_token = controller.active_lease_token_for_mode(ControlOwnershipMode::BuiltinAgent);
+        let mut released_ownership = None;
+        if let Some(token) = lease_token
+            && let Ok(ownership) = controller.release_control(&token)
+        {
+            released_ownership = Some(ownership);
+        }
+        let ownership = released_ownership.unwrap_or_else(|| controller.ownership_state());
+        drop(controller);
+        let mut reports = self.reports.lock().unwrap();
+        let report = reports.finish_task(
+            AgentTaskStatus::Cancelled,
+            Some("远控会话已断开，内置 Agent 已自动停止".into()),
+            None,
+        );
+        self.publish_ownership(&ownership, report.as_ref());
+        report.is_some()
+    }
+
     pub async fn request_human_takeover(&self, actor: Option<String>) -> ControlOwnershipState {
         self.takeover_signal.request();
         self.interrupt_builtin_token();
@@ -326,7 +367,7 @@ impl AgentControlHub {
             let labels = action_labels(&request.action);
             let channel = outcome
                 .channel_used
-                .unwrap_or_else(|| action_channel(&request.action));
+                .unwrap_or_else(|| action_channel_hint(&request.action));
             (controller, outcome, can_report, labels, channel)
         })
         .await;
@@ -543,6 +584,17 @@ impl AgentControlHub {
             return true;
         }
         false
+    }
+
+    /// 同步取消正在运行的内置 Agent 取消令牌（供 `Drop` 等非异步上下文调用）。
+    pub fn cancel_running_builtin_sync(&self) {
+        self.cancel_token_only();
+    }
+
+    fn cancel_token_only(&self) {
+        if let Some((_, token)) = self.builtin_cancel.lock().unwrap().as_ref() {
+            token.cancel();
+        }
     }
 
     fn interrupt_builtin_token(&self) {
@@ -762,57 +814,6 @@ fn task_status_label(status: AgentTaskStatus) -> &'static str {
     }
 }
 
-fn action_status_label(status: AgentActionStatus) -> &'static str {
-    match status {
-        AgentActionStatus::Observed => "observed",
-        AgentActionStatus::Injected => "injected",
-        AgentActionStatus::DryRun => "dry_run",
-        AgentActionStatus::Rejected => "rejected",
-        AgentActionStatus::Interrupted => "interrupted",
-        AgentActionStatus::PartiallyInjected => "partially_injected",
-    }
-}
-
-fn action_channel(action: &AgentAction) -> ObservationChannelHint {
-    if action_is_element_targeted(action) {
-        ObservationChannelHint::UiTree
-    } else if matches!(
-        action,
-        AgentAction::ScreenshotObserve { .. }
-            | AgentAction::Move { .. }
-            | AgentAction::Click { .. }
-            | AgentAction::DoubleClick { .. }
-            | AgentAction::Drag { .. }
-            | AgentAction::Scroll { .. }
-    ) {
-        ObservationChannelHint::Vision
-    } else {
-        ObservationChannelHint::Hybrid
-    }
-}
-
-fn action_labels(action: &AgentAction) -> (&'static str, &'static str) {
-    match action {
-        AgentAction::ScreenshotObserve { .. } => ("screenshot_observe", "采集截图"),
-        AgentAction::ObserveHybrid { .. } => ("observe_hybrid", "采集混合观测"),
-        AgentAction::ClickElement { .. } => ("click_element", "点击控件"),
-        AgentAction::InvokeElement { .. } => ("invoke_element", "触发控件"),
-        AgentAction::SetElementValue { .. } => ("set_element_value", "填写控件"),
-        AgentAction::Move { .. } => ("move", "移动光标"),
-        AgentAction::Click { .. } => ("click", "单击"),
-        AgentAction::DoubleClick { .. } => ("double_click", "双击"),
-        AgentAction::Drag { .. } => ("drag", "拖拽"),
-        AgentAction::Scroll { .. } => ("scroll", "滚动"),
-        AgentAction::TypeText { .. } => ("type_text", "输入文本"),
-        AgentAction::KeyPress { .. } => ("key_press", "按键"),
-        AgentAction::Shortcut { .. } => ("shortcut", "执行组合键"),
-        AgentAction::SyncLockKeys { .. } => ("sync_lock_keys", "同步锁定键"),
-        AgentAction::ClipboardRead => ("clipboard_read", "读取剪贴板"),
-        AgentAction::ClipboardWrite { .. } => ("clipboard_write", "写入剪贴板"),
-        AgentAction::ReleaseAll => ("release_all", "释放键鼠"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +919,8 @@ mod tests {
                 .await
                 .is_err()
         );
+        // 接管保留 external_agent_allowed=true，但 agent_paused=true 暂时阻止外部自动重抢。
+        assert!(human.external_agent_allowed);
         assert!(
             hub.acquire_external_control("MCP".into(), "检查报表".into(), None)
                 .await

@@ -220,13 +220,12 @@ pub enum EncoderQualityLevel {
     Quality,
 }
 
-/// 将协议 `QualityTier` 映射为编码器质量分级（旧客户端省略 `quality_tier` 时维持 `Speed` 不变）。
-pub const fn encoder_quality_level_for_tier(tier: Option<QualityTier>) -> EncoderQualityLevel {
-    match tier {
-        None | Some(QualityTier::Smooth | QualityTier::Hd) => EncoderQualityLevel::Speed,
-        Some(QualityTier::Qhd) => EncoderQualityLevel::Balanced,
-        Some(QualityTier::Native) => EncoderQualityLevel::Quality,
-    }
+/// 将协议 `QualityTier` 映射为编码器质量分级。
+///
+/// 远控交互场景所有档位默认统一使用 `Speed`：画质清晰度由原生分辨率和码率保障，
+/// 避免 `Balanced`/`Quality` preset 在大屏分辨率（如 2560×1600）下吞吐不足反而压垮帧率。
+pub const fn encoder_quality_level_for_tier(_tier: Option<QualityTier>) -> EncoderQualityLevel {
+    EncoderQualityLevel::Speed
 }
 
 /// 为探测与实际编码设置相同的后端参数，根据帧率和码率配置 GOP 与低延迟选项（默认速度优先）。
@@ -241,10 +240,12 @@ pub fn h264_encoder_args_for_quality(
     bitrate_kbps: u32,
     quality: EncoderQualityLevel,
 ) -> Vec<String> {
-    let gop = fps.clamp(15, 60).to_string();
+    // GOP 上限设为半秒目标帧数（15–30 帧）：既保证静态低帧率补帧（5–10fps）下也能在 1–3s 内自然出 IDR，
+    // 又配合 200ms 快速重建兜底，避免 60 帧 GOP 在慢速喂帧下拖到 6 秒才来一个关键帧。
+    let gop = (fps.clamp(15, 60) / 2).max(15).to_string();
     let bitrate = format!("{bitrate_kbps}k");
-    let maxrate = format!("{}k", (bitrate_kbps as f32 * 1.25) as u32);
-    let bufsize = format!("{}k", (bitrate_kbps / 2).max(300));
+    let maxrate = format!("{}k", (bitrate_kbps as f32 * 1.2) as u32);
+    let bufsize = format!("{}k", (bitrate_kbps / 4).max(300));
 
     match enc {
         ResolvedEncoder::Amf => {
@@ -571,7 +572,9 @@ impl H264EncoderPipe {
         };
         let reader_stop = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&reader_stop);
-        let (tx, rx) = mpsc::channel(2);
+        // 输出缓冲从 2 扩大到 8，吸收编码微突发抖动，减少非关键帧队列满丢弃；
+        // 原始帧采集侧已由容量 1 最新帧槽做背压丢帧（不会破坏参考链）。
+        let (tx, rx) = mpsc::channel(8);
         let reader_handle = thread::spawn(move || {
             let mut read_buf = vec![0u8; 256 * 1024];
             while !stop.load(Ordering::Relaxed) {
@@ -1120,7 +1123,7 @@ pub fn build_profile_ffmpeg_args_with_quality(
         }
     };
     let bitrate = format!("{bitrate_kbps}k");
-    let gop = fps.clamp(15, 60).to_string();
+    let gop = (fps.clamp(15, 60) / 2).max(15).to_string();
     let mut args = [
         "-c:v",
         name,
@@ -2112,8 +2115,8 @@ mod tests {
     }
 
     #[test]
-    fn h264_and_profile_gop_clamped_to_15_60_for_one_second_idr_recovery() {
-        for (fps, expected_gop) in [(120, "60"), (60, "60"), (30, "30"), (20, "20"), (10, "15")] {
+    fn h264_and_profile_gop_clamped_to_half_second_15_to_30_frames() {
+        for (fps, expected_gop) in [(120, "30"), (60, "30"), (30, "15"), (20, "15"), (10, "15")] {
             for enc in [
                 ResolvedEncoder::Amf,
                 ResolvedEncoder::Nvenc,
@@ -2154,11 +2157,11 @@ mod tests {
         );
         assert_eq!(
             encoder_quality_level_for_tier(Some(QualityTier::Qhd)),
-            EncoderQualityLevel::Balanced
+            EncoderQualityLevel::Speed
         );
         assert_eq!(
             encoder_quality_level_for_tier(Some(QualityTier::Native)),
-            EncoderQualityLevel::Quality
+            EncoderQualityLevel::Speed
         );
 
         // NVENC: p1/baseline -> p2/main -> p3/high, always -tune ull -zerolatency 1 -bf 0

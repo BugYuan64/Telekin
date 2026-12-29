@@ -46,6 +46,10 @@ struct ActiveSession {
     peer: Arc<ControllerPeer>,
     signaling_tx: mpsc::Sender<SignalingMessage>,
     shutdown_tx: watch::Sender<bool>,
+    /// 会话建立时刻（用于忽略启动初期的伪网络变化回调）。
+    created_at: std::time::Instant,
+    /// 上一次发起 ICE Restart 的时刻（用于抑制连续网络回调造成的反复 ICE 重启）。
+    last_ice_restart_at: Option<std::time::Instant>,
 }
 
 struct ClientInner {
@@ -388,14 +392,27 @@ impl TelekinCoreClient {
     pub fn notify_network_changed(&self) -> CoreResult<()> {
         let inner = Arc::clone(&self.inner);
         self.runtime.block_on(async move {
+            let now = std::time::Instant::now();
             let session = {
-                let guard = inner.session.lock().await;
-                match guard.as_ref() {
-                    Some(session) => Some((
-                        session.session_id.clone(),
-                        Arc::clone(&session.peer),
-                        session.signaling_tx.clone(),
-                    )),
+                let mut guard = inner.session.lock().await;
+                match guard.as_mut() {
+                    Some(session) => {
+                        // 会话刚建立 5s 内不响应初始网络注册回调；两次 ICE Restart 至少间隔 8s。
+                        if now.saturating_duration_since(session.created_at) < Duration::from_secs(5)
+                            || session
+                                .last_ice_restart_at
+                                .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(8))
+                        {
+                            debug!("忽略过于频繁或启动初期的 ICE Restart 请求");
+                            return Ok(());
+                        }
+                        session.last_ice_restart_at = Some(now);
+                        Some((
+                            session.session_id.clone(),
+                            Arc::clone(&session.peer),
+                            session.signaling_tx.clone(),
+                        ))
+                    }
                     None => None,
                 }
             };
@@ -1167,6 +1184,8 @@ async fn run_connect_handshake(
             peer: Arc::clone(&peer),
             signaling_tx: out_tx.clone(),
             shutdown_tx: shutdown_tx.clone(),
+            created_at: std::time::Instant::now(),
+            last_ice_restart_at: None,
         });
     }
     *inner

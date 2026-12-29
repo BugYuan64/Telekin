@@ -77,8 +77,8 @@ android {
         applicationId = "com.bugyuan64.telekin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1215
-        versionName = "0.12.15"
+        versionCode = 1216
+        versionName = "0.12.16"
 
         buildConfigField("String", "DEFAULT_SIGNALING_WS_URL", "\"$telekinDefaultSignalingUrl\"")
 

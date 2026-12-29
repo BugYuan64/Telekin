@@ -29,9 +29,10 @@ pub use agent::{
     DEFAULT_BUILTIN_AGENT_MAX_STEPS, EncodedObservationImage, HybridObservation,
     HybridObserveOptions, MAX_AGENT_DRAG_DURATION_MS, MAX_AGENT_ELEMENT_ID_LEN,
     MAX_AGENT_REPORT_STEPS, MAX_AGENT_REQUEST_ID_LEN, MAX_AGENT_SHORTCUT_KEYS,
-    MAX_AGENT_TEXT_UTF16_UNITS, MAX_BUILTIN_AGENT_STEPS, ObservationChannelHint,
+    MAX_AGENT_TEXT_UTF16_UNITS, MAX_AGENT_WAIT_DURATION_MS, MAX_BUILTIN_AGENT_STEPS, ObservationChannelHint,
     ObservationCoordSpace, ObservationImageFormat, ObservationSnapshotMeta, ObserveMode,
-    UiElementNode, UiElementRect, UiTreeSnapshot, UiTreeStatus, action_is_element_targeted,
+    UiElementNode, UiElementRect, UiTreeSnapshot, UiTreeStatus, action_channel_hint,
+    action_is_element_targeted, action_labels, action_status_label,
     action_requires_observation, map_observation_point_to_native, recommend_observation_channel,
     validate_agent_request, validate_builtin_task_request, validate_point_in_bounds,
 };

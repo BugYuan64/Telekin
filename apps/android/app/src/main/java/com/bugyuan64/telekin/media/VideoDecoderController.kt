@@ -637,6 +637,12 @@ class VideoDecoderController(
         workerHandler.obtainMessage(MSG_FORCE_RECOVER).sendToTarget()
     }
 
+    /** 画质档位/分辨率上限变化时恢复尝试硬解（清除软解与低延迟关闭回退标记）。 */
+    fun onStreamProfileChanged() {
+        if (released.get()) return
+        workerHandler.obtainMessage(MSG_PROFILE_CHANGED).sendToTarget()
+    }
+
     fun release() {
         if (!released.compareAndSet(false, true)) return
         surfaceCoordinator.onRelease()
@@ -737,6 +743,20 @@ class VideoDecoderController(
                 }
             }
 
+            MSG_PROFILE_CHANGED -> {
+                if (preferSoftwareCodec || disableLowLatencyHints) {
+                    Log.i(TAG, "Stream profile changed; retrying hardware decoder with default low-latency hints")
+                    preferSoftwareCodec = false
+                    disableLowLatencyHints = false
+                    stallReported = false
+                    stopAndReleaseCodec()
+                    recoveryTracker.markWaitingForKeyframe()
+                    reconfigureIfReady(forceReconfigure = true)
+                    lastKeyframeRequestAtMs = 0L
+                    requestKeyframeThrottled()
+                }
+            }
+
             MSG_FORCE_RECOVER -> {
                 Log.i(
                     TAG,
@@ -745,7 +765,7 @@ class VideoDecoderController(
                 stopAndReleaseCodec()
                 recoveryTracker.markWaitingForKeyframe()
                 stallReported = false
-                disableLowLatencyHints = false
+                // 保留 stall 检测设置的 disableLowLatencyHints，避免看门狗覆盖 stall 恢复策略。
                 reconfigureIfReady(forceReconfigure = true)
                 // 即使参数集仍不完整，也必须继续请求关键帧，不能只等下一次 GOP。
                 lastKeyframeRequestAtMs = 0L
@@ -1048,10 +1068,22 @@ class VideoDecoderController(
         }
 
         try {
-            val inputIndex = activeCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+            var inputIndex = activeCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
             if (inputIndex < 0) {
-                // Codec input buffers momentarily saturated: preserve keyframes at the head,
-                // and for dropped P-frames lock onto waitingForKeyframe to prevent corruption.
+                // 输入缓冲被占满通常是已解码输出未及时 release：在短预算内主动排空输出并重试，
+                // 避免仅 2ms 拿不到输入缓冲就丢弃 P 帧并锁死等关键帧。
+                val retryDeadline = SystemClock.elapsedRealtime() + INPUT_SATURATION_RETRY_BUDGET_MS
+                while (inputIndex < 0 && SystemClock.elapsedRealtime() < retryDeadline) {
+                    drainOutputBuffers()
+                    inputIndex = activeCodec.dequeueInputBuffer(INPUT_DEQUEUE_TIMEOUT_US)
+                }
+            }
+            if (inputIndex < 0) {
+                Log.w(
+                    TAG,
+                    "Input buffer still saturated after ${INPUT_SATURATION_RETRY_BUDGET_MS}ms; " +
+                        "requeue keyframe or resync P-frame (isKeyframe=${au.isKeyframe})",
+                )
                 if (au.isKeyframe) {
                     auQueue.requeueFront(au)
                 } else if (recoveryTracker.onInputBufferUnavailable(au)) {
@@ -1573,8 +1605,10 @@ class VideoDecoderController(
         private const val MSG_RESET = 8
         private const val MSG_DEFER_DETACH = 9
         private const val MSG_FINALIZE_DEFERRED_DETACH = 10
+        private const val MSG_PROFILE_CHANGED = 11
 
         private const val INPUT_DEQUEUE_TIMEOUT_US = 2_000L
+        private const val INPUT_SATURATION_RETRY_BUDGET_MS = 24L
         private const val MAX_OUTPUT_DRAIN_PER_TICK = 8
         private const val SHORT_DRAIN_DELAY_MS = 4L
         private const val SHORT_DRAIN_RETRY_DELAY_MS = 12L

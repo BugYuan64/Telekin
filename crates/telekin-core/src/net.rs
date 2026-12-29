@@ -17,4 +17,10 @@ pub fn configure_ice_setting_engine(engine: &mut SettingEngine) {
     #[cfg(not(target_os = "windows"))]
     engine.set_interface_filter(Box::new(|name: &str| is_usable_interface(name)));
     engine.set_ip_filter(Box::new(is_usable_ip));
+    // 缩短候选进入连通性检查的默认等待：默认 TURN relay 需干等 2000ms、srflx 500ms，
+    // 在跨网中继兜底场景会把首连推迟数秒；放宽到 150-200ms 让可用候选立即参与检查。
+    engine.set_host_acceptance_min_wait(Some(std::time::Duration::from_millis(0)));
+    engine.set_srflx_acceptance_min_wait(Some(std::time::Duration::from_millis(150)));
+    engine.set_prflx_acceptance_min_wait(Some(std::time::Duration::from_millis(200)));
+    engine.set_relay_acceptance_min_wait(Some(std::time::Duration::from_millis(200)));
 }

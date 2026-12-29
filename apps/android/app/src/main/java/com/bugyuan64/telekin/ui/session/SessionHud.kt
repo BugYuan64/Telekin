@@ -77,7 +77,7 @@ fun SessionHud(
     }
 
     val rttMs = stats?.rttMs?.toInt()
-    val effectiveFps = if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)
+    val effectiveFps = renderedFps
     val iceBadge = formatIcePathLabel(stats?.icePath)
     val healthColor = when {
         sessionState != FfiSessionState.CONNECTED -> tokens.statusWarn
@@ -245,10 +245,11 @@ fun SessionHud(
                 DiagRow("主机", hostName)
                 DiagRow("分辨率", "${videoSize.first}×${videoSize.second}")
                 DiagRow("渲染帧率", "${effectiveFps} FPS")
+                DiagRow("接收帧率", "${stats?.videoFps?.toInt() ?: 0} FPS")
                 DiagRow("目标/流参数", qualitySummary.ifBlank { "--" })
                 DiagRow("主机采集/编码", "${stats?.captureFps?.toInt() ?: 0} / ${stats?.encodeFps?.toInt() ?: 0} FPS")
                 DiagRow("连接阶段", connectTiming ?: "--")
-                DiagRow("码率", "${stats?.bitrateKbps?.toInt() ?: 0} kbps")
+                DiagRow("实测码率", "${stats?.bitrateKbps?.toInt() ?: 0} kbps")
                 DiagRow("编码器", stats?.encoder?.ifBlank { "--" } ?: "--")
                 DiagRow("ICE 路径", iceBadge.ifBlank { "unknown" })
                 DiagRow("丢包", "${stats?.packetsLost ?: 0}")

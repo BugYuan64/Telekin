@@ -18,6 +18,8 @@ pub const MAX_AGENT_TEXT_UTF16_UNITS: usize = 4096;
 pub const MAX_AGENT_SHORTCUT_KEYS: usize = 8;
 /// 单次 Agent 拖拽允许的最大持续时间（毫秒）。
 pub const MAX_AGENT_DRAG_DURATION_MS: u32 = 2000;
+/// 单次 Agent 主动等待（Wait）允许的最大持续时间（毫秒）。
+pub const MAX_AGENT_WAIT_DURATION_MS: u32 = 2000;
 /// `request_id` 最大字节长度。
 pub const MAX_AGENT_REQUEST_ID_LEN: usize = 128;
 /// `element_id` 最大字节长度。
@@ -112,7 +114,8 @@ pub enum ObservationCoordSpace {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ObserveMode {
-    /// 智能二合一：先探测控件树，树健康时可同时附带压缩图或由调用方按需使用，树稀疏/超时时强制附带压缩截图。
+    /// 智能二合一默认模式：采集精简控件树并附带标注压缩图供模型视觉交叉校验；
+    /// 控件树稀疏或超时时自动把推荐通道切为 `Vision`（纯视觉像素定位）。
     #[default]
     Auto,
     /// 强制同时采集压缩截图与精简控件树（图+树打包）。
@@ -431,6 +434,8 @@ pub enum AgentAction {
     ClipboardWrite { text: String },
     /// 强制释放当前所有按住的键鼠状态。
     ReleaseAll,
+    /// 主动等待界面加载（0..=`MAX_AGENT_WAIT_DURATION_MS` 毫秒），不注入键鼠事件。
+    Wait { duration_ms: u32 },
 }
 
 /// 携带幂等请求 ID、期望控制权纪元与观测引用的 Agent 动作请求。
@@ -607,6 +612,61 @@ pub fn action_is_element_targeted(action: &AgentAction) -> bool {
     )
 }
 
+/// 返回动作的机器可读类型标识与中文摘要（内置 Agent、外部 Hub、审计共用的单一事实来源）。
+pub fn action_labels(action: &AgentAction) -> (&'static str, &'static str) {
+    match action {
+        AgentAction::ScreenshotObserve { .. } => ("screenshot_observe", "采集截图"),
+        AgentAction::ObserveHybrid { .. } => ("observe_hybrid", "采集混合观测"),
+        AgentAction::ClickElement { .. } => ("click_element", "点击控件"),
+        AgentAction::InvokeElement { .. } => ("invoke_element", "触发控件"),
+        AgentAction::SetElementValue { .. } => ("set_element_value", "填写控件"),
+        AgentAction::Move { .. } => ("move", "移动光标"),
+        AgentAction::Click { .. } => ("click", "单击"),
+        AgentAction::DoubleClick { .. } => ("double_click", "双击"),
+        AgentAction::Drag { .. } => ("drag", "拖拽"),
+        AgentAction::Scroll { .. } => ("scroll", "滚动"),
+        AgentAction::TypeText { .. } => ("type_text", "输入文本"),
+        AgentAction::KeyPress { .. } => ("key_press", "按键"),
+        AgentAction::Shortcut { .. } => ("shortcut", "执行组合键"),
+        AgentAction::SyncLockKeys { .. } => ("sync_lock_keys", "同步锁定键"),
+        AgentAction::ClipboardRead => ("clipboard_read", "读取剪贴板"),
+        AgentAction::ClipboardWrite { .. } => ("clipboard_write", "写入剪贴板"),
+        AgentAction::ReleaseAll => ("release_all", "释放键鼠"),
+        AgentAction::Wait { .. } => ("wait", "等待界面"),
+    }
+}
+
+/// 返回动作默认采用的观测通道提示（`ObserveHybrid` 执行时由实际观测推荐通道覆盖）。
+pub fn action_channel_hint(action: &AgentAction) -> ObservationChannelHint {
+    if action_is_element_targeted(action) {
+        ObservationChannelHint::UiTree
+    } else if matches!(
+        action,
+        AgentAction::ScreenshotObserve { .. }
+            | AgentAction::Move { .. }
+            | AgentAction::Click { .. }
+            | AgentAction::DoubleClick { .. }
+            | AgentAction::Drag { .. }
+            | AgentAction::Scroll { .. }
+    ) {
+        ObservationChannelHint::Vision
+    } else {
+        ObservationChannelHint::Hybrid
+    }
+}
+
+/// 返回动作回执状态的字符串标识（报告步骤与审计日志共用）。
+pub fn action_status_label(status: AgentActionStatus) -> &'static str {
+    match status {
+        AgentActionStatus::Observed => "observed",
+        AgentActionStatus::Injected => "injected",
+        AgentActionStatus::DryRun => "dry_run",
+        AgentActionStatus::Rejected => "rejected",
+        AgentActionStatus::Interrupted => "interrupted",
+        AgentActionStatus::PartiallyInjected => "partially_injected",
+    }
+}
+
 /// 校验像素点是否严格位于 `[0, width) × [0, height)` 内，拒绝越界坐标而不是静默改写为边缘点击。
 pub fn validate_point_in_bounds(
     point: AgentPoint,
@@ -763,6 +823,14 @@ pub fn validate_agent_request(req: &AgentActionRequest) -> Result<(), (AgentErro
                 return Err((
                     AgentErrorCode::InvalidAction,
                     format!("拖拽时长超出上限 {MAX_AGENT_DRAG_DURATION_MS} ms"),
+                ));
+            }
+        }
+        AgentAction::Wait { duration_ms } => {
+            if *duration_ms > MAX_AGENT_WAIT_DURATION_MS {
+                return Err((
+                    AgentErrorCode::InvalidAction,
+                    format!("等待时长超出上限 {MAX_AGENT_WAIT_DURATION_MS} ms"),
                 ));
             }
         }

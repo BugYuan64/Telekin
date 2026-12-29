@@ -898,6 +898,7 @@ pub trait TelekinListener: Send + Sync {
     fn on_cursor_asset(&self, asset: FfiCursorAsset);
     fn on_clipboard(&self, payload: FfiClipboardPayload);
     fn on_feature_state(&self, state: FfiHostFeatureState);
+    fn on_feature_action_result(&self, ok: bool, feature: String, message: String);
     fn on_file_transfer(&self, snapshot: FfiFileTransferSnapshot);
     fn on_control_ownership(&self, state: FfiControlOwnershipState);
     fn on_agent_task_update(&self, report: FfiAgentTaskReport);
@@ -956,6 +957,12 @@ impl CoreListener for FfiListenerAdapter {
     fn on_feature_state(&self, state: HostFeatureState) {
         let state = FfiHostFeatureState::from(state);
         self.dispatch("on_feature_state", || self.listener.on_feature_state(state));
+    }
+
+    fn on_feature_action_result(&self, ok: bool, feature: String, message: String) {
+        self.dispatch("on_feature_action_result", || {
+            self.listener.on_feature_action_result(ok, feature, message);
+        });
     }
 
     fn on_file_transfer(&self, transfer: FileTransferSnapshot) {

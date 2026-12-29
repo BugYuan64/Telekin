@@ -688,24 +688,27 @@ internal interface UniffiCallbackInterfaceTelekinListenerMethod10 : com.sun.jna.
     fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceTelekinListenerMethod11 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`ok`: Byte,`feature`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceTelekinListenerMethod12 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
-}
-internal interface UniffiCallbackInterfaceTelekinListenerMethod13 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`report`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
-}
-internal interface UniffiCallbackInterfaceTelekinListenerMethod14 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceTelekinListenerMethod13 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceTelekinListenerMethod14 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`report`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceTelekinListenerMethod15 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfaceTelekinListenerMethod16 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceTelekinListenerMethod17 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`code`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
-@Structure.FieldOrder("onSignalingState", "onSessionState", "onHostInfo", "onConsentState", "onVideoConfig", "onVideoAu", "onAudioOpus", "onCursor", "onCursorAsset", "onClipboard", "onFeatureState", "onFileTransfer", "onControlOwnership", "onAgentTaskUpdate", "onAgentReportSnapshot", "onStats", "onError", "uniffiFree")
+@Structure.FieldOrder("onSignalingState", "onSessionState", "onHostInfo", "onConsentState", "onVideoConfig", "onVideoAu", "onAudioOpus", "onCursor", "onCursorAsset", "onClipboard", "onFeatureState", "onFeatureActionResult", "onFileTransfer", "onControlOwnership", "onAgentTaskUpdate", "onAgentReportSnapshot", "onStats", "onError", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceTelekinListener(
     @JvmField internal var `onSignalingState`: UniffiCallbackInterfaceTelekinListenerMethod0? = null,
     @JvmField internal var `onSessionState`: UniffiCallbackInterfaceTelekinListenerMethod1? = null,
@@ -718,12 +721,13 @@ internal open class UniffiVTableCallbackInterfaceTelekinListener(
     @JvmField internal var `onCursorAsset`: UniffiCallbackInterfaceTelekinListenerMethod8? = null,
     @JvmField internal var `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod9? = null,
     @JvmField internal var `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod10? = null,
-    @JvmField internal var `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
-    @JvmField internal var `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
-    @JvmField internal var `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
-    @JvmField internal var `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod14? = null,
-    @JvmField internal var `onStats`: UniffiCallbackInterfaceTelekinListenerMethod15? = null,
-    @JvmField internal var `onError`: UniffiCallbackInterfaceTelekinListenerMethod16? = null,
+    @JvmField internal var `onFeatureActionResult`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
+    @JvmField internal var `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
+    @JvmField internal var `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
+    @JvmField internal var `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod14? = null,
+    @JvmField internal var `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod15? = null,
+    @JvmField internal var `onStats`: UniffiCallbackInterfaceTelekinListenerMethod16? = null,
+    @JvmField internal var `onError`: UniffiCallbackInterfaceTelekinListenerMethod17? = null,
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
 ) : Structure() {
     class UniffiByValue(
@@ -738,14 +742,15 @@ internal open class UniffiVTableCallbackInterfaceTelekinListener(
         `onCursorAsset`: UniffiCallbackInterfaceTelekinListenerMethod8? = null,
         `onClipboard`: UniffiCallbackInterfaceTelekinListenerMethod9? = null,
         `onFeatureState`: UniffiCallbackInterfaceTelekinListenerMethod10? = null,
-        `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
-        `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
-        `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
-        `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod14? = null,
-        `onStats`: UniffiCallbackInterfaceTelekinListenerMethod15? = null,
-        `onError`: UniffiCallbackInterfaceTelekinListenerMethod16? = null,
+        `onFeatureActionResult`: UniffiCallbackInterfaceTelekinListenerMethod11? = null,
+        `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod12? = null,
+        `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod13? = null,
+        `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod14? = null,
+        `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod15? = null,
+        `onStats`: UniffiCallbackInterfaceTelekinListenerMethod16? = null,
+        `onError`: UniffiCallbackInterfaceTelekinListenerMethod17? = null,
         `uniffiFree`: UniffiCallbackInterfaceFree? = null,
-    ): UniffiVTableCallbackInterfaceTelekinListener(`onSignalingState`,`onSessionState`,`onHostInfo`,`onConsentState`,`onVideoConfig`,`onVideoAu`,`onAudioOpus`,`onCursor`,`onCursorAsset`,`onClipboard`,`onFeatureState`,`onFileTransfer`,`onControlOwnership`,`onAgentTaskUpdate`,`onAgentReportSnapshot`,`onStats`,`onError`,`uniffiFree`,), Structure.ByValue
+    ): UniffiVTableCallbackInterfaceTelekinListener(`onSignalingState`,`onSessionState`,`onHostInfo`,`onConsentState`,`onVideoConfig`,`onVideoAu`,`onAudioOpus`,`onCursor`,`onCursorAsset`,`onClipboard`,`onFeatureState`,`onFeatureActionResult`,`onFileTransfer`,`onControlOwnership`,`onAgentTaskUpdate`,`onAgentReportSnapshot`,`onStats`,`onError`,`uniffiFree`,), Structure.ByValue
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceTelekinListener) {
         `onSignalingState` = other.`onSignalingState`
@@ -759,6 +764,7 @@ internal open class UniffiVTableCallbackInterfaceTelekinListener(
         `onCursorAsset` = other.`onCursorAsset`
         `onClipboard` = other.`onClipboard`
         `onFeatureState` = other.`onFeatureState`
+        `onFeatureActionResult` = other.`onFeatureActionResult`
         `onFileTransfer` = other.`onFileTransfer`
         `onControlOwnership` = other.`onControlOwnership`
         `onAgentTaskUpdate` = other.`onAgentTaskUpdate`
@@ -769,6 +775,7 @@ internal open class UniffiVTableCallbackInterfaceTelekinListener(
     }
 
 }
+
 
 
 
@@ -1211,6 +1218,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_feature_state(
     ): Short
+    fun uniffi_telekin_core_checksum_method_telekinlistener_on_feature_action_result(
+    ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_file_transfer(
     ): Short
     fun uniffi_telekin_core_checksum_method_telekinlistener_on_control_ownership(
@@ -1375,22 +1384,25 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_feature_state() != 16767.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_file_transfer() != 52574.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_feature_action_result() != 21532.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_control_ownership() != 60489.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_file_transfer() != 33307.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_agent_task_update() != 1143.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_control_ownership() != 48913.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_agent_report_snapshot() != 32352.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_agent_task_update() != 44801.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_stats() != 31486.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_agent_report_snapshot() != 4546.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_error() != 24804.toShort()) {
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_stats() != 56658.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_telekin_core_checksum_method_telekinlistener_on_error() != 13082.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -4065,6 +4077,8 @@ public interface TelekinListener {
     
     fun `onFeatureState`(`state`: FfiHostFeatureState)
     
+    fun `onFeatureActionResult`(`ok`: kotlin.Boolean, `feature`: kotlin.String, `message`: kotlin.String)
+    
     fun `onFileTransfer`(`snapshot`: FfiFileTransferSnapshot)
     
     fun `onControlOwnership`(`state`: FfiControlOwnershipState)
@@ -4250,7 +4264,21 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod11 {
+    internal object `onFeatureActionResult`: UniffiCallbackInterfaceTelekinListenerMethod11 {
+        override fun callback(`uniffiHandle`: Long,`ok`: Byte,`feature`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onFeatureActionResult`(
+                    FfiConverterBoolean.lift(`ok`),
+                    FfiConverterString.lift(`feature`),
+                    FfiConverterString.lift(`message`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onFileTransfer`: UniffiCallbackInterfaceTelekinListenerMethod12 {
         override fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4262,7 +4290,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod12 {
+    internal object `onControlOwnership`: UniffiCallbackInterfaceTelekinListenerMethod13 {
         override fun callback(`uniffiHandle`: Long,`state`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4274,7 +4302,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod13 {
+    internal object `onAgentTaskUpdate`: UniffiCallbackInterfaceTelekinListenerMethod14 {
         override fun callback(`uniffiHandle`: Long,`report`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4286,7 +4314,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod14 {
+    internal object `onAgentReportSnapshot`: UniffiCallbackInterfaceTelekinListenerMethod15 {
         override fun callback(`uniffiHandle`: Long,`snapshot`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4298,7 +4326,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onStats`: UniffiCallbackInterfaceTelekinListenerMethod15 {
+    internal object `onStats`: UniffiCallbackInterfaceTelekinListenerMethod16 {
         override fun callback(`uniffiHandle`: Long,`stats`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4310,7 +4338,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
             uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
         }
     }
-    internal object `onError`: UniffiCallbackInterfaceTelekinListenerMethod16 {
+    internal object `onError`: UniffiCallbackInterfaceTelekinListenerMethod17 {
         override fun callback(`uniffiHandle`: Long,`code`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypeTelekinListener.handleMap.get(uniffiHandle)
             val makeCall = { ->
@@ -4342,6 +4370,7 @@ internal object uniffiCallbackInterfaceTelekinListener {
         `onCursorAsset`,
         `onClipboard`,
         `onFeatureState`,
+        `onFeatureActionResult`,
         `onFileTransfer`,
         `onControlOwnership`,
         `onAgentTaskUpdate`,

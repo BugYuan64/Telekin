@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pairing::random_token_b64;
 use crate::agent::{
-    AgentActionOutcome, AgentActionRequest, AgentReportSnapshot, AgentTaskReport,
-    BuiltinAgentTaskRequest, ControlOwnershipState,
+    AgentReportSnapshot, AgentTaskReport, BuiltinAgentTaskRequest, ControlOwnershipState,
 };
 use crate::quality::QualityTier;
 
@@ -507,10 +506,6 @@ pub enum ControlMessage {
     AgentTaskUpdate(AgentTaskReport),
     /// 主机推送完整的控制权、当前任务与近期历史任务快照。
     AgentReportSnapshot(AgentReportSnapshot),
-    /// 通过受授权可靠通道下发的 Agent 结构化原子动作请求。
-    AgentAction { request: AgentActionRequest },
-    /// 主机返回的 Agent 动作确定性回执。
-    AgentActionOutcome(AgentActionOutcome),
     /// 被控端周期上报的实时性能与编码状态遥测。
     HostTelemetry {
         capture_fps: f32,

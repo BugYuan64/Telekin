@@ -810,26 +810,43 @@ impl ControllerPeer {
                             video_ssrc_ref.store(ssrc, Ordering::Relaxed);
                             tokio::spawn(async move {
                                 let mut depacketizer = H264RtpDepacketizer::new();
+                                let mut reorder = crate::media::RtpReorderBuffer::new(
+                                    crate::media::DEFAULT_REORDER_WINDOW,
+                                    crate::media::MAX_REORDER_PACKETS,
+                                );
+                                let mut reorder_tick =
+                                    tokio::time::interval(std::time::Duration::from_millis(8));
+                                reorder_tick.set_missed_tick_behavior(
+                                    tokio::time::MissedTickBehavior::Skip,
+                                );
                                 let mut last_pli: Option<Instant> = None;
                                 let mut received_initial_keyframe = false;
+
                                 loop {
                                     if closed_ref.load(Ordering::Acquire) || *sd_rx.borrow() {
                                         break;
                                     }
-                                    let pkt = tokio::select! {
+                                    enum RtpLoopEvent {
+                                        Packet(webrtc::rtp::packet::Packet),
+                                        Tick,
+                                        Stop,
+                                    }
+                                    let event = tokio::select! {
                                         biased;
                                         changed = sd_rx.changed() => {
                                             if changed.is_err() || *sd_rx.borrow() {
-                                                break;
+                                                RtpLoopEvent::Stop
+                                            } else {
+                                                continue;
                                             }
-                                            continue;
                                         }
+                                        _ = reorder_tick.tick() => RtpLoopEvent::Tick,
                                         res = track.read_rtp() => {
                                             match res {
-                                                Ok((pkt, _attrs)) => pkt,
+                                                Ok((pkt, _attrs)) => RtpLoopEvent::Packet(pkt),
                                                 Err(err) => {
                                                     debug!(error = %err, "视频 RTP 读取结束");
-                                                    break;
+                                                    RtpLoopEvent::Stop
                                                 }
                                             }
                                         }
@@ -837,81 +854,31 @@ impl ControllerPeer {
                                     if closed_ref.load(Ordering::Acquire) {
                                         break;
                                     }
-
-                                    stats_ref
-                                        .video_bytes
-                                        .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
-                                    let au_started_at = depacketizer.current_au_started_at();
-                                    let out = depacketizer.push_packet(&pkt);
-                                    if out.packets_lost_count > 0 {
-                                        stats_ref
-                                            .packets_lost
-                                            .fetch_add(out.packets_lost_count, Ordering::Relaxed);
+                                    let batch = match event {
+                                        RtpLoopEvent::Stop => break,
+                                        RtpLoopEvent::Packet(pkt) => reorder.push(pkt, Instant::now()),
+                                        RtpLoopEvent::Tick => reorder.poll_expired(Instant::now()),
+                                    };
+                                    if batch.timed_out_missing > 0 {
+                                        stats_ref.packets_lost.fetch_add(
+                                            batch.timed_out_missing,
+                                            Ordering::Relaxed,
+                                        );
                                     }
-                                    let mut need_pli = out.packet_loss;
-                                    if let Some(cfg) = out.video_config {
-                                        if cfg.width > 0 {
-                                            stats_ref
-                                                .video_width
-                                                .store(cfg.width, Ordering::Relaxed);
-                                        }
-                                        if cfg.height > 0 {
-                                            stats_ref
-                                                .video_height
-                                                .store(cfg.height, Ordering::Relaxed);
-                                        }
-                                        listener_ref.on_video_config(cfg);
-                                    }
-                                    for au in out.access_units {
-                                        if !received_initial_keyframe {
-                                            if !au.keyframe {
-                                                // 首个关键帧到来前忽略不可解码的 P 帧并请求 PLI。
-                                                need_pli = true;
-                                                continue;
-                                            }
-                                            received_initial_keyframe = true;
-                                        }
-                                        // 丢弃超过陈旧阈值才完成拼装的极端延迟非关键帧，保留关键帧以保证恢复。
-                                        if !au.keyframe
-                                            && au_started_at.is_some_and(|t| {
-                                                t.elapsed() > STALE_NON_KEYFRAME_THRESHOLD
-                                            })
-                                        {
-                                            continue;
-                                        }
-                                        if au.width > 0 {
-                                            stats_ref
-                                                .video_width
-                                                .store(au.width, Ordering::Relaxed);
-                                        }
-                                        if au.height > 0 {
-                                            stats_ref
-                                                .video_height
-                                                .store(au.height, Ordering::Relaxed);
-                                        }
-                                        stats_ref.video_frames.fetch_add(1, Ordering::Relaxed);
-                                        listener_ref.on_video_au(au);
-                                    }
-                                    if need_pli
-                                        && last_pli.is_none_or(|t| t.elapsed() >= PLI_MIN_INTERVAL)
-                                    {
-                                        last_pli = Some(Instant::now());
-                                        if let Some(pc_ref) = pc_weak.upgrade() {
-                                            let _ = pc_ref
-                                                .write_rtcp(&[Box::new(PictureLossIndication {
-                                                    sender_ssrc: 0,
-                                                    media_ssrc: ssrc,
-                                                })])
-                                                .await;
-                                        }
-                                        if !received_initial_keyframe
-                                            && let Some(dc) = control_weak.upgrade()
-                                            && dc.ready_state() == RTCDataChannelState::Open
-                                        {
-                                            let _ = dc
-                                                .send_text(input_for_track.encode_request_keyframe())
-                                                .await;
-                                        }
+                                    if !batch.packets.is_empty() {
+                                        process_ordered_video_packets(
+                                            batch.packets,
+                                            &mut depacketizer,
+                                            &stats_ref,
+                                            &listener_ref,
+                                            &mut received_initial_keyframe,
+                                            &mut last_pli,
+                                            &pc_weak,
+                                            &control_weak,
+                                            &input_for_track,
+                                            ssrc,
+                                        )
+                                        .await;
                                     }
                                 }
                             });
@@ -1193,6 +1160,13 @@ impl ControllerPeer {
                         }
                         ControlMessage::HostFeatureState(state) => {
                             listener_ref.on_feature_state(state);
+                        }
+                        ControlMessage::FeatureActionResult {
+                            ok,
+                            feature,
+                            message,
+                        } => {
+                            listener_ref.on_feature_action_result(ok, feature, message);
                         }
                         ControlMessage::ControlOwnershipChanged(state) => {
                             listener_ref.on_control_ownership(state);
@@ -2277,6 +2251,88 @@ impl PointerTextSink for Arc<RTCDataChannel> {
             .await
             .map(|_| ())
             .map_err(|err| err.to_string())
+    }
+}
+
+/// 处理一批已经过重排窗口按序列号排好序的视频 RTP 包：解包、分发配置与 AU 并在需要时发送 PLI。
+#[allow(clippy::too_many_arguments)]
+async fn process_ordered_video_packets(
+    pkts: Vec<webrtc::rtp::packet::Packet>,
+    depacketizer: &mut H264RtpDepacketizer,
+    stats_ref: &Arc<PeerStatsState>,
+    listener_ref: &Arc<dyn CoreListener>,
+    received_initial_keyframe: &mut bool,
+    last_pli: &mut Option<Instant>,
+    pc_weak: &std::sync::Weak<RTCPeerConnection>,
+    control_weak: &std::sync::Weak<RTCDataChannel>,
+    input_for_track: &Arc<InputEncoder>,
+    ssrc: u32,
+) {
+    let mut need_pli = false;
+    for pkt in pkts {
+        stats_ref
+            .video_bytes
+            .fetch_add(pkt.payload.len() as u64, Ordering::Relaxed);
+        let au_started_at = depacketizer.current_au_started_at();
+        let out = depacketizer.push_packet(&pkt);
+        if out.packets_lost_count > 0 {
+            stats_ref
+                .packets_lost
+                .fetch_add(out.packets_lost_count, Ordering::Relaxed);
+        }
+        need_pli |= out.packet_loss;
+        if let Some(cfg) = out.video_config {
+            if cfg.width > 0 {
+                stats_ref.video_width.store(cfg.width, Ordering::Relaxed);
+            }
+            if cfg.height > 0 {
+                stats_ref.video_height.store(cfg.height, Ordering::Relaxed);
+            }
+            listener_ref.on_video_config(cfg);
+        }
+        for au in out.access_units {
+            if !*received_initial_keyframe {
+                if !au.keyframe {
+                    // 首个关键帧到来前忽略不可解码的 P 帧并请求 PLI。
+                    need_pli = true;
+                    continue;
+                }
+                *received_initial_keyframe = true;
+            }
+            // 丢弃超过陈旧阈值才完成拼装的极端延迟非关键帧，保留关键帧以保证恢复。
+            if !au.keyframe
+                && au_started_at.is_some_and(|t| t.elapsed() > STALE_NON_KEYFRAME_THRESHOLD)
+            {
+                continue;
+            }
+            if au.width > 0 {
+                stats_ref.video_width.store(au.width, Ordering::Relaxed);
+            }
+            if au.height > 0 {
+                stats_ref.video_height.store(au.height, Ordering::Relaxed);
+            }
+            stats_ref.video_frames.fetch_add(1, Ordering::Relaxed);
+            listener_ref.on_video_au(au);
+        }
+    }
+    if need_pli && last_pli.is_none_or(|t| t.elapsed() >= PLI_MIN_INTERVAL) {
+        *last_pli = Some(Instant::now());
+        if let Some(pc_ref) = pc_weak.upgrade() {
+            let _ = pc_ref
+                .write_rtcp(&[Box::new(PictureLossIndication {
+                    sender_ssrc: 0,
+                    media_ssrc: ssrc,
+                })])
+                .await;
+        }
+        if !*received_initial_keyframe
+            && let Some(dc) = control_weak.upgrade()
+            && dc.ready_state() == RTCDataChannelState::Open
+        {
+            let _ = dc
+                .send_text(input_for_track.encode_request_keyframe())
+                .await;
+        }
     }
 }
 

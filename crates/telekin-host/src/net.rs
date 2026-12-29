@@ -25,6 +25,12 @@ pub fn configure_ice_setting_engine(engine: &mut SettingEngine) {
     }
     #[cfg(not(target_os = "windows"))]
     engine.set_ip_filter(Box::new(is_usable_ip));
+
+    // 与 Android 控制端一致缩短 ICE 候选验收等待，避免 relay 候选默认空等 2s。
+    engine.set_host_acceptance_min_wait(Some(std::time::Duration::from_millis(0)));
+    engine.set_srflx_acceptance_min_wait(Some(std::time::Duration::from_millis(150)));
+    engine.set_prflx_acceptance_min_wait(Some(std::time::Duration::from_millis(200)));
+    engine.set_relay_acceptance_min_wait(Some(std::time::Duration::from_millis(200)));
 }
 
 /// Windows 上按网卡信息找出代理/虚拟/隧道网卡的本地 IP，用于在候选收集时排除。

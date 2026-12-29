@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use telekin_protocol::{
     AgentAction, AgentActionRequest, AgentActionStatus, AgentErrorCode, AgentStepRecord,
     AgentTaskStatus, BuiltinAgentTaskRequest, ControlOwnershipMode, ControlOwnershipState,
-    HybridObservation, HybridObserveOptions, ObservationCoordSpace, validate_builtin_task_request,
+    HybridObservation, HybridObserveOptions, ObservationCoordSpace, action_labels,
+    action_status_label, validate_builtin_task_request,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -31,9 +32,11 @@ Hybrid Routing：当 ui_tree.status == "ok" 且目标在 ui_tree.elements 内时
 AgentAction 的 kind 与字段：
 click_element(element_id, button), invoke_element(element_id), set_element_value(element_id, text, submit 可选),
 move(at), click(at, button), double_click(at, button), drag(from, to, button, duration_ms), scroll(at, delta_x, delta_y),
-type_text(text), key_press(code), shortcut(codes), sync_lock_keys(caps_lock, num_lock, scroll_lock),
-clipboard_read, clipboard_write(text), release_all, screenshot_observe(monitor_index), observe_hybrid(options 可选)。
-像素点是 {"x":整数,"y":整数}，button 支持 left/right/middle/back/forward，键码使用 KeyboardEvent.code。每轮会自动刷新观测。依据实际执行回执汇报进展。"#;
+type_text(text), key_press(code), shortcut(codes),
+clipboard_read, clipboard_write(text), sync_lock_keys(caps_lock, num_lock, scroll_lock), release_all。
+像素点是 {"x":整数,"y":整数}，button 支持 left/right/middle/back/forward，键码使用 KeyboardEvent.code。
+每轮会自动刷新观测（无需再调用 screenshot_observe / observe_hybrid）。界面加载较慢需要等待时可使用 wait(duration_ms)（0..=2000）。
+clipboard_read 的结果会出现在下一步上下文的 last_clipboard_text 字段中。只有目标已真正达成时才返回 done=true；依据实际执行回执汇报进展。"#;
 
 #[derive(Debug, Deserialize)]
 pub struct PlannerDecision {
@@ -105,6 +108,7 @@ pub async fn start_builtin_agent_task(
         endpoint,
         model,
         api_key,
+        last_clipboard_text: std::sync::Mutex::new(None),
     }));
     Ok((task_id, ownership))
 }
@@ -150,6 +154,8 @@ struct BuiltinTask {
     endpoint: Url,
     model: String,
     api_key: Option<String>,
+    /// 最近一次 `clipboard_read` 读到的原文（仅注入模型上下文，不写入公开步骤时间线）。
+    last_clipboard_text: std::sync::Mutex<Option<String>>,
 }
 
 impl BuiltinTask {
@@ -172,6 +178,7 @@ impl BuiltinTask {
 #[derive(Debug, PartialEq, Eq)]
 enum LoopEnd {
     Completed(Option<String>),
+    MaxStepsReached(String),
     Stopped,
 }
 
@@ -193,6 +200,11 @@ async fn run_builtin_loop(task: BuiltinTask) {
     } else {
         match result {
             Ok(LoopEnd::Completed(summary)) => (AgentTaskStatus::Completed, summary, None),
+            Ok(LoopEnd::MaxStepsReached(detail)) => (
+                AgentTaskStatus::Failed,
+                Some(format!("已达到步数上限，任务未确认完成：{detail}")),
+                Some("未收到模型 done 结束标记（达到 max_steps）".into()),
+            ),
             Ok(LoopEnd::Stopped) => return,
             Err(error) => (AgentTaskStatus::Failed, None, Some(error)),
         }
@@ -211,11 +223,14 @@ async fn run_steps(task: &BuiltinTask) -> Result<LoopEnd, String> {
     let options = HybridObserveOptions {
         monitor_index: task.request.monitor_index,
         mode: task.request.observe_mode,
-        max_ui_nodes: 64,
+        // 交互节点优先排序后使用默认 160 节点配额，覆盖常见窗口主要可交互控件，避免 64 配额偏少。
+        max_ui_nodes: HybridObserveOptions::default().max_ui_nodes,
         ..Default::default()
     };
     let max_steps = task.request.max_steps;
     let mut history = VecDeque::with_capacity(HISTORY_LIMIT);
+    let mut last_action_signature: Option<String> = None;
+    let mut repeat_action_count = 0u32;
     let mut progress = 5;
     for step in 1..=max_steps {
         if !task.can_continue().await {
@@ -262,6 +277,20 @@ async fn run_steps(task: &BuiltinTask) -> Result<LoopEnd, String> {
         let action = decision
             .action
             .ok_or_else(|| "模型未提供下一步桌面动作".to_owned())?;
+        // 死循环护栏：完全相同的动作签名连续重复达到 4 次时提前终止，避免模型在异常界面原地打转烧步数。
+        let signature = serde_json::to_string(&action).unwrap_or_default();
+        if last_action_signature.as_deref() == Some(signature.as_str()) {
+            repeat_action_count += 1;
+        } else {
+            last_action_signature = Some(signature);
+            repeat_action_count = 1;
+        }
+        if repeat_action_count >= 4 {
+            return Err(format!(
+                "连续 {repeat_action_count} 步执行完全相同的动作（{}）仍未推进，已触发重复动作熔断保护",
+                action_labels(&action).1
+            ));
+        }
         progress = progress.max(
             decision
                 .progress_percent
@@ -297,9 +326,9 @@ async fn run_steps(task: &BuiltinTask) -> Result<LoopEnd, String> {
         }
         history.push_back(record);
     }
-    Ok(LoopEnd::Completed(Some(format!(
-        "已执行完上限 {max_steps} 步，未收到模型结束标记，已自动汇总当前进展"
-    ))))
+    Ok(LoopEnd::MaxStepsReached(format!(
+        "已执行 {max_steps} 步，未收到模型结束标记"
+    )))
 }
 
 fn planner_payload(
@@ -314,10 +343,16 @@ fn planner_payload(
         .iter()
         .filter(|element| element.interactive || !element.name.is_empty())
         .collect();
+    let clipboard_text = task
+        .last_clipboard_text
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
     let context = json!({
         "goal": redact_key(&task.request.goal, task.api_key.as_deref()),
         "step": format!("{step}/{}", task.request.max_steps),
         "recent_steps": history,
+        "last_clipboard_text": clipboard_text.map(|text| redact_key(&text, task.api_key.as_deref())),
         "observation_id": observation.meta.observation_id,
         "recommended_channel": observation.recommended_channel,
         "routing_reason": observation.routing_reason,
@@ -414,6 +449,7 @@ async fn execute_step(
         controller = task.hub.controller().lock_owned() => controller,
     };
     let (kind, label) = action_labels(&request.action);
+    let is_clipboard_read = matches!(request.action, AgentAction::ClipboardRead);
     let cancel_token = task.cancel_token.clone();
     let lease_token = task.lease_token.clone();
     let dry_run = task.request.dry_run;
@@ -437,7 +473,24 @@ async fn execute_step(
         .unwrap_or_else(|| label.into());
     let detail = match outcome.error_code {
         Some(code) => format!("{code:?} · {}", outcome.message),
-        None => outcome.message,
+        None if outcome.clipboard_text.is_some() => {
+            let text = outcome.clipboard_text.unwrap_or_default();
+            // 剪贴板原文通过模型上下文回传（last_clipboard_text），步骤时间线附带脱敏预览便于核对。
+            if let Ok(mut guard) = task.last_clipboard_text.lock() {
+                *guard = Some(text.clone());
+            }
+            let char_count = text.chars().count();
+            let preview = task.report_text(&text, 160);
+            format!("已读取剪贴板（{char_count} 字符）：{preview}")
+        }
+        None => {
+            if is_clipboard_read
+                && let Ok(mut guard) = task.last_clipboard_text.lock()
+            {
+                *guard = Some(String::new());
+            }
+            outcome.message
+        }
     };
     let record = AgentStepRecord {
         step_index: step,
@@ -449,7 +502,7 @@ async fn execute_step(
             .unwrap_or(observation.recommended_channel),
         action_kind: kind.into(),
         action_summary,
-        status: action_status(outcome.status).into(),
+        status: action_status_label(outcome.status).into(),
         detail: task.report_text(&detail, REPORT_DETAIL_LIMIT),
     };
     task.hub.record_builtin_step(
@@ -464,39 +517,6 @@ async fn execute_step(
         return Ok(None);
     }
     Ok(Some(record))
-}
-
-fn action_status(status: AgentActionStatus) -> &'static str {
-    match status {
-        AgentActionStatus::Observed => "observed",
-        AgentActionStatus::Injected => "injected",
-        AgentActionStatus::DryRun => "dry_run",
-        AgentActionStatus::Rejected => "rejected",
-        AgentActionStatus::Interrupted => "interrupted",
-        AgentActionStatus::PartiallyInjected => "partially_injected",
-    }
-}
-
-fn action_labels(action: &AgentAction) -> (&'static str, &'static str) {
-    match action {
-        AgentAction::ScreenshotObserve { .. } => ("screenshot_observe", "采集截图"),
-        AgentAction::ObserveHybrid { .. } => ("observe_hybrid", "采集混合观测"),
-        AgentAction::ClickElement { .. } => ("click_element", "点击控件"),
-        AgentAction::InvokeElement { .. } => ("invoke_element", "触发控件"),
-        AgentAction::SetElementValue { .. } => ("set_element_value", "填写控件"),
-        AgentAction::Move { .. } => ("move", "移动光标"),
-        AgentAction::Click { .. } => ("click", "单击"),
-        AgentAction::DoubleClick { .. } => ("double_click", "双击"),
-        AgentAction::Drag { .. } => ("drag", "拖拽"),
-        AgentAction::Scroll { .. } => ("scroll", "滚动"),
-        AgentAction::TypeText { .. } => ("type_text", "输入文本"),
-        AgentAction::KeyPress { .. } => ("key_press", "按键"),
-        AgentAction::Shortcut { .. } => ("shortcut", "执行组合键"),
-        AgentAction::SyncLockKeys { .. } => ("sync_lock_keys", "同步锁定键"),
-        AgentAction::ClipboardRead => ("clipboard_read", "读取剪贴板"),
-        AgentAction::ClipboardWrite { .. } => ("clipboard_write", "写入剪贴板"),
-        AgentAction::ReleaseAll => ("release_all", "释放键鼠"),
-    }
 }
 
 #[cfg(test)]
@@ -899,5 +919,86 @@ mod tests {
         assert!(report.last_error.is_some());
         assert!(report.summary.is_some());
         assert!(!serde_json::to_string(&snapshot).unwrap().contains(TEST_KEY));
+    }
+
+    #[tokio::test]
+    async fn max_steps_exhaustion_is_not_reported_as_completed() {
+        let (listener, endpoint) = mock_listener().await;
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let (stream, _, _) = read_request(&listener).await;
+                let decision = json!({
+                    "done": false, "reason": "继续点击不同位置", "progress_percent": 40,
+                    "action": {"kind": "key_press", "code": format!("Key{}", (b'A' + i as u8) as char)},
+                });
+                reply(stream, json!(decision.to_string())).await;
+            }
+        });
+        let hub = test_hub(SyntheticUiTreeProvider::rich());
+        let mut request = test_request(endpoint, 3);
+        request.dry_run = false;
+        let (task_id, _) = start_builtin_agent_task(Arc::clone(&hub), request)
+            .await
+            .unwrap();
+        let (snapshot, report) = finished_report(&hub, &task_id).await;
+        server.await.unwrap();
+        assert_ne!(report.status, AgentTaskStatus::Completed);
+        assert!(report.progress_percent < 100);
+        assert_eq!(report.status, AgentTaskStatus::Failed);
+        assert_eq!(snapshot.ownership.mode, ControlOwnershipMode::Human);
+    }
+
+    #[tokio::test]
+    async fn identical_repeated_actions_trip_loop_breaker() {
+        let (listener, endpoint) = mock_listener().await;
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _, _) = read_request(&listener).await;
+                let decision = json!({
+                    "done": false, "reason": "重复点击", "progress_percent": 40,
+                    "action": {"kind": "release_all"},
+                });
+                reply(stream, json!(decision.to_string())).await;
+            }
+        });
+        let hub = test_hub(SyntheticUiTreeProvider::rich());
+        let mut request = test_request(endpoint, 10);
+        request.dry_run = false;
+        let (task_id, _) = start_builtin_agent_task(Arc::clone(&hub), request)
+            .await
+            .unwrap();
+        let (_snapshot, report) = finished_report(&hub, &task_id).await;
+        server.await.unwrap();
+        assert_eq!(report.status, AgentTaskStatus::Failed);
+        assert!(report.last_error.as_deref().unwrap_or("").contains("重复动作"));
+    }
+
+    #[tokio::test]
+    async fn session_close_stops_builtin_agent_and_restores_human_control() {
+        let (listener, endpoint) = mock_listener().await;
+        // 模型请求挂起直到取消令牌触发；测试不回复 HTTP，任务应保持 Running。
+        let server = tokio::spawn(async move {
+            let (_stream, _, _) = read_request(&listener).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+        let hub = test_hub(SyntheticUiTreeProvider::rich());
+        let (task_id, ownership) = start_builtin_agent_task(
+            Arc::clone(&hub),
+            test_request(endpoint, 5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ownership.mode, ControlOwnershipMode::BuiltinAgent);
+
+        let stopped = hub.stop_builtin_for_session_close().await;
+        assert!(stopped);
+        let snap = hub.snapshot().await;
+        assert_eq!(snap.ownership.mode, ControlOwnershipMode::Human);
+        assert!(!snap.ownership.agent_paused);
+        assert!(snap.active_task.is_none());
+        assert!(snap.recent_tasks.iter().any(|t| {
+            t.task_id == task_id && t.status == AgentTaskStatus::Cancelled
+        }));
+        server.abort();
     }
 }

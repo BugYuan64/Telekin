@@ -3,6 +3,7 @@
 pub mod assembler;
 pub mod audio;
 pub mod h264;
+pub mod reorder;
 
 pub use assembler::{
     AssembledFrame, MAX_PENDING_FRAMES, MAX_PENDING_MEDIA_BYTES, MediaFrameAssembler,
@@ -15,3 +16,4 @@ pub use h264::{
     ANNEX_B_START_CODE, DepacketizeOutput, H264RtpDepacketizer, STALE_NON_KEYFRAME_THRESHOLD,
     parse_h264_sps_dimensions,
 };
+pub use reorder::{DEFAULT_REORDER_WINDOW, MAX_REORDER_PACKETS, RtpReorderBuffer};

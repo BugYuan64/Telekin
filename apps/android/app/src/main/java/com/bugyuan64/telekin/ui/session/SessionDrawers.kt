@@ -43,6 +43,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -852,6 +853,7 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
     val sessionState by coreBridge.sessionState.collectAsState()
     val ownership by coreBridge.ownershipState.collectAsState()
     val agentTask by coreBridge.agentTask.collectAsState()
+    val agentStartNotice by coreBridge.agentStartNotice.collectAsState()
     val recentTasks by coreBridge.agentRecentTasks.collectAsState()
     val streamOpts by coreBridge.currentStreamOptions.collectAsState()
 
@@ -865,12 +867,23 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
     // API Key 仅保存在内存组合状态，避免 rememberSaveable 写入系统保存态。
     var apiKey by remember { mutableStateOf("") }
     var formHint by remember { mutableStateOf<String?>(null) }
+    // 以主机 FeatureActionResult 回执或真实 Running 任务更新表单提示，避免“未启动却报成功”。
+    LaunchedEffect(agentStartNotice) {
+        if (!agentStartNotice.isNullOrBlank()) {
+            formHint = "启动失败：$agentStartNotice"
+        }
+    }
+    LaunchedEffect(agentTask?.taskId, agentTask?.status, agentTask?.source) {
+        val task = agentTask
+        if (task?.source == "builtin_agent" && task.status == "running") {
+            formHint = "内置 Agent 运行中（${task.currentStep}/${task.maxSteps} 步）"
+        }
+    }
 
     val connected = sessionState == FfiSessionState.CONNECTED
     val mode = ownership?.mode ?: "unowned"
     val busy = mode == "builtin_agent" || mode == "external_agent"
-    val paused = ownership?.agentPaused == true
-    val externalAllowed = (ownership?.externalAgentAllowed == true) && !paused
+    val externalAllowed = ownership?.externalAgentAllowed == true
     val stepLimit = maxStepsDraft.toIntOrNull()
     val canStart = connected && !busy && goal.trim().isNotEmpty() && stepLimit != null && stepLimit in 1..50
 
@@ -929,16 +942,14 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
             Text(
                 text = when {
                     ownership == null -> "正在读取主机控制权"
-                    paused -> "人工接管后，外部 MCP 已暂停"
-                    externalAllowed -> "外部 MCP 已获准申请控制权"
-                    else -> "已禁止外部 MCP 申请控制权"
+                    externalAllowed -> "外部 MCP 已获准申请控制权（独立策略）"
+                    else -> "已禁止外部 MCP 申请控制权（不影响人工操作）"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.textSecondary,
             )
             InkButton(
                 text = when {
-                    paused -> "恢复外部 MCP 权限"
                     externalAllowed -> "禁止外部 MCP"
                     else -> "允许外部 MCP"
                 },
@@ -1073,7 +1084,7 @@ private fun AgentTabContent(coreBridge: CoreBridge) {
                     apiKey = apiKey,
                 )
                 apiKey = ""
-                formHint = "任务请求已发送到主机"
+                formHint = "正在等待主机确认启动…"
             },
             enabled = canStart,
             icon = LucideIcons.Play,

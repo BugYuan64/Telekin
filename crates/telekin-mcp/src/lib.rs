@@ -329,6 +329,7 @@ impl TelekinMcpServer {
                     KeyboardActionArgs::KeyPress { code } => AgentAction::KeyPress { code },
                     KeyboardActionArgs::Shortcut { codes } => AgentAction::Shortcut { codes },
                     KeyboardActionArgs::ReleaseAll => AgentAction::ReleaseAll,
+                    KeyboardActionArgs::Wait { duration_ms } => AgentAction::Wait { duration_ms },
                 };
                 self.action(
                     args.context,
@@ -505,6 +506,7 @@ enum KeyboardActionArgs {
     KeyPress { code: String },
     Shortcut { codes: Vec<String> },
     ReleaseAll,
+    Wait { duration_ms: u32 },
 }
 
 #[derive(Deserialize)]
@@ -660,9 +662,10 @@ impl Tool {
                 json!(["action", "observation_id", "x", "y"]),
             ),
             Self::KeyboardAction => (
-                "Send text, a physical key, or a shortcut to the focused control, or release held keys and buttons. Supply text for type_text, code for key_press, or codes for shortcut.",
+                "Send text, a physical key, or a shortcut to the focused control, release held keys and buttons, or wait briefly for UI to load. Supply text for type_text, code for key_press, codes for shortcut, or duration_ms (0..=2000) for wait.",
                 json!({
-                    "action":{"type":"string", "enum":["type_text","key_press","shortcut","release_all"]},
+                    "action":{"type":"string", "enum":["type_text","key_press","shortcut","release_all","wait"]},
+                    "duration_ms":{"type":"integer", "minimum":0, "maximum":2000},
                     "text":{"type":"string"}, "code":{"type":"string", "description":"KeyboardEvent.code, for example Enter or KeyA."},
                     "codes":{"type":"array", "items":{"type":"string"}, "minItems":1, "maxItems":8, "uniqueItems":true, "description":"Physical keys in press order, such as ControlLeft and KeyA."},
                     "lease_token":lease, "request_id":request_id,
@@ -691,6 +694,7 @@ impl Tool {
                 ("type_text", &["text"]),
                 ("key_press", &["code"]),
                 ("shortcut", &["codes"]),
+                ("wait", &["duration_ms"]),
             ],
             Self::Clipboard => &[("write", &["text"])],
             _ => &[],

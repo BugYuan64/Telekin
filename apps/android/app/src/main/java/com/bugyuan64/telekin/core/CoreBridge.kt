@@ -289,6 +289,11 @@ class CoreBridge(context: Context) {
     private val _hostInfo = MutableStateFlow<FfiHostSummary?>(null)
     val hostInfo: StateFlow<FfiHostSummary?> = _hostInfo.asStateFlow()
 
+    private val _agentStartNotice = MutableStateFlow<String?>(null)
+    val agentStartNotice: StateFlow<String?> = _agentStartNotice.asStateFlow()
+
+    private val adaptiveLinkGovernor = AdaptiveLinkGovernor()
+    private val lastAdaptiveApplyLock = Any()
     private val _stats = MutableStateFlow<FfiSessionStats?>(null)
     val stats: StateFlow<FfiSessionStats?> = _stats.asStateFlow()
 
@@ -406,6 +411,7 @@ class CoreBridge(context: Context) {
             }
             when (state) {
                 FfiSessionState.CONNECTED -> {
+                    adaptiveLinkGovernor.reset()
                     audioPlayer.setMuted(!prefsStore.audioEnabled)
                     audioPlayer.setVoiceAec(prefsStore.voiceAec, appContext)
                     startMicUplinkIfReady()
@@ -547,9 +553,34 @@ class CoreBridge(context: Context) {
             _ownershipState.value = state
         }
 
+        override fun onFeatureActionResult(ok: Boolean, feature: String, message: String) {
+            android.util.Log.i("CoreBridge", "FeatureActionResult feature=$feature ok=$ok message=$message")
+            if (feature == "builtin_agent") {
+                _agentStartNotice.value = if (ok) null else message.ifBlank { "内置 Agent 启动失败" }
+            }
+            if (!ok) {
+                val label = when (feature) {
+                    "builtin_agent" -> "内置 Agent 启动失败"
+                    "privacy_screen" -> "隐私屏设置失败"
+                    "send_sas" -> "发送安全注意键失败"
+                    "virtual_display" -> "虚拟显示器操作失败"
+                    "gamepad" -> "手柄分配失败"
+                    else -> "功能操作失败（$feature）"
+                }
+                _errorMessage.value = "$label：${message.ifBlank { "未知原因" }}"
+            }
+        }
+
         override fun onAgentTaskUpdate(report: FfiAgentTaskReport) {
             _agentTask.value = report
-            bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
+            if (report.status == "running" && report.source == "builtin_agent") {
+                _agentStartNotice.value = null
+            }
+            // 运行中的进度更新已由 report 携带完整字段，不再每次请求全量快照；
+            // 仅在进入终态时刷新一次 recentTasks 历史摘要列表。
+            if (report.status != "running" && report.status != "idle") {
+                bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
+            }
         }
 
         override fun onAgentReportSnapshot(snapshot: FfiAgentReportSnapshot) {
@@ -560,6 +591,29 @@ class CoreBridge(context: Context) {
 
         override fun onStats(stats: FfiSessionStats) {
             _stats.value = stats
+            // 仅在会话活跃时做链路自适应收敛；返回非空表示下发给主机的运行时串流参数需要调整。
+            if (isSessionActive(_sessionState.value)) {
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val adjusted = synchronized(lastAdaptiveApplyLock) {
+                    adaptiveLinkGovernor.onTelemetry(
+                        base = _currentStreamOptions.value,
+                        measuredBitrateKbps = stats.bitrateKbps.toInt(),
+                        packetsLost = stats.packetsLost,
+                        icePath = stats.icePath,
+                        nowMs = nowMs,
+                    )
+                }
+                if (adjusted != null) {
+                    android.util.Log.i(
+                        "CoreBridge",
+                        "Adaptive link adjustment: bitrate=${adjusted.bitrateKbps}kbps " +
+                            "maxWidth=${adjusted.maxWidth} (path=${stats.icePath}, measured=${stats.bitrateKbps}kbps, lost=${stats.packetsLost})",
+                    )
+                    bridgeScope.launch {
+                        runCatching { clientRef?.setStreamConfig(adjusted) }
+                    }
+                }
+            }
         }
 
         override fun onError(code: String, message: String) {
@@ -857,7 +911,11 @@ class CoreBridge(context: Context) {
 
     private fun applyStreamOptions(opts: FfiStreamOptions) {
         val (effective, notice) = enforceLocalCapabilities(opts)
+        val previous = _currentStreamOptions.value
         _currentStreamOptions.value = effective
+        if (previous.maxWidth != effective.maxWidth || previous.fps != effective.fps) {
+            videoDecoder.onStreamProfileChanged()
+        }
         if (!notice.isNullOrBlank()) {
             _streamClampNotice.value = notice
         }
@@ -1259,6 +1317,7 @@ class CoreBridge(context: Context) {
     ) {
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) return
+        _agentStartNotice.value = null
         val monitorIndex = _currentStreamOptions.value.monitorIndex ?: 0u
         bridgeScope.launch {
             try {
@@ -1476,6 +1535,7 @@ class CoreBridge(context: Context) {
         _ownershipState.value = null
         _agentTask.value = null
         _agentRecentTasks.value = emptyList()
+        adaptiveLinkGovernor.reset()
         _stats.value = null
         _renderedFps.value = 0
         _videoSize.value = 0 to 0

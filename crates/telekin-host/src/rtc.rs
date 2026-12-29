@@ -105,7 +105,8 @@ struct RuntimeEncoderFallback {
 }
 
 static RUNTIME_ENCODER_FALLBACK: SyncMutex<Option<RuntimeEncoderFallback>> = SyncMutex::new(None);
-const RUNTIME_ENCODER_FALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
+/// 硬件编码回退缓存有效期：仅短时保留（60s），避免一次冷启动超时把后续多次会话都锁在软编上。
+const RUNTIME_ENCODER_FALLBACK_TTL: Duration = Duration::from_secs(60);
 
 /// 首帧等待上限：硬件编码器在真实采集输入上迟迟不出帧时尽快回退，避免连接加载过久。
 const ENCODER_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
@@ -161,6 +162,22 @@ fn cached_codec_probe(
         });
     }
     (policy, caps)
+}
+
+/// 主机启动后后台预热编码器探测缓存，避免首次远程连接在关键路径上等待 `ffmpeg -encoders`。
+pub fn spawn_codec_probe_warmup(config: &crate::config::HostConfig) {
+    let ffmpeg_path = config.ffmpeg_path.clone();
+    let policy_path = config.codec_policy_path.clone();
+    let extra_encoders = config.disabled_encoders.clone();
+    let extra_codecs = config.disabled_codecs.clone();
+    tokio::task::spawn_blocking(move || {
+        cached_codec_probe(
+            &ffmpeg_path,
+            policy_path.as_deref(),
+            &extra_encoders,
+            &extra_codecs,
+        );
+    });
 }
 
 /// 等待 WebRTC 媒体传输真正就绪后再启动采集/编码，避免首帧 IDR 在 DTLS/SRTP 建立前被丢弃。
@@ -328,12 +345,13 @@ fn decide_keyframe_action(
         } else {
             IgnoreRecentIdr
         }
-    } else if last_idr_elapsed < Duration::from_millis(500) {
+    } else if last_idr_elapsed < Duration::from_millis(250) {
         IgnoreRecentIdr
-    } else if last_rebuild_elapsed < Duration::from_secs(4)
-        || last_idr_elapsed < Duration::from_millis(1500)
-        || wake_elapsed.is_none_or(|elapsed| elapsed < Duration::from_millis(1100))
+    } else if last_rebuild_elapsed < Duration::from_millis(1500)
+        || wake_elapsed.is_none_or(|elapsed| elapsed < Duration::from_millis(200))
     {
+        // 短暂唤醒采集（200ms 内自然 IDR 到则免杀进程）；超过 200ms 仍未恢复参考链立即重建出 IDR，
+        // 避免解码端长时间锁在 waitingForKeyframe 造成周期性 0 帧停摆。
         WakeCaptureOnly
     } else {
         RebuildEncoder
@@ -391,15 +409,15 @@ impl CaptureControl {
         let now = Instant::now();
         if state.last_idr_at.is_none() && !force_initial {
             // 编码管线尚未产出首个 IDR（尚未启动或仍在预热）：先唤醒采集，等待自然关键帧。
-            // 唤醒窗口（1.1s）耗尽仍无 IDR 时升级为重建编码器，避免控制端永久停在加载画面。
+            // 唤醒窗口（800ms）耗尽仍无 IDR 且不在重建冷却内时升级为重建编码器，避免永久停在加载画面。
             let wake_started = *state.wake_started_at.get_or_insert(now);
             self.force_capture_wake.store(true, Ordering::Relaxed);
             let wake_elapsed = now.saturating_duration_since(wake_started);
             let last_rebuild_elapsed = state
                 .last_rebuild_at
                 .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
-            if wake_elapsed >= Duration::from_millis(1100)
-                && last_rebuild_elapsed >= Duration::from_secs(4)
+            if wake_elapsed >= Duration::from_millis(800)
+                && last_rebuild_elapsed >= Duration::from_millis(1500)
             {
                 state.last_rebuild_at = Some(now);
                 state.wake_started_at = None;
@@ -932,6 +950,26 @@ async fn send_feature_result(dc: &RTCDataChannel, feature: &str, result: Result<
         },
     )
     .await;
+}
+
+/// 人类在 Agent 运行期间发送主动输入时立即接管控制权（内置 Agent 启动后 400ms 宽限期内忽略抬起余波）。
+async fn preempt_agent_if_human_input(
+    hub: &Arc<AgentControlHub>,
+    builtin_started_at: &Arc<SyncMutex<Option<Instant>>>,
+    source: &str,
+) {
+    if !hub.is_agent_owned().await {
+        return;
+    }
+    let in_warmup_guard = builtin_started_at
+        .lock()
+        .unwrap()
+        .is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+    if in_warmup_guard {
+        return;
+    }
+    debug!(source, "Agent 控制期间收到人类主动输入，自动切换为人工控制");
+    hub.interrupt_for_human_input().await;
 }
 
 /// 执行虚拟屏指令，成功后重新枚举并同步采集和坐标映射。
@@ -1816,6 +1854,8 @@ impl HostRtcSession {
                         let file_receiver_for_msg = Arc::clone(&file_receiver_ref);
                         let control_chunk_assembler =
                             Arc::new(SyncMutex::new(ControlChunkAssembler::new()));
+                        let builtin_started_at: Arc<SyncMutex<Option<Instant>>> =
+                            Arc::new(SyncMutex::new(None));
 
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let dc_for_reply = dc_for_reply.clone();
@@ -1823,6 +1863,7 @@ impl HostRtcSession {
                             let clipboard_inbound_queue_for_msg =
                                 clipboard_inbound_queue_for_msg.clone();
                             let hub_for_msg = Arc::clone(&hub_for_msg);
+                            let builtin_started_at = Arc::clone(&builtin_started_at);
                             let client_name_for_msg = client_name_for_msg.clone();
                             let takeover_signal = takeover_signal.clone();
                             let cfg_tx_for_msg = cfg_tx_for_msg.clone();
@@ -1864,6 +1905,12 @@ impl HostRtcSession {
                                             .lock()
                                             .unwrap()
                                             .accept_button(seq, x.is_some() && y.is_some());
+                                        preempt_agent_if_human_input(
+                                            &hub_for_msg,
+                                            &builtin_started_at,
+                                            "mouse_button",
+                                        )
+                                        .await;
                                         let mut input = input_for_msg.lock().await;
                                         if x.is_none() && rel != (0., 0.) {
                                             input.human_move_mouse_relative(rel.0, rel.1);
@@ -1876,12 +1923,26 @@ impl HostRtcSession {
                                             .lock()
                                             .unwrap()
                                             .accept_touch_event(seq);
+                                        if matches!(phase, TouchEventPhase::Down | TouchEventPhase::Up) {
+                                            preempt_agent_if_human_input(
+                                                &hub_for_msg,
+                                                &builtin_started_at,
+                                                "touch",
+                                            )
+                                            .await;
+                                        }
                                         input_for_msg
                                             .lock()
                                             .await
                                             .human_touch_event(phase, &points);
                                     }
                                     ControlMessage::KeyEvent { code, pressed } => {
+                                        preempt_agent_if_human_input(
+                                            &hub_for_msg,
+                                            &builtin_started_at,
+                                            "key",
+                                        )
+                                        .await;
                                         input_for_msg.lock().await.human_key_event(&code, pressed);
                                     }
                                     ControlMessage::LockKeysSync {
@@ -1899,9 +1960,21 @@ impl HostRtcSession {
                                         input_for_msg.lock().await.human_release_all();
                                     }
                                     ControlMessage::Shortcut { codes } => {
+                                        preempt_agent_if_human_input(
+                                            &hub_for_msg,
+                                            &builtin_started_at,
+                                            "shortcut",
+                                        )
+                                        .await;
                                         input_for_msg.lock().await.human_shortcut(&codes);
                                     }
                                     ControlMessage::TextInput { text } => {
+                                        preempt_agent_if_human_input(
+                                            &hub_for_msg,
+                                            &builtin_started_at,
+                                            "text",
+                                        )
+                                        .await;
                                         input_for_msg.lock().await.human_type_unicode(&text);
                                     }
                                     ControlMessage::ClipboardSync {
@@ -1955,6 +2028,18 @@ impl HostRtcSession {
                                         .await
                                         {
                                             Ok((_task_id, state)) => {
+                                                *builtin_started_at.lock().unwrap() = Some(Instant::now());
+                                                // 清空启动按钮点击产生的残余指针批次，避免余波触发抢占。
+                                                let _ = features.pointer_slot.lock().unwrap().drain();
+                                                send_control(
+                                                    &dc_for_reply,
+                                                    ControlMessage::FeatureActionResult {
+                                                        ok: true,
+                                                        feature: "builtin_agent".into(),
+                                                        message: "内置 Agent 已启动".into(),
+                                                    },
+                                                )
+                                                .await;
                                                 send_control(
                                                     &dc_for_reply,
                                                     ControlMessage::ControlOwnershipChanged(state),
@@ -1986,31 +2071,6 @@ impl HostRtcSession {
                                             ControlMessage::AgentReportSnapshot(snapshot),
                                         )
                                         .await;
-                                    }
-                                    ControlMessage::AgentAction { request } => {
-                                        let drag = matches!(
-                                            request.action,
-                                            telekin_protocol::AgentAction::Drag { .. }
-                                        );
-                                        let mut controller = input_for_msg.lock_owned().await;
-                                        let execute = tokio::task::spawn_blocking(move || {
-                                            controller.execute_agent_request(&request)
-                                        });
-                                        let reply = async move {
-                                            if let Ok(outcome) = execute.await {
-                                                send_control(
-                                                    &dc_for_reply,
-                                                    ControlMessage::AgentActionOutcome(outcome),
-                                                )
-                                                .await;
-                                            }
-                                        };
-                                        if drag {
-                                            // 交还控制通道读循环，让下一条接管消息能中断正在拖拽的动作。
-                                            tokio::spawn(reply);
-                                        } else {
-                                            reply.await;
-                                        }
                                     }
                                     ControlMessage::SendSas => {
                                         let result = features.with_display(|_| trigger_send_sas());
@@ -2131,6 +2191,8 @@ impl HostRtcSession {
                                                     && s.last_bitrate_rebuild_at.is_none_or(|at| {
                                                         at.elapsed() >= Duration::from_secs(4)
                                                     }));
+                                            // 记录最新目标码率（即使变化幅度未达重建阈值，状态内也保持最新）。
+                                            s.bitrate_kbps = next_bitrate;
                                             let old_quality = s.effective_quality_level();
                                             if let Some(next_tier) = quality_tier
                                                 && s.quality_tier != Some(next_tier)
@@ -2167,12 +2229,10 @@ impl HostRtcSession {
                                                 s.audio_generation =
                                                     s.audio_generation.wrapping_add(1);
                                             }
+                                            if bitrate_changed {
+                                                s.last_bitrate_rebuild_at = Some(Instant::now());
+                                            }
                                             if video_changed {
-                                                if s.bitrate_kbps != next_bitrate {
-                                                    s.bitrate_kbps = next_bitrate;
-                                                    s.last_bitrate_rebuild_at =
-                                                        Some(Instant::now());
-                                                }
                                                 s.generation = s.generation.wrapping_add(1);
                                                 video_rebuilt = true;
                                             }
@@ -2187,9 +2247,8 @@ impl HostRtcSession {
                                             rebuilt = video_rebuilt,
                                             "已应用控制端初始串流配置"
                                         );
-                                        if video_rebuilt {
-                                            features.capture.record_encoder_rebuild();
-                                        }
+                                        // 注意：此处不提前调用 record_encoder_rebuild()，由 run_video_pipeline
+                                        // 在新编码器实际 Attach 成功时记录重建时刻，避免编码器尚未启动就消耗冷却。
                                         if profile_changed || audio_config_changed {
                                             features
                                                 .send_snapshot(&dc_for_reply, &cfg_tx_for_msg)
@@ -2321,7 +2380,6 @@ impl HostRtcSession {
                                     ControlMessage::HostFeatureState(_)
                                     | ControlMessage::FeatureActionResult { .. }
                                     | ControlMessage::ControlOwnershipChanged(_)
-                                    | ControlMessage::AgentActionOutcome(_)
                                     | ControlMessage::AgentTaskUpdate(_)
                                     | ControlMessage::AgentReportSnapshot(_)
                                     | ControlMessage::HostTelemetry { .. }
@@ -2624,6 +2682,7 @@ impl HostRtcSession {
                 input: Arc::clone(&input),
                 file_receiver,
                 features,
+                agent_hub: Arc::clone(&agent_hub),
             },
             session_id,
             pc,
@@ -2717,9 +2776,10 @@ impl HostRtcSession {
         self.close().await;
     }
 
-    /// 先恢复主机显示和人工输入状态（不破坏仍在运行的 Agent 租约），再关闭连接。
+    /// 先停止内置 Agent 并恢复主机显示和人工输入状态，再关闭连接。
     pub async fn close(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.cleanup.agent_hub.stop_builtin_for_session_close().await;
         {
             let mut controller = self.input.lock().await;
             self.cleanup.features.restore();
@@ -2739,10 +2799,11 @@ struct SessionCleanup {
     input: Arc<Mutex<DesktopController>>,
     file_receiver: Arc<Mutex<FileTransferReceiver>>,
     features: Arc<SessionFeatures>,
+    agent_hub: Arc<AgentControlHub>,
 }
 
 impl Drop for SessionCleanup {
-    /// 即使异步关闭流程未运行，也同步恢复主机显示并通知后台退出。
+    /// 即使异步关闭流程未运行，也同步恢复主机显示、取消内置 Agent 任务并通知后台退出。
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         self.features.restore();
@@ -2751,9 +2812,17 @@ impl Drop for SessionCleanup {
         }
         if let Ok(mut input) = self.input.try_lock() {
             input.human_release_all();
-            if !input.ownership_state().mode.is_agent() {
+            if input.ownership_state().mode != ControlOwnershipMode::BuiltinAgent {
                 input.invalidate_observations();
             }
+        }
+        // 非阻塞触发内置 Agent 取消令牌，使其循环退出并由正常收尾逻辑归档；租约归还由下方 Hub 调用保证。
+        self.agent_hub.cancel_running_builtin_sync();
+        let hub = Arc::clone(&self.agent_hub);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                hub.stop_builtin_for_session_close().await;
+            });
         }
     }
 }
@@ -2824,6 +2893,139 @@ enum CaptureCommand {
     Shutdown,
 }
 
+/// 采集与编码写管道之间的容量 1 最新帧槽 + 回收缓冲池。
+///
+/// 编码器进程 `stdin.write_all` 反压只阻塞专属写管道线程；采集线程仅覆盖未消费的原始帧槽
+/// （编码前丢弃原始帧不会破坏 H.264 参考链），并回收缓冲复用以避免每帧分配 6–16 MB 内存。
+struct FrameSlot {
+    inner: std::sync::Mutex<FrameSlotState>,
+    cv: std::sync::Condvar,
+}
+
+struct FrameSlotState {
+    latest: Option<Vec<u8>>,
+    pool: Vec<Vec<u8>>,
+    closed: bool,
+}
+
+impl FrameSlot {
+    fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(FrameSlotState {
+                latest: None,
+                pool: Vec::with_capacity(3),
+                closed: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn offer(&self, src: &[u8]) {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.closed {
+            return;
+        }
+        let mut buf = guard.pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(src);
+        if let Some(old) = guard.latest.replace(buf) {
+            // 旧帧未被编码消费即被更新帧覆盖，将缓冲归还池中复用。
+            if guard.pool.len() < 4 {
+                guard.pool.push(old);
+            }
+        }
+        self.cv.notify_one();
+    }
+
+    fn take_blocking(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(data) = guard.latest.take() {
+                return Some(data);
+            }
+            if guard.closed {
+                return None;
+            }
+            let (next, result) = self
+                .cv
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|err| err.into_inner());
+            guard = next;
+            if result.timed_out() && guard.latest.is_none() {
+                return None;
+            }
+        }
+    }
+
+    fn recycle(&self, buf: Vec<u8>) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard.pool.len() < 4
+        {
+            guard.pool.push(buf);
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.closed = true;
+            guard.latest = None;
+            guard.pool.clear();
+        }
+        self.cv.notify_all();
+    }
+}
+
+/// 当前挂载到采集线程的编码器写管道句柄：独占写 worker 线程拥有 `VideoEncoder`，采集线程只投递原始帧。
+struct ActivePipeSlot {
+    src_w: u32,
+    src_h: u32,
+    pixel_format: FramePixelFormat,
+    slot: Arc<FrameSlot>,
+    writer_failed: Arc<AtomicBool>,
+}
+
+impl Drop for ActivePipeSlot {
+    fn drop(&mut self) {
+        self.slot.close();
+    }
+}
+
+impl ActivePipeSlot {
+    fn spawn(src_width: u32, src_height: u32, pixel_format: FramePixelFormat, mut pipe: VideoEncoder) -> Self {
+        let slot = Arc::new(FrameSlot::new());
+        let writer_failed = Arc::new(AtomicBool::new(false));
+        let worker_slot = Arc::clone(&slot);
+        let worker_failed = Arc::clone(&writer_failed);
+        std::thread::Builder::new()
+            .name("telekin-encoder-writer".into())
+            .spawn(move || {
+                while let Some(frame) = worker_slot.take_blocking(Duration::from_millis(200)) {
+                    if let Err(err) = pipe.write_frame(&frame) {
+                        debug!(error = %err, "编码器输入写入结束");
+                        worker_slot.recycle(frame);
+                        worker_failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    worker_slot.recycle(frame);
+                }
+                // VideoEncoder 在本 worker 线程析构（kill/wait FFmpeg 进程），绝不阻塞采集线程。
+                drop(pipe);
+            })
+            .expect("spawn encoder writer thread");
+        Self {
+            src_w: src_width,
+            src_h: src_height,
+            pixel_format,
+            slot,
+            writer_failed,
+        }
+    }
+
+    fn close(&mut self) {
+        self.slot.close();
+    }
+}
+
 /// 在固定 OS 线程维护 COM/D3D11/GDI 句柄，编码器换代时只替换写入管道。
 fn run_capture_thread(
     commands: std::sync::mpsc::Receiver<CaptureCommand>,
@@ -2837,7 +3039,7 @@ fn run_capture_thread(
     let follow_input_desktop =
         !test_pattern && detect_privilege_level() != PrivilegeLevel::StandardUser;
     let mut capturer: Option<(MonitorInfo, Box<dyn FrameSource>)> = None;
-    let mut active_pipe: Option<(u32, u32, FramePixelFormat, VideoEncoder)> = None;
+    let mut active_pipe: Option<ActivePipeSlot> = None;
     let mut window_start = Instant::now();
     let mut frames_in_window = 0u32;
     let mut desktop_check = 0u32;
@@ -2845,83 +3047,114 @@ fn run_capture_thread(
     let mut warmup_frames = 0u8;
     let mut wake_burst_until: Option<Instant> = None;
     while !*shutdown.borrow() {
-        let command = if active_pipe.is_none() {
-            let Ok(command) = commands.recv() else {
-                break;
-            };
-            Some(command)
-        } else {
+        // 一次性排空所有待处理控制命令（不再每次只读一条导致 Detach/Shutdown 滞后）。
+        let mut saw_shutdown = false;
+        loop {
             match commands.try_recv() {
-                Ok(command) => Some(command),
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => None,
-            }
-        };
-        match command {
-            Some(CaptureCommand::Shutdown) => break,
-            Some(CaptureCommand::DetachEncoder) => {
-                active_pipe = None;
-                continue;
-            }
-            Some(CaptureCommand::PrepareSource {
-                monitor,
-                target_width,
-                target_height,
-                prefer_nv12,
-                reply,
-            }) => {
-                capture_failed.store(false, Ordering::Relaxed);
-                active_pipe = None;
-                if capturer
-                    .as_ref()
-                    .is_none_or(|(cached, _)| *cached != monitor)
-                {
-                    capturer = None;
-                    if follow_input_desktop {
-                        let _ = ensure_thread_on_input_desktop();
-                    }
-                    match create_frame_source(&monitor, test_pattern) {
-                        Ok(source) => capturer = Some((monitor, source)),
-                        Err(err) => {
-                            capture_failed.store(true, Ordering::Relaxed);
-                            warn!(error = %err, "初始化屏幕采集器失败");
-                            let _ = reply.send(Err(err));
-                            continue;
-                        }
-                    }
+                Ok(CaptureCommand::Shutdown) => {
+                    saw_shutdown = true;
+                    break;
                 }
-                if let Some((_, source)) = &mut capturer {
-                    let (actual_w, actual_h, actual_fmt) =
-                        source.configure_output(target_width, target_height, prefer_nv12);
-                    let backend = source.backend_name();
-                    let _ = reply.send(Ok((actual_w, actual_h, actual_fmt, backend)));
-                }
-                continue;
-            }
-            Some(CaptureCommand::AttachEncoder {
-                src_width,
-                src_height,
-                pixel_format,
-                pipe,
-            }) => {
-                if capturer.is_none() {
-                    capture_failed.store(true, Ordering::Relaxed);
+                Ok(CaptureCommand::DetachEncoder) => {
+                    if let Some(mut old) = active_pipe.take() {
+                        old.close();
+                    }
+                    // 立即唤醒循环尾部等待，下一轮重新评估管线状态。
                     continue;
                 }
-                active_pipe = Some((src_width, src_height, pixel_format, pipe));
-                // 硬件编码器（如 AMF/NVENC）首帧常需 2-4 帧流水线预热，静止桌面也连续补帧加速首屏出图。
-                warmup_frames = 4;
-                wake_burst_until = None;
-                control.force_capture_wake.store(true, Ordering::Relaxed);
-                continue;
+                Ok(CaptureCommand::PrepareSource {
+                    monitor,
+                    target_width,
+                    target_height,
+                    prefer_nv12,
+                    reply,
+                }) => {
+                    capture_failed.store(false, Ordering::Relaxed);
+                    if let Some(mut old) = active_pipe.take() {
+                        old.close();
+                    }
+                    if capturer
+                        .as_ref()
+                        .is_none_or(|(cached, _)| *cached != monitor)
+                    {
+                        capturer = None;
+                        if follow_input_desktop {
+                            let _ = ensure_thread_on_input_desktop();
+                        }
+                        match create_frame_source(&monitor, test_pattern) {
+                            Ok(source) => capturer = Some((monitor, source)),
+                            Err(err) => {
+                                capture_failed.store(true, Ordering::Relaxed);
+                                warn!(error = %err, "初始化屏幕采集器失败");
+                                let _ = reply.send(Err(err));
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some((_, source)) = &mut capturer {
+                        let (actual_w, actual_h, actual_fmt) =
+                            source.configure_output(target_width, target_height, prefer_nv12);
+                        let backend = source.backend_name();
+                        let _ = reply.send(Ok((actual_w, actual_h, actual_fmt, backend)));
+                    }
+                    continue;
+                }
+                Ok(CaptureCommand::AttachEncoder {
+                    src_width,
+                    src_height,
+                    pixel_format,
+                    pipe,
+                }) => {
+                    if let Some(mut old) = active_pipe.take() {
+                        old.close();
+                    }
+                    if capturer.is_none() {
+                        capture_failed.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    active_pipe = Some(ActivePipeSlot::spawn(
+                        src_width,
+                        src_height,
+                        pixel_format,
+                        pipe,
+                    ));
+                    // 硬件编码器（如 AMF/NVENC）首帧常需 2-4 帧流水线预热，静止桌面也连续补帧加速首屏出图。
+                    warmup_frames = 4;
+                    wake_burst_until = None;
+                    last_frame_written_at = Instant::now();
+                    control.force_capture_wake.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    saw_shutdown = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
             }
-            None => {}
         }
-        let (Some((_, source)), Some((src_w, src_h, expected_fmt, pipe))) =
-            (&mut capturer, &mut active_pipe)
-        else {
+        if saw_shutdown {
+            break;
+        }
+
+        // 写 worker 线程异常退出或外部代际关闭时解绑本槽位（不在采集线程 drop 编码器进程）。
+        if active_pipe.as_ref().is_some_and(|pipe| pipe.writer_failed.load(Ordering::Relaxed)) {
+            debug!("编码器写入 worker 报告失败，解绑采集管道等待编码管线重建");
+            if let Some(mut old) = active_pipe.take() {
+                old.close();
+            }
+            continue;
+        }
+
+        let Some((_, source)) = &mut capturer else {
+            // 尚无编码器挂载时以小间隔休眠等待命令，不阻塞在 recv()（保持 Shutdown 响应 <50ms）。
+            std::thread::sleep(Duration::from_millis(20));
             continue;
         };
+        let Some(pipe) = active_pipe.as_ref() else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let (src_w, src_h, expected_fmt) = (pipe.src_w, pipe.src_h, pipe.pixel_format);
         let tick_start = Instant::now();
         let fps = control
             .live_fps
@@ -2943,7 +3176,7 @@ fn run_capture_thread(
                 height,
                 bgra,
             }) => {
-                if InputPixelFormat::from(*expected_fmt).frame_byte_len(width, height)
+                if InputPixelFormat::from(expected_fmt).frame_byte_len(width, height)
                     != Some(bgra.len())
                 {
                     format_changed = true;
@@ -2969,7 +3202,7 @@ fn run_capture_thread(
                     || wake_burst_until.is_some()
                     || last_frame_written_at.elapsed() >= idle_interval;
                 if !need_repeat {
-                    if source.pixel_format() != *expected_fmt {
+                    if source.pixel_format() != expected_fmt {
                         info!(
                             expected = ?expected_fmt,
                             actual = ?source.pixel_format(),
@@ -2996,7 +3229,7 @@ fn run_capture_thread(
         }
         match pixels {
             Ok(Some((w, h, bgra)))
-                if InputPixelFormat::from(*expected_fmt).frame_byte_len(w, h)
+                if InputPixelFormat::from(expected_fmt).frame_byte_len(w, h)
                     != Some(bgra.len()) =>
             {
                 info!(
@@ -3008,12 +3241,9 @@ fn run_capture_thread(
                 active_pipe = None;
                 continue;
             }
-            Ok(Some((w, h, bgra))) if (w, h) == (*src_w, *src_h) => {
-                if let Err(err) = pipe.write_frame(bgra) {
-                    debug!(error=%err,"编码器输入写入结束");
-                    active_pipe = None;
-                    continue;
-                }
+            Ok(Some((w, h, bgra))) if (w, h) == (src_w, src_h) => {
+                // 仅投递原始帧到容量 1 槽位（O(1) 内存拷贝后立刻返回，不阻塞 FFmpeg stdin 反压）。
+                pipe.slot.offer(bgra);
                 last_frame_written_at = Instant::now();
                 warmup_frames = warmup_frames.saturating_sub(1);
                 frames_in_window += 1;
@@ -3232,7 +3462,10 @@ async fn run_video_pipeline(
         {
             break;
         }
+        // 新编码器已实际交给采集线程后才记录重建时刻，防止编码器未启动即消耗关键帧重建冷却。
+        routing.features.capture.record_encoder_rebuild();
         let mut enc_win_start = Instant::now();
+        let mut last_rtp_sample_at: Option<Instant> = None;
         let mut enc_frames = 0u32;
         let mut encoder_ended = false;
         let mut raw_needs_keyframe = true;
@@ -3266,6 +3499,9 @@ async fn run_video_pipeline(
                         break;
                     };
                     if !unit.is_keyframe && unit.produced_at.elapsed() > MAX_DELTA_FRAME_AGE {
+                        // 输出侧丢弃非关键帧会破坏后续 P 帧参考链，立即标记需要刷新关键帧并请求快速恢复。
+                        raw_needs_keyframe = true;
+                        routing.features.capture.request_keyframe(&routing.cfg_tx, false);
                         continue;
                     }
                     let use_raw = state.transport_mode == MediaTransportMode::WebCodecsDataChannel;
@@ -3298,8 +3534,14 @@ async fn run_video_pipeline(
                         }
                     } else {
                         raw_needs_keyframe = true;
-                        let fps=routing.features.capture.live_fps.load(Ordering::Relaxed).clamp(5,MAX_STREAM_FPS);
-                        let frame_duration=Duration::from_secs_f64(1./f64::from(fps));
+                        let fps = routing.features.capture.live_fps.load(Ordering::Relaxed).clamp(5, MAX_STREAM_FPS);
+                        // 使用真实相邻发送墙钟间隔作为 RTP Sample.duration，避免实际只发 ~19fps 时
+                        // RTP 时间戳仍按目标 60fps 虚增、导致解码端 PTS 与实际到达节奏脱节。
+                        let now_send = Instant::now();
+                        let frame_duration = last_rtp_sample_at
+                            .map(|prev| now_send.saturating_duration_since(prev).min(Duration::from_millis(250)).max(Duration::from_millis(1)))
+                            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(fps)));
+                        last_rtp_sample_at = Some(now_send);
                         let mut wrote_sample = false;
                         if profile == VideoEncodeProfile::default() {
                             if let Err(err) = video_track.write_sample(&Sample {
@@ -3653,17 +3895,16 @@ mod tests {
     fn keyframe_request_thresholds() {
         use KeyframeRequestAction::*;
         for (age, cooldown, wake_ms, initial, expected) in [
-            // 常规 PLI：500ms 内已有自然 IDR 时直接忽略
-            (499, 4000, None, false, IgnoreRecentIdr),
-            (500, 4000, None, false, WakeCaptureOnly),
-            // 1.5s 内或 4s 重建冷却内优先唤醒采集走自然 1s GOP 恢复
-            (1499, 4000, Some(1200), false, WakeCaptureOnly),
-            (1500, 3999, Some(1200), false, WakeCaptureOnly),
-            // 静止桌面首次 PLI 先唤醒采集，避免未经尝试就直接强杀 FFmpeg
-            (5000, 4000, None, false, WakeCaptureOnly),
-            (5000, 4000, Some(1099), false, WakeCaptureOnly),
-            // 唤醒满 1.1s 仍无自然 IDR 且冷却已过，才重建编码器兜底
-            (1500, 4000, Some(1100), false, RebuildEncoder),
+            // 常规 PLI：250ms 内已有自然 IDR 时直接忽略，仅唤醒采集
+            (249, 2000, None, false, IgnoreRecentIdr),
+            (250, 2000, None, false, WakeCaptureOnly),
+            // 1.5s 重建冷却内优先唤醒采集
+            (1500, 1499, Some(500), false, WakeCaptureOnly),
+            // 首次 PLI 先短暂唤醒采集（200ms）尝试免杀进程恢复
+            (5000, 2000, None, false, WakeCaptureOnly),
+            (5000, 2000, Some(199), false, WakeCaptureOnly),
+            // 唤醒满 200ms 仍无自然 IDR 且冷却已过，立即重建编码器兜底
+            (1500, 2000, Some(200), false, RebuildEncoder),
             // 首次建连 / 通道打开保持快速首帧出图
             (599, 4000, None, true, IgnoreRecentIdr),
             (600, 4000, None, true, RebuildEncoder),
@@ -3723,45 +3964,45 @@ mod tests {
         assert!(capture.keyframe_timing.lock().unwrap().last_idr_at.is_some());
         assert!(capture.keyframe_timing.lock().unwrap().wake_started_at.is_none());
 
-        // 即使 RTP 发送路径尚未记录任何 IDR，唤醒超时也必须升级重建，避免静态桌面永久等待。
+        // 即使 RTP 发送路径尚未记录任何 IDR，唤醒超时（>800ms）也必须升级重建，避免静态桌面永久等待。
         {
             let mut state = capture.keyframe_timing.lock().unwrap();
             state.last_idr_at = None;
             state.last_rebuild_at = None;
             state.wake_started_at = Some(
                 Instant::now()
-                    .checked_sub(Duration::from_millis(1150))
-                    .expect("system uptime >= 1.15s"),
+                    .checked_sub(Duration::from_millis(850))
+                    .expect("system uptime >= 0.85s"),
             );
         }
         capture.request_keyframe(&tx, false);
         assert_eq!(tx.borrow().generation, 1);
         assert!(capture.keyframe_timing.lock().unwrap().last_rebuild_at.is_some());
 
-        // 模拟唤醒已持续超 1.1s 且 IDR 过期（None）且无冷却（None） -> 触发重建编码器。
+        // 模拟唤醒已持续超 800ms 且 IDR 过期（None）且无冷却（None） -> 触发重建编码器。
         {
             let mut state = capture.keyframe_timing.lock().unwrap();
             state.last_idr_at = None;
             state.last_rebuild_at = None;
             state.wake_started_at = Some(
                 Instant::now()
-                    .checked_sub(Duration::from_millis(1150))
-                    .expect("system uptime >= 1.15s"),
+                    .checked_sub(Duration::from_millis(850))
+                    .expect("system uptime >= 0.85s"),
             );
         }
         capture.request_keyframe(&tx, false);
         assert_eq!(tx.borrow().generation, 2);
         assert!(capture.keyframe_timing.lock().unwrap().last_rebuild_at.is_some());
 
-        // 刚由 REMB/配置变更触发重建后，4s 冷却期内不会二次重建。
+        // 刚由 REMB/配置变更触发重建后，1.5s 冷却期内不会二次重建。
         capture.record_encoder_rebuild();
         {
             let mut state = capture.keyframe_timing.lock().unwrap();
             state.last_idr_at = None;
             state.wake_started_at = Some(
                 Instant::now()
-                    .checked_sub(Duration::from_millis(1200))
-                    .expect("system uptime >= 1.2s"),
+                    .checked_sub(Duration::from_millis(900))
+                    .expect("system uptime >= 0.9s"),
             );
         }
         capture.request_keyframe(&tx, false);

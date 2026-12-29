@@ -114,6 +114,38 @@ pub fn filter_ui_elements_by_query(
     elements
 }
 
+/// 按交互优先级重排候选控件、截取配额并分配紧凑连续的 `e1..eN` 标识。
+///
+/// 优先级：
+/// 1. `interactive && enabled`（可点击/输入/调用的控件）最高优先；
+/// 2. 有非空名称的文本/标签节点次之（帮助视觉模型理解按钮文字含义）；
+/// 3. 无名称非交互容器最低，仅在剩余配额充足时保留。
+///
+/// 同优先级内部保持原遍历顺序（`sort_by_key` 为稳定排序）。`element_id` 在过滤与截断后统一
+/// 重新编号，保证图中 SoM 标签、提示词列表与 `click_element` 查找表三者严格一致。
+pub(crate) fn prioritize_and_compact_elements(
+    elements: Vec<UiElementNode>,
+    max_nodes: usize,
+    query: Option<&str>,
+) -> Vec<UiElementNode> {
+    let mut filtered = filter_ui_elements_by_query(elements, query);
+    filtered.sort_by_key(|node| {
+        let tier: u8 = if node.interactive && node.enabled {
+            0
+        } else if node.interactive || !node.name.is_empty() {
+            1
+        } else {
+            2
+        };
+        tier
+    });
+    filtered.truncate(max_nodes);
+    for (index, node) in filtered.iter_mut().enumerate() {
+        node.element_id = format!("e{}", index + 1);
+    }
+    filtered
+}
+
 /// 可在任意平台运行的有状态控件树，用于测试语义输入和视觉降级。
 pub struct SyntheticUiTreeProvider {
     fixture: SyntheticFixture,
@@ -294,10 +326,10 @@ impl UiTreeProvider for SyntheticUiTreeProvider {
             }
         };
         let total_visited = elements.len() as u32;
-        let mut elements = filter_ui_elements_by_query(elements, options.query.as_deref());
         let limit = usize::from(options.max_ui_nodes);
-        let truncated = elements.len() > limit;
-        elements.truncate(limit);
+        let filtered_for_truncation = filter_ui_elements_by_query(elements.clone(), options.query.as_deref());
+        let truncated = filtered_for_truncation.len() > limit;
+        let elements = prioritize_and_compact_elements(elements, limit, options.query.as_deref());
         UiTreeSnapshot {
             status: classify_ui_tree_status(&elements),
             window_title: Some("Telekin Demo Workspace".into()),
@@ -660,6 +692,9 @@ mod windows_uia {
             ..UiTreeSnapshot::default()
         };
         let max_nodes = usize::from(options.max_ui_nodes);
+        // 候选池上限放宽到 max_nodes 的 3 倍（上限 MAX_VISITED），先多收候选再按交互优先级筛选配额，
+        // 避免非交互容器（Pane/Group）把 64 个名额吃满导致真正的按钮/输入框一个都没进结果。
+        let candidate_cap = max_nodes.saturating_mul(3).min(MAX_VISITED as usize).max(max_nodes);
         let mut pending = VecDeque::from([(root, 0)]);
         while let Some((element, depth)) = pending.pop_front() {
             if Instant::now() >= deadline {
@@ -667,7 +702,8 @@ mod windows_uia {
             }
             snapshot.total_visited += 1;
             if let Some(mut node) = describe_element(&element, monitor, deadline) {
-                node.element_id = format!("e{}", snapshot.elements.len() + 1);
+                // 此处暂存插入序号，最终排序过滤后再统一分配紧凑连续的 element_id。
+                node.element_id = snapshot.elements.len().to_string();
                 snapshot.elements.push(node);
             }
 
@@ -689,7 +725,7 @@ mod windows_uia {
                     }
                 }
             }
-            if snapshot.total_visited == MAX_VISITED || snapshot.elements.len() == max_nodes {
+            if snapshot.total_visited == MAX_VISITED || snapshot.elements.len() >= candidate_cap {
                 snapshot.truncated |= !pending.is_empty();
                 break;
             }
@@ -701,7 +737,7 @@ mod windows_uia {
             };
         }
         snapshot.elements =
-            filter_ui_elements_by_query(snapshot.elements, options.query.as_deref());
+            prioritize_and_compact_elements(snapshot.elements, max_nodes, options.query.as_deref());
         snapshot.status = classify_ui_tree_status(&snapshot.elements);
         snapshot
     }
@@ -1115,7 +1151,39 @@ mod tests {
         assert_eq!(tree.status, UiTreeStatus::Sparse);
         assert!(tree.truncated);
         assert_eq!(tree.elements.len(), 1);
-        assert_eq!(tree.elements[0].element_id, "e2");
+        assert_eq!(tree.elements[0].element_id, "e1");
+        assert_eq!(tree.elements[0].name, "提交报销");
+    }
+
+    #[test]
+    fn interactive_elements_take_priority_over_non_interactive_containers() {
+        let make = |id: &str, ty: &str, name: &str, interactive: bool| UiElementNode {
+            element_id: id.into(),
+            control_type: ty.into(),
+            name: name.into(),
+            automation_id: None,
+            value: None,
+            is_password: false,
+            enabled: true,
+            focused: false,
+            interactive,
+            rect: UiElementRect { x: 0, y: 0, width: 20, height: 20 },
+            image_rect: None,
+            patterns: if interactive { vec!["invoke".into()] } else { vec![] },
+        };
+        // 先放 6 个无名称非交互容器，再放 4 个交互按钮，限额 4 个时必须全部保留按钮并紧凑编号。
+        let mut nodes = Vec::new();
+        for i in 0..6 {
+            nodes.push(make(&format!("raw{i}"), "Pane", "", false));
+        }
+        for i in 0..4 {
+            nodes.push(make(&format!("btn{i}"), "Button", &format!("按钮{i}"), true));
+        }
+        let out = prioritize_and_compact_elements(nodes, 4, None);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|n| n.control_type == "Button"));
+        let ids: Vec<&str> = out.iter().map(|n| n.element_id.as_str()).collect();
+        assert_eq!(ids, vec!["e1", "e2", "e3", "e4"]);
     }
 
     #[test]

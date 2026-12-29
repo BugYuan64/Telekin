@@ -10,7 +10,8 @@ use telekin_protocol::{
     AgentPoint, ControlOwnershipMode, ControlOwnershipState, EncodedObservationImage,
     HybridObservation, HybridObserveOptions, MonitorInfo, MouseButtonKind, ObservationChannelHint,
     ObservationSnapshotMeta, ObserveMode, TouchEventPhase, TouchPoint, UiElementNode,
-    UiTreeSnapshot, UiTreeStatus, action_requires_observation, map_observation_point_to_native,
+    UiTreeSnapshot, UiTreeStatus, action_channel_hint, action_labels,
+    action_requires_observation, action_status_label, map_observation_point_to_native,
     recommend_observation_channel, validate_agent_request, validate_point_in_bounds,
 };
 
@@ -240,7 +241,7 @@ impl DesktopController {
         {
             return Err((
                 AgentErrorCode::PermissionDenied,
-                "人工已接管并暂停外部 Agent，请在界面重新允许外部 Agent 接入".into(),
+                "人工接管保护中或外部 MCP 已禁用，请显式允许外部 Agent 恢复接入".into(),
             ));
         }
 
@@ -261,6 +262,7 @@ impl DesktopController {
         self.input.release_all();
         self.ownership.epoch = self.ownership.epoch.saturating_add(1);
         self.set_ownership_mode(ControlOwnershipMode::Human);
+        self.ownership.agent_paused = false;
         self.ownership.active_actor = None;
         self.ownership.active_task_id = None;
         self.audit_for_actor(
@@ -292,11 +294,13 @@ impl DesktopController {
     }
 
     /// 立即撤销 Agent 控制权并释放仍按下的键鼠，再发布新的纪元。
+    ///
+    /// 人工接管只把 `agent_paused` 置为 true（内置 Agent 暂停保护标记），不篡改
+    /// `external_agent_allowed`（外部 MCP 独立权限开关由 `set_external_agent_allowed` 管理）。
     pub fn request_human_takeover(&mut self, actor: Option<String>) -> ControlOwnershipState {
         self.ownership.epoch = self.ownership.epoch.saturating_add(1);
         self.set_ownership_mode(ControlOwnershipMode::Human);
         self.ownership.agent_paused = true;
-        self.ownership.external_agent_allowed = false;
         self.ownership.active_actor = actor;
         self.ownership.active_task_id = None;
         self.active_lease = None;
@@ -306,20 +310,22 @@ impl DesktopController {
         self.ownership_state()
     }
 
-    /// 更新外部 Agent 的接入策略，禁止接入时撤销其当前租约。
+    /// 更新外部 Agent 的接入策略。
+    ///
+    /// `external_agent_allowed` 是持久权限策略，人工接管（`request_human_takeover`）只设保护暂停标记
+    /// `agent_paused` 而不再篡改本策略值。用户显式 `allowed=true` 表示明确允许外部 Agent 恢复接入并解除
+    /// 接管保护态；`allowed=false` 则禁止外部 MCP 并撤销当前外部租约（不影响内置 Agent）。
     pub fn set_external_agent_allowed(&mut self, allowed: bool) -> ControlOwnershipState {
         self.ownership.external_agent_allowed = allowed;
         match (allowed, self.ownership.mode) {
             (true, ControlOwnershipMode::Human) => {
                 self.ownership.agent_paused = false;
-                self.ownership.epoch = self.ownership.epoch.saturating_add(1);
             }
             (false, ControlOwnershipMode::ExternalAgent) => {
                 self.active_lease = None;
                 self.input.release_all();
                 self.ownership.epoch = self.ownership.epoch.saturating_add(1);
                 self.set_ownership_mode(ControlOwnershipMode::Human);
-                self.ownership.agent_paused = true;
                 self.ownership.active_actor = None;
                 self.ownership.active_task_id = None;
             }
@@ -334,6 +340,7 @@ impl DesktopController {
     }
 
     /// 向宿主指定的内置 Agent 授权，清理上一控制方遗留的按下状态。
+    #[cfg(test)]
     pub fn grant_agent_control(&mut self, actor: String) -> ControlOwnershipState {
         self.activate_agent_lease(ControlOwnershipMode::BuiltinAgent, actor, None);
         self.ownership_state()
@@ -513,6 +520,21 @@ impl DesktopController {
         Ok(frame)
     }
 
+    pub fn is_human_owned(&self) -> bool {
+        self.ownership.mode == ControlOwnershipMode::Human
+    }
+
+    /// 返回当前匹配指定模式的活跃租约令牌（供 Hub 在会话清理等内部流程释放租约）。
+    pub(crate) fn active_lease_token_for_mode(
+        &self,
+        expected_mode: ControlOwnershipMode,
+    ) -> Option<String> {
+        self.active_lease
+            .as_ref()
+            .filter(|lease| lease.mode == expected_mode)
+            .map(|lease| lease.lease_token.clone())
+    }
+
     fn human_input(&mut self) -> Option<&mut InputInjector> {
         (self.ownership.mode == ControlOwnershipMode::Human).then_some(&mut self.input)
     }
@@ -603,7 +625,8 @@ impl DesktopController {
         self.input.backend_name()
     }
 
-    /// 执行通过宿主授权的 Agent 请求。
+    /// 仅测试夹具使用的无租约动作入口；生产路径统一使用 `execute_leased_agent_request`。
+    #[cfg(test)]
     pub fn execute_agent_request(&mut self, request: &AgentActionRequest) -> AgentActionOutcome {
         self.execute_agent_request_with_dry_run(request, false)
     }
@@ -623,7 +646,7 @@ impl DesktopController {
             reject(&mut outcome, code, message);
             self.audit(
                 &request.request_id,
-                action_kind(&request.action),
+                action_labels(&request.action).0,
                 "rejected",
             );
             return outcome;
@@ -638,15 +661,15 @@ impl DesktopController {
         force_dry_run: bool,
     ) -> AgentActionOutcome {
         let mut outcome = self.action_outcome(request);
-        let kind = action_kind(&request.action);
+        let kind = action_labels(&request.action).0;
         if let Err((code, message)) = validate_agent_request(request) {
             reject(&mut outcome, code, message);
-            self.audit(&request.request_id, kind, status_name(outcome.status));
+            self.audit(&request.request_id, kind, action_status_label(outcome.status));
             return outcome;
         }
         if let Err((code, message)) = self.validate_action_ownership(request) {
             reject(&mut outcome, code, message);
-            self.audit(&request.request_id, kind, status_name(outcome.status));
+            self.audit(&request.request_id, kind, action_status_label(outcome.status));
             return outcome;
         }
         let dry_run =
@@ -669,7 +692,7 @@ impl DesktopController {
             }
             Ok(target) => self.execute_action(&request.action, target, &mut outcome),
         }
-        self.audit(&request.request_id, kind, status_name(outcome.status));
+        self.audit(&request.request_id, kind, action_status_label(outcome.status));
         self.completed_requests.insert(key.clone(), outcome.clone());
         self.completed_order.push_back(key);
         if self.completed_order.len() > COMPLETED_REQUEST_LIMIT
@@ -912,6 +935,16 @@ impl DesktopController {
                     .input
                     .sync_lock_keys(*caps_lock, *num_lock, *scroll_lock),
                 AgentAction::ReleaseAll => self.input.release_all(),
+            AgentAction::Wait { duration_ms } => {
+                // 分片等待以便人类接管信号能在 50ms 内中断等待，不注入任何键鼠事件。
+                let mut remaining = u64::from(*duration_ms);
+                while remaining > 0 && !self.takeover_signal.pending() {
+                    let slice = remaining.min(50);
+                    std::thread::sleep(Duration::from_millis(slice));
+                    remaining -= slice;
+                }
+                0
+            }
                 _ => unreachable!("动作缺少分发分支"),
             }
         };
@@ -1137,58 +1170,12 @@ fn is_observation_action(action: &AgentAction) -> bool {
     )
 }
 
+/// `ObserveHybrid` 的真实通道在执行时由观测推荐结果决定，其余动作委托协议层统一映射。
 fn action_channel(action: &AgentAction) -> Option<ObservationChannelHint> {
-    match action {
-        AgentAction::ObserveHybrid { .. } => None,
-        AgentAction::ScreenshotObserve { .. }
-        | AgentAction::Move { .. }
-        | AgentAction::Click { .. }
-        | AgentAction::DoubleClick { .. }
-        | AgentAction::Drag { .. }
-        | AgentAction::Scroll { .. } => Some(ObservationChannelHint::Vision),
-        AgentAction::ClickElement { .. }
-        | AgentAction::InvokeElement { .. }
-        | AgentAction::SetElementValue { .. } => Some(ObservationChannelHint::UiTree),
-        AgentAction::TypeText { .. }
-        | AgentAction::KeyPress { .. }
-        | AgentAction::Shortcut { .. }
-        | AgentAction::SyncLockKeys { .. }
-        | AgentAction::ClipboardRead
-        | AgentAction::ClipboardWrite { .. }
-        | AgentAction::ReleaseAll => Some(ObservationChannelHint::Hybrid),
-    }
-}
-
-fn action_kind(action: &AgentAction) -> &'static str {
-    match action {
-        AgentAction::ScreenshotObserve { .. } => "screenshot_observe",
-        AgentAction::ObserveHybrid { .. } => "observe_hybrid",
-        AgentAction::ClickElement { .. } => "click_element",
-        AgentAction::InvokeElement { .. } => "invoke_element",
-        AgentAction::SetElementValue { .. } => "set_element_value",
-        AgentAction::Move { .. } => "move",
-        AgentAction::Click { .. } => "click",
-        AgentAction::DoubleClick { .. } => "double_click",
-        AgentAction::Drag { .. } => "drag",
-        AgentAction::Scroll { .. } => "scroll",
-        AgentAction::TypeText { .. } => "type_text",
-        AgentAction::KeyPress { .. } => "key_press",
-        AgentAction::Shortcut { .. } => "shortcut",
-        AgentAction::SyncLockKeys { .. } => "sync_lock_keys",
-        AgentAction::ClipboardRead => "clipboard_read",
-        AgentAction::ClipboardWrite { .. } => "clipboard_write",
-        AgentAction::ReleaseAll => "release_all",
-    }
-}
-
-fn status_name(status: AgentActionStatus) -> &'static str {
-    match status {
-        AgentActionStatus::Observed => "observed",
-        AgentActionStatus::Injected => "injected",
-        AgentActionStatus::DryRun => "dry_run",
-        AgentActionStatus::Rejected => "rejected",
-        AgentActionStatus::Interrupted => "interrupted",
-        AgentActionStatus::PartiallyInjected => "partially_injected",
+    if matches!(action, AgentAction::ObserveHybrid { .. }) {
+        None
+    } else {
+        Some(action_channel_hint(action))
     }
 }
 
@@ -1431,7 +1418,8 @@ mod tests {
         assert_eq!(human.mode, Human);
         assert_eq!(human.epoch, builtin.epoch + 1);
         assert!(human.agent_paused);
-        assert!(!human.external_agent_allowed);
+        // 解耦后：人工接管不篡改 external_agent_allowed 持久权限策略，但设置 agent_paused 保护暂停阻止外部自动重抢。
+        assert!(human.external_agent_allowed);
         assert!(human.active_task_id.is_none());
         assert_eq!(
             controller.release_control(&builtin_token).unwrap_err().0,
@@ -1441,10 +1429,10 @@ mod tests {
             acquire(&mut controller, ExternalAgent).unwrap_err().0,
             AgentErrorCode::PermissionDenied
         );
+        // 用户显式允许外部 Agent 后：解除接管保护（agent_paused=false）且 external_agent_allowed 保持 true。
         let resumed = controller.set_external_agent_allowed(true);
         assert!(!resumed.agent_paused);
         assert!(resumed.external_agent_allowed);
-        assert_eq!(resumed.epoch, human.epoch + 1);
 
         let (external_token, external) = acquire(&mut controller, ExternalAgent).unwrap();
         assert_eq!(external.mode, ExternalAgent);
@@ -1473,17 +1461,19 @@ mod tests {
             controller.release_control(&external_token).unwrap_err().0,
             AgentErrorCode::OwnershipChanged
         );
+        // 接管保护态（agent_paused=true）期间外部 Agent 不得自动重抢，显式允许后才可重新申请。
         assert_eq!(
             acquire(&mut controller, ExternalAgent).unwrap_err().0,
             AgentErrorCode::PermissionDenied
         );
-
         controller.set_external_agent_allowed(true);
         let (token, external) = acquire(&mut controller, ExternalAgent).unwrap();
         let revoked = controller.set_external_agent_allowed(false);
         assert_eq!(revoked.mode, Human);
         assert_eq!(revoked.epoch, external.epoch + 1);
-        assert!(revoked.agent_paused);
+        assert!(!revoked.external_agent_allowed);
+        // 禁止外部权限与人工接管暂停标记解耦：仅由 external_agent_allowed=false 拦截外部接入。
+        assert!(!revoked.agent_paused);
         assert!(revoked.active_actor.is_none() && revoked.active_task_id.is_none());
         assert_eq!(
             controller
@@ -1728,7 +1718,7 @@ mod tests {
                 submit: true,
             },
         ] {
-            let mut request = request(action_kind(&action), action);
+            let mut request = request(action_labels(&action).0, action);
             request.observation_id = Some(observation.meta.observation_id);
             let outcome = controller.execute_agent_request(&request);
             assert_eq!(outcome.status, AgentActionStatus::Rejected);

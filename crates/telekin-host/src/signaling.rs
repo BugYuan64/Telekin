@@ -125,6 +125,8 @@ pub async fn run_host_agent(
     // 统一由被控端运行时确保 Windows UDP 入站放行规则，覆盖桌面壳、服务与 CLI。
     // 无管理员权限时静默失败，不阻塞启动；仅在 Windows 生效。
     let _ = crate::net::ensure_self_firewall_rule();
+    // 后台预热编码能力探测缓存，首连会话无需同步等待 FFmpeg 编码器枚举。
+    crate::rtc::spawn_codec_probe_warmup(&config);
     if let Err(err) = crate::config::migrate_legacy_state() {
         warn!(%err, "迁移旧版主机状态目录失败");
     }

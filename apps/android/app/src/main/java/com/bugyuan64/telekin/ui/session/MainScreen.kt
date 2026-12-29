@@ -488,8 +488,8 @@ fun MainScreen(
                         )
                         CompactStatCell(
                             icon = LucideIcons.Zap,
-                            label = "帧率/目标",
-                            value = "${if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)}/${streamOpts.fps.toInt()} FPS",
+                            label = "渲染/目标",
+                            value = "${renderedFps}/${streamOpts.fps.toInt()} FPS",
                             modifier = Modifier.weight(1f),
                         )
                         CompactStatCell(
@@ -515,8 +515,10 @@ fun MainScreen(
                         )
                         CompactStatCell(
                             icon = LucideIcons.Signal,
-                            label = "码率",
-                            value = String.format(Locale.US, "%.1f Mbps", streamOpts.bitrateKbps.toInt() / 1000.0),
+                            label = "实测码率",
+                            value = stats?.let {
+                                String.format(Locale.US, "%.1f Mbps", it.bitrateKbps.toInt() / 1000.0)
+                            } ?: String.format(Locale.US, "%.1f Mbps", streamOpts.bitrateKbps.toInt() / 1000.0),
                             modifier = Modifier.weight(1f),
                         )
                         CompactStatCell(
