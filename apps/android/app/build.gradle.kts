@@ -77,10 +77,9 @@ android {
         applicationId = "com.bugyuan64.telekin"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1214
-        versionName = "0.12.14"
+        versionCode = 1215
+        versionName = "0.12.15"
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_SIGNALING_WS_URL", "\"$telekinDefaultSignalingUrl\"")
 
         ndk {
@@ -291,7 +290,6 @@ if ((project.findProperty("telekin.verifyUniffiBindings") as? String)?.equals("t
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
-    androidTestImplementation(composeBom)
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -303,7 +301,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")

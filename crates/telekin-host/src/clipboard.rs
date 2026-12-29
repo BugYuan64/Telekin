@@ -347,7 +347,7 @@ pub fn dib_to_png(dib_bytes: &[u8]) -> Result<Vec<u8>, String> {
         for y in 0..h_usize {
             let src_y = if top_down { y } else { h_usize - 1 - y };
             let row = &pixel_data[src_y * row_stride..][..w_usize * 3];
-            for px in row.chunks_exact(3) {
+            for px in row.as_chunks::<3>().0 {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             }
         }
@@ -361,7 +361,7 @@ pub fn dib_to_png(dib_bytes: &[u8]) -> Result<Vec<u8>, String> {
             let src_y = if top_down { y } else { h_usize - 1 - y };
             let row = &pixel_data[src_y * row_stride..][..w_usize * 4];
             if let Some((r_mask, g_mask, b_mask, a_mask)) = bitfields {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                     let r = extract_masked_channel(word, r_mask);
                     let g = extract_masked_channel(word, g_mask);
@@ -378,7 +378,7 @@ pub fn dib_to_png(dib_bytes: &[u8]) -> Result<Vec<u8>, String> {
                     rgba.extend_from_slice(&[r, g, b, a]);
                 }
             } else {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     if px[3] != 0 {
                         has_nonzero_alpha = true;
                     }
@@ -389,7 +389,7 @@ pub fn dib_to_png(dib_bytes: &[u8]) -> Result<Vec<u8>, String> {
 
         // Win32 GDI 32 位 BGRX 截屏常将第 4 字节全部置 0；全零时恢复为不透明避免贴出全透明图。
         if alpha_channel_present && !has_nonzero_alpha {
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
@@ -497,7 +497,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
                 if row.len() < w_usize * 4 {
                     return Err("PNG RGBA 行长度不足".to_string());
                 }
-                for px in row[..w_usize * 4].chunks_exact(4) {
+                for px in row[..w_usize * 4].as_chunks::<4>().0 {
                     dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
             }
@@ -505,7 +505,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
                 if row.len() < w_usize * 3 {
                     return Err("PNG RGB 行长度不足".to_string());
                 }
-                for px in row[..w_usize * 3].chunks_exact(3) {
+                for px in row[..w_usize * 3].as_chunks::<3>().0 {
                     dib.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             }
@@ -513,7 +513,7 @@ pub fn png_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
                 if row.len() < w_usize * 2 {
                     return Err("PNG 灰度透明行长度不足".to_string());
                 }
-                for px in row[..w_usize * 2].chunks_exact(2) {
+                for px in row[..w_usize * 2].as_chunks::<2>().0 {
                     dib.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
             }

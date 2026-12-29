@@ -705,7 +705,7 @@ impl<'a> BitReader<'a> {
 
     fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
-        let magnitude = ((code + 1) / 2) as i32;
+        let magnitude = code.div_ceil(2) as i32;
         if code % 2 == 1 {
             Some(magnitude)
         } else {

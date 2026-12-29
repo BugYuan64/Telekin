@@ -92,7 +92,7 @@ class VideoQueuePolicyTest {
     }
 
     @Test
-    fun dropsStaleDeltasOlderThan120msButNeverDropsStaleKeyframes() {
+    fun dropsStaleDeltasOlderThanExplicitThresholdButNeverDropsStaleKeyframes() {
         val queue = VideoAuQueue(maxDepth = 2, staleDeltaThresholdMs = 120L)
 
         // Stale delta (age = 150ms > 120ms) + fresh delta (age = 50ms <= 120ms)

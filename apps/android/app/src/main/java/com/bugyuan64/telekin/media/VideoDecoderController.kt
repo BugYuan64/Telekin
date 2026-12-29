@@ -1,7 +1,6 @@
 package com.bugyuan64.telekin.media
 
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -164,15 +163,8 @@ class VideoAuQueue(
         return null
     }
 
-    fun peek(): EncodedAu? = synchronized(lock) { items.firstOrNull() }
-
     fun clear() = synchronized(lock) {
         items.clear()
-    }
-
-    fun resetStats() = synchronized(lock) {
-        droppedOverflow = 0L
-        droppedStale = 0L
     }
 
     companion object {
@@ -449,7 +441,6 @@ private data class AttachSurfaceRequest(
 private data class DetachSurfaceRequest(
     val targetSurface: Surface?,
     val targetSurfaceId: Int?,
-    val latch: CountDownLatch?,
     val releaseSurface: Boolean = true,
     val onDetached: (() -> Unit)? = null,
     val completed: AtomicBoolean = AtomicBoolean(false),
@@ -563,7 +554,6 @@ class VideoDecoderController(
         val req = DetachSurfaceRequest(
             targetSurface = surface,
             targetSurfaceId = targetId,
-            latch = null,
             releaseSurface = releaseSurface,
             onDetached = onDetached,
         )
@@ -704,7 +694,8 @@ class VideoDecoderController(
                     )
                     return
                 }
-                // 已不是活跃 Surface（例如 attach 先于 detach 完成），按普通 detach 收尾。
+                // 非活跃 Surface 或解码器已停：标记 detach 并清理（若已不再绑定活跃 Surface，
+                // SurfaceDetachCoordinator 会拒绝释放新解码器，仅释放目标 Surface）。
                 surfaceCoordinator.onDetachRequested(req.targetSurfaceId)
                 finalizeDetachNow(req)
             }
@@ -765,10 +756,10 @@ class VideoDecoderController(
             MSG_RESET -> {
                 auQueue.clear()
                 pendingAttachRequest = null
-                dropDeferredDetach()
                 desiredConfig = null
                 configuredConfig = null
                 stopAndReleaseCodec()
+                dropDeferredDetach()
                 recoveryTracker.reset(waitingForKeyframe = true, overflowBaseline = auQueue.droppedOverflow)
                 stallReported = false
                 disableLowLatencyHints = false
@@ -785,12 +776,12 @@ class VideoDecoderController(
             }
 
             MSG_RELEASE -> {
-                dropDeferredDetach()
                 activeSurface = null
                 activeSurfaceId = null
                 pendingAttachRequest = null
                 desiredConfig = null
                 stopAndReleaseCodec()
+                dropDeferredDetach()
                 (msg.obj as? CountDownLatch)?.countDown()
             }
         }
@@ -810,7 +801,7 @@ class VideoDecoderController(
     private fun completeDetachRequest(req: DetachSurfaceRequest?) {
         if (req == null || req.completed.get()) return
         req.completed.set(true)
-        req.latch?.countDown()
+        workerHandler.removeMessages(MSG_FINALIZE_DEFERRED_DETACH, req)
         if (!req.timedOut.get()) {
             if (req.releaseSurface) {
                 req.targetSurface?.let { runCatching { it.release() } }
@@ -820,18 +811,20 @@ class VideoDecoderController(
     }
 
     /** 会话复位/释放时丢弃尚未等到新 Surface 的延迟 detach，避免旧 Surface 泄漏。 */
+    /** 必须在 `stopAndReleaseCodec()` 之后调用：此时解码器已脱离 Surface，可安全释放。 */
     private fun dropDeferredDetach() {
         val pending = deferredDetach ?: return
         deferredDetach = null
-        if (activeSurface === pending.targetSurface) {
-            activeSurface = null
-            activeSurfaceId = null
-        }
+        workerHandler.removeMessages(MSG_FINALIZE_DEFERRED_DETACH, pending)
         val targetId = pending.targetSurfaceId
         if (targetId != null) {
             surfaceCoordinator.onDetachRequested(targetId)
             surfaceCoordinator.onWorkerHandleDetach(targetId)
             surfaceCoordinator.onWorkerFinishDetach(released.get())
+        }
+        if (activeSurface === pending.targetSurface) {
+            activeSurface = null
+            activeSurfaceId = null
         }
         completeDetachRequest(pending)
     }
@@ -839,6 +832,15 @@ class VideoDecoderController(
     private fun finalizeDetachNow(req: DetachSurfaceRequest?) {
         val target = req?.targetSurface
         val targetId = req?.targetSurfaceId
+        // 若同一目标 Surface 还存在尚未完成的延迟 detach，一并取消定时器并在 codec 停止后完成回调，
+        // 避免延迟请求残留导致 Surface/SurfaceTexture 泄漏。
+        val pendingDeferred = deferredDetach?.takeIf { deferred ->
+            req == null || deferred.targetSurface === target || targetId == null || deferred.targetSurfaceId == targetId
+        }
+        if (pendingDeferred !== null) {
+            deferredDetach = null
+            workerHandler.removeMessages(MSG_FINALIZE_DEFERRED_DETACH, pendingDeferred)
+        }
         try {
             val coordinatorSaysRelease = surfaceCoordinator.onWorkerHandleDetach(targetId)
             if (coordinatorSaysRelease || target == null || activeSurface === target) {
@@ -849,8 +851,10 @@ class VideoDecoderController(
             }
         } finally {
             surfaceCoordinator.onWorkerFinishDetach(released.get())
-            req?.latch?.countDown()
             completeDetachRequest(req)
+            if (pendingDeferred !== req) {
+                completeDetachRequest(pendingDeferred)
+            }
         }
         // A new Surface may have arrived while the previous detach was still pending.
         val pending = pendingAttachRequest

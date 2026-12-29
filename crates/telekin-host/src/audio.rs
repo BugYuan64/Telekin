@@ -299,7 +299,8 @@ fn spawn_opus_encoder(
     processing_mode: AudioProcessingMode,
     tx: mpsc::Sender<Bytes>,
 ) -> Result<(Child, std::process::ChildStdin, thread::JoinHandle<()>), String> {
-    let mut cmd = crate::config::new_hidden_command(ffmpeg_path);
+    let resolved_ffmpeg = crate::config::resolve_ffmpeg_binary(ffmpeg_path);
+    let mut cmd = crate::config::new_hidden_command(&resolved_ffmpeg);
     cmd.args([
         "-hide_banner",
         "-loglevel",

@@ -8,7 +8,6 @@ import com.bugyuan64.telekin.input.computeAdaptivePointerDelta
 import com.bugyuan64.telekin.input.computeAnchoredPinchPan
 import com.bugyuan64.telekin.input.computeContainedVideoRect
 import com.bugyuan64.telekin.input.computeCursorDisplayGeometry
-import com.bugyuan64.telekin.input.computeMobileCursorDp
 import com.bugyuan64.telekin.input.computeTrackpadCursorStep
 import com.bugyuan64.telekin.input.shouldStartTapDrag
 import org.junit.Assert.assertEquals
@@ -135,24 +134,6 @@ class GestureMathTest {
         val fast = computeAdaptivePointerDelta(dx = 60f, dy = 0f, dtMs = 16f, enabled = true)
         assertEquals(60f * 2.2f, fast.first, 0.01f)
         assertEquals(0f, fast.second, 0.0001f)
-    }
-
-    @Test
-    fun computeMobileCursorDp_scalesCompactlyForPhoneAndClampsForTablet() {
-        // 360dp phone landscape video height -> ~12.96dp height (compact ~13dp)
-        val (phoneW, phoneH) = computeMobileCursorDp(360f)
-        assertEquals(12.96f, phoneH, 0.01f)
-        assertEquals(12.96f * 22f / 26f, phoneW, 0.01f)
-
-        // 768dp tablet -> clamped to 18dp max height
-        val (tabletW, tabletH) = computeMobileCursorDp(768f)
-        assertEquals(18f, tabletH, 0.001f)
-        assertEquals(18f * 22f / 26f, tabletW, 0.01f)
-
-        // Tiny/invalid height -> clamped to 12dp floor
-        val (minW, minH) = computeMobileCursorDp(200f)
-        assertEquals(12f, minH, 0.001f)
-        assertEquals(12f * 22f / 26f, minW, 0.01f)
     }
 
     @Test

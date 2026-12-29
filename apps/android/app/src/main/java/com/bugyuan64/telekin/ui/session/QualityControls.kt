@@ -18,9 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,10 +28,10 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +58,7 @@ import com.bugyuan64.telekin.ui.theme.InkButton
 import com.bugyuan64.telekin.ui.theme.InkButtonStyle
 import com.bugyuan64.telekin.ui.theme.InkDivider
 import com.bugyuan64.telekin.ui.theme.InkIcon
-import com.bugyuan64.telekin.ui.theme.InkSwitch
+import com.bugyuan64.telekin.ui.theme.InkSwitchRow
 import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
 import com.bugyuan64.telekin.ui.theme.inkSurface
@@ -230,7 +228,7 @@ fun StreamQualityControls(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val currentWidthCapFps = summary.maxFpsForWidth(activeCodecMime, prefs.defaultMaxWidth)
-                QualitySwitchRow(
+                InkSwitchRow(
                     title = "解锁 120 fps",
                     subtitle = if (currentWidthCapFps in 1..119) {
                         "当前分辨率下本机解码上限为 ${currentWidthCapFps}fps，实际帧率将自动受限"
@@ -245,7 +243,7 @@ fun StreamQualityControls(
                 var bitrateDraft by remember(customBitrate) {
                     mutableStateOf(customBitrate ?: effectiveBitrate)
                 }
-                QualitySwitchRow(
+                InkSwitchRow(
                     title = "自定义码率覆盖",
                     subtitle = if (customBitrate != null) {
                         "当前 ${QualityMath.formatBitrateMbps(customBitrate)}"
@@ -272,7 +270,7 @@ fun StreamQualityControls(
                     )
                 }
 
-                QualitySwitchRow(
+                InkSwitchRow(
                     title = "实验性 10-bit HDR10",
                     subtitle = "当前实现为 8-bit SDR 转 10-bit + BT.2020/PQ 标签；部分设备可能偏色或黑屏，可随时关闭回退 SDR",
                     checked = prefs.experimentalHdr10Enabled,
@@ -541,40 +539,5 @@ private fun InkActionText(
             color = tokens.accentPrimary,
             maxLines = 1,
         )
-    }
-}
-
-@Composable
-private fun QualitySwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val tokens = TelekinTheme.tokens
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = tokens.textPrimary,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
-            )
-        }
-        Box(
-            modifier = Modifier.width(58.dp),
-            contentAlignment = Alignment.CenterEnd,
-        ) {
-            InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
-        }
     }
 }

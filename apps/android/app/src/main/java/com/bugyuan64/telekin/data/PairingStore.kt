@@ -198,8 +198,6 @@ class PairingStore(context: Context) {
         }
     }
 
-    private fun loadBindingsLocked(): List<BoundHostInfo> = loadBindings()
-
     private fun saveBindingsLocked(bindings: List<BoundHostInfo>) {
         memoryBindings = bindings
         val p = prefs ?: return

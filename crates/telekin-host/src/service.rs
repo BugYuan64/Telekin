@@ -826,9 +826,11 @@ mod win {
         let mut env_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let env_ok =
             unsafe { CreateEnvironmentBlock(&mut env_ptr, primary_token, false) }.is_ok();
-        let mut startup = STARTUPINFOW::default();
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        startup.lpDesktop = windows::core::PWSTR(desktop.as_mut_ptr());
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: windows::core::PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
         let mut process_info = PROCESS_INFORMATION::default();
         let created = unsafe {
             CreateProcessAsUserW(

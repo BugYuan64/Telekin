@@ -27,10 +27,9 @@ use tracing::debug;
 
 use crate::controller::{ControllerPeer, PeerInternalEvent};
 use crate::error::{CoreError, CoreResult, error_code_str};
-use crate::input::normalize_touch_mode;
 use crate::types::{
     BoundHost, ControllerIdentity, CoreListener, PairingResult, SessionState, SignalingState,
-    StreamOptions, TouchMode, VideoCodecCapability,
+    StreamOptions, VideoCodecCapability,
 };
 
 /// `telekin-core` 客户端配置。
@@ -1353,9 +1352,4 @@ async fn clear_session(
     } else if expected_session_id.is_none() && matches!(next_state, SessionState::Closed) {
         inner.set_session_state(next_state, None, reason);
     }
-}
-
-#[allow(dead_code)]
-fn _touch_normalize(raw: &str) -> TouchMode {
-    normalize_touch_mode(raw)
 }

@@ -3,8 +3,9 @@
 //! 仅提供：
 //! - 暖白极简主界面：设备状态、允许远程连接开关与「绑定设备」二维码绑定码弹窗；
 //! - 配对弹窗确认（允许本次 / 始终信任 / 拒绝）；
-//! - 齿轮设置抽屉：已绑定手机管理、Windows 服务/Agent IPC 与高级文件目录；
+//! - 齿轮设置抽屉：已绑定手机管理、Windows 服务/Agent IPC、本机数据目录与高级文件目录；
 //! - 固定内置信令服务器与内置裁剪 FFmpeg，普通用户无需修改服务器、编码器或工具路径。
+//!
 //! 所有网络、配对、媒体与输入逻辑都在 Rust 内核 `telekin-host` 中，无网页控制端。
 
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ use telekin_host::signaling::{
     HostAgentStatus, HostCommand, HostRunOptions, PairingDecision, PairingPromptKind,
     run_host_agent,
 };
-use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, MonitorInfo, public_key_fingerprint, validate_signaling_url};
+use telekin_protocol::{DEFAULT_WINDOWS_IPC_PIPE, public_key_fingerprint, validate_signaling_url};
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod system_bridge;
@@ -66,7 +67,7 @@ fn save_settings_file(settings: &HostSettings) -> Result<(), String> {
     let dir = telekin_host::config::state_dir();
     std::fs::create_dir_all(&dir).map_err(|err| format!("创建状态目录失败: {err}"))?;
     let path = settings_path();
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let raw = serde_json::to_vec_pretty(settings).map_err(|err| format!("序列化设置失败: {err}"))?;
     std::fs::write(&tmp, raw).map_err(|err| format!("写入设置失败: {err}"))?;
     std::fs::rename(&tmp, &path).map_err(|err| format!("保存设置失败: {err}"))?;
@@ -116,76 +117,34 @@ struct HostStatusSnapshot {
     message: Option<String>,
     host_id: Option<String>,
     display_name: Option<String>,
-    signaling_url: String,
     qr_svg: Option<String>,
     qr_uri: Option<String>,
     expires_at_ms: Option<u64>,
     fingerprint: Option<String>,
     trusted_controller_count: usize,
-    encoder_label: Option<String>,
-    monitor_count: usize,
     active_controller_name: Option<String>,
 }
 
 impl HostStatusSnapshot {
-    fn initial(monitor_count: usize) -> Self {
+    fn initial() -> Self {
         Self {
             lifecycle: "stopped".to_string(),
             message: None,
             host_id: None,
             display_name: Some(telekin_host::config::default_display_name()),
-            signaling_url: DEFAULT_SIGNALING_URL.to_string(),
             qr_svg: None,
             qr_uri: None,
             expires_at_ms: None,
             fingerprint: None,
             trusted_controller_count: 0,
-            encoder_label: None,
-            monitor_count,
             active_controller_name: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct MonitorDto {
-    index: u32,
-    name: String,
-    width: u32,
-    height: u32,
-    left: i32,
-    top: i32,
-    primary: bool,
-}
-
-impl From<MonitorInfo> for MonitorDto {
-    fn from(monitor: MonitorInfo) -> Self {
-        Self {
-            index: monitor.index,
-            name: monitor.name,
-            width: monitor.width,
-            height: monitor.height,
-            left: monitor.left,
-            top: monitor.top,
-            primary: monitor.primary,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-struct EnvInfo {
-    supported: bool,
-    ffmpeg_available: bool,
-    detected_encoder: Option<String>,
-    error: Option<String>,
-    monitors: Vec<MonitorDto>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct RuntimePlatformInfo {
-    os: String,
     app_version: String,
-    can_embed_host: bool,
     /// 当前实例是否由 Windows 服务在用户会话中启动（此时 UI 负责运行被控端）。
     service_managed: bool,
 }
@@ -194,7 +153,6 @@ struct RuntimePlatformInfo {
 struct TrustedControllerDto {
     controller_id: String,
     controller_name: String,
-    controller_public_key: String,
     fingerprint: String,
     paired_at_ms: u64,
 }
@@ -219,10 +177,21 @@ struct PairingPromptEvent {
 struct ManagerInner {
     app: Mutex<Option<AppHandle>>,
     status: Mutex<HostStatusSnapshot>,
+    generation: std::sync::atomic::AtomicU64,
     pending_prompts: Mutex<HashMap<String, oneshot::Sender<PairingDecision>>>,
 }
 
 impl ManagerInner {
+    fn next_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn emit(&self, event: &str, payload: impl Serialize + Clone) {
         let app = self.app.lock().unwrap_or_else(|err| err.into_inner()).clone();
         if let Some(app) = app {
@@ -244,19 +213,21 @@ pub struct HostManager {
     inner: Arc<ManagerInner>,
     shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     command_tx: Mutex<Option<mpsc::Sender<HostCommand>>>,
+    task_handle: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 impl HostManager {
     fn new() -> Self {
-        let monitor_count = enumerate_monitors(false).len();
         Self {
             inner: Arc::new(ManagerInner {
                 app: Mutex::new(None),
-                status: Mutex::new(HostStatusSnapshot::initial(monitor_count)),
+                status: Mutex::new(HostStatusSnapshot::initial()),
+                generation: std::sync::atomic::AtomicU64::new(0),
                 pending_prompts: Mutex::new(HashMap::new()),
             }),
             shutdown_tx: Mutex::new(None),
             command_tx: Mutex::new(None),
+            task_handle: Mutex::new(None),
         }
     }
 
@@ -276,130 +247,127 @@ impl HostManager {
         if !settings.allow_remote {
             return Err("远程连接已关闭，请先打开「允许远程连接」".into());
         }
-        self.stop();
+        if service_worker_mode() {
+            return Err("Windows 服务接管中，请先卸载/停止服务后再由界面启动被控端".into());
+        }
+        self.stop_and_wait().await;
         let config = build_config(&settings)?;
-        let monitors_snapshot = enumerate_monitors(config.test_pattern);
-        let encoder_info = {
+        let (monitors, encoder) = tokio::task::spawn_blocking({
             let ffmpeg_path = config.ffmpeg_path.clone();
             let encoder_pref = config.encoder;
-            tokio::task::spawn_blocking(move || {
-                (
-                    enumerate_monitors(false),
-                    probe_encoder(&ffmpeg_path, encoder_pref),
-                )
-            })
-            .await
-            .map_err(|err| format!("环境探测失败: {err}"))?
-        };
-        let (monitors, encoder_result) = encoder_info;
-        let monitors = if monitors.is_empty() {
-            monitors_snapshot
-        } else {
-            monitors
-        };
-        let encoder = encoder_result?;
-        let monitor_count = monitors.len();
-
+            let test_pattern = config.test_pattern;
+            move || {
+                let monitors = enumerate_monitors(test_pattern);
+                (monitors, probe_encoder(&ffmpeg_path, encoder_pref))
+            }
+        })
+        .await
+        .map_err(|err| format!("环境探测失败: {err}"))?;
+        let encoder = encoder?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (command_tx, command_rx) = mpsc::channel::<HostCommand>(16);
+        let run_generation = self.inner.next_generation();
         *self.shutdown_tx.lock().unwrap_or_else(|err| err.into_inner()) = Some(shutdown_tx);
         *self.command_tx.lock().unwrap_or_else(|err| err.into_inner()) = Some(command_tx);
 
-        {
-            self.inner.update_status(|status| {
-                status.lifecycle = "connecting".to_string();
-                status.message = None;
-                status.host_id = None;
-                status.display_name = Some(config.display_name.clone());
-                status.signaling_url = config.signaling_url.clone();
-                status.qr_svg = None;
-                status.qr_uri = None;
-                status.expires_at_ms = None;
-                status.fingerprint = None;
-                status.encoder_label = Some(encoder.label().to_string());
-                status.monitor_count = monitor_count;
-                status.active_controller_name = None;
-            });
-        }
+        self.inner.update_status(|status| {
+            status.lifecycle = "connecting".to_string();
+            status.message = None;
+            status.host_id = None;
+            status.display_name = Some(config.display_name.clone());
+            status.qr_svg = None;
+            status.qr_uri = None;
+            status.expires_at_ms = None;
+            status.fingerprint = None;
+            status.active_controller_name = None;
+        });
 
         let inner_status = Arc::clone(&self.inner);
         let inner_prompt = Arc::clone(&self.inner);
         let options = HostRunOptions {
             shutdown: shutdown_rx,
             commands: Some(command_rx),
-            on_status: Arc::new(move |status| match status {
-                HostAgentStatus::Stopped => {
-                    inner_status.update_status(|s| {
-                        s.lifecycle = "stopped".to_string();
-                        s.qr_svg = None;
-                        s.qr_uri = None;
-                        s.expires_at_ms = None;
-                        s.active_controller_name = None;
-                    });
+            on_status: Arc::new(move |status| {
+                // 忽略已停止的旧任务回调，避免把刚启动的新会话状态覆盖成 stopped/error。
+                if inner_status.current_generation() != run_generation {
+                    return;
                 }
-                HostAgentStatus::Connecting => {
-                    inner_status.update_status(|s| {
-                        s.lifecycle = "connecting".to_string();
-                        s.message = None;
-                    });
-                }
-                HostAgentStatus::Online {
-                    host_id,
-                    display_name,
-                    signaling_url,
-                    qr_uri,
-                    qr_svg,
-                    expires_at_ms,
-                    fingerprint,
-                    trusted_controller_count,
-                    qr_payload: _,
-                } => {
-                    inner_status.update_status(|s| {
-                        s.lifecycle = "online".to_string();
-                        s.message = None;
-                        s.host_id = Some(host_id);
-                        s.display_name = Some(display_name);
-                        s.signaling_url = signaling_url;
-                        s.qr_svg = Some(qr_svg);
-                        s.qr_uri = Some(qr_uri);
-                        s.expires_at_ms = Some(expires_at_ms);
-                        s.fingerprint = Some(fingerprint);
-                        s.trusted_controller_count = trusted_controller_count;
-                        s.active_controller_name = None;
-                    });
-                }
-                HostAgentStatus::Controlling {
-                    host_id,
-                    controller_name,
-                    ..
-                } => {
-                    inner_status.update_status(|s| {
-                        s.lifecycle = "controlling".to_string();
-                        s.message = None;
-                        s.host_id = Some(host_id);
-                        s.active_controller_name = Some(controller_name);
-                    });
-                }
-                HostAgentStatus::AlreadyBound {
-                    controller_id,
-                    controller_name,
-                } => {
-                    inner_status.emit(
-                        "host-pairing-already-bound",
-                        PairingAlreadyBoundEvent {
-                            controller_id,
-                            controller_name,
-                        },
-                    );
-                }
-                HostAgentStatus::Error { message } => {
-                    inner_status.update_status(|s| {
-                        s.lifecycle = "error".to_string();
-                        s.message = Some(message);
-                    });
+                match status {
+                    HostAgentStatus::Stopped => {
+                        inner_status.update_status(|s| {
+                            s.lifecycle = "stopped".to_string();
+                            s.qr_svg = None;
+                            s.qr_uri = None;
+                            s.expires_at_ms = None;
+                            s.active_controller_name = None;
+                        });
+                    }
+                    HostAgentStatus::Connecting => {
+                        inner_status.update_status(|s| {
+                            s.lifecycle = "connecting".to_string();
+                            s.message = None;
+                        });
+                    }
+                    HostAgentStatus::Online {
+                        host_id,
+                        display_name,
+                        qr_uri,
+                        qr_svg,
+                        expires_at_ms,
+                        fingerprint,
+                        trusted_controller_count,
+                        ..
+                    } => {
+                        inner_status.update_status(|s| {
+                            s.lifecycle = "online".to_string();
+                            s.message = None;
+                            s.host_id = Some(host_id);
+                            s.display_name = Some(display_name);
+                            s.qr_svg = Some(qr_svg);
+                            s.qr_uri = Some(qr_uri);
+                            s.expires_at_ms = Some(expires_at_ms);
+                            s.fingerprint = Some(fingerprint);
+                            s.trusted_controller_count = trusted_controller_count;
+                            s.active_controller_name = None;
+                        });
+                    }
+                    HostAgentStatus::Controlling {
+                        host_id,
+                        controller_name,
+                        ..
+                    } => {
+                        inner_status.update_status(|s| {
+                            s.lifecycle = "controlling".to_string();
+                            s.message = None;
+                            s.host_id = Some(host_id);
+                            s.active_controller_name = Some(controller_name);
+                        });
+                    }
+                    HostAgentStatus::AlreadyBound {
+                        controller_id,
+                        controller_name,
+                    } => {
+                        inner_status.emit(
+                            "host-pairing-already-bound",
+                            PairingAlreadyBoundEvent {
+                                controller_id,
+                                controller_name,
+                            },
+                        );
+                    }
+                    HostAgentStatus::Error { message } => {
+                        inner_status.update_status(|s| {
+                            s.lifecycle = "error".to_string();
+                            s.message = Some(message);
+                        });
+                    }
                 }
             }),
             on_prompt: Some(Arc::new(move |prompt, reply| {
+                if inner_prompt.current_generation() != run_generation {
+                    let _ = reply.send(PairingDecision::Reject);
+                    return;
+                }
                 let kind = match prompt.kind {
                     PairingPromptKind::NewPairing => "new_pairing",
                     PairingPromptKind::Reconnect => "reconnect",
@@ -420,7 +388,6 @@ impl HostManager {
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .insert(event.request_id.clone(), reply);
-                // 即使主窗口已最小化到托盘，配对/接入确认弹窗也要自动唤起主窗口。
                 let prompt_app = {
                     let guard = inner_prompt.app.lock().unwrap_or_else(|err| err.into_inner());
                     guard.clone()
@@ -432,14 +399,55 @@ impl HostManager {
             })),
         };
 
-        tauri::async_runtime::spawn(async move {
+        let handle = tauri::async_runtime::spawn(async move {
             run_host_agent(config, monitors, encoder, options).await;
         });
+        *self.task_handle.lock().unwrap_or_else(|err| err.into_inner()) = Some(handle);
 
         Ok(self.snapshot())
     }
 
+    /// 发送停止信号并等待后台 agent 任务真正退出（带超时兜底），确保重启/清空不会与旧 WS 会话重叠。
+    async fn stop_and_wait(&self) -> HostStatusSnapshot {
+        self.inner.next_generation();
+        if let Some(tx) = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            let _ = tx.send(true);
+        }
+        *self
+            .command_tx
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
+        self.inner
+            .pending_prompts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
+        let handle = self
+            .task_handle
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await;
+        }
+        self.inner.update_status(|s| {
+            s.lifecycle = "stopped".to_string();
+            s.message = None;
+            s.qr_svg = None;
+            s.qr_uri = None;
+            s.expires_at_ms = None;
+            s.active_controller_name = None;
+        });
+        self.snapshot()
+    }
+
     fn stop(&self) -> HostStatusSnapshot {
+        self.inner.next_generation();
         if let Some(tx) = self
             .shutdown_tx
             .lock()
@@ -466,6 +474,13 @@ impl HostManager {
             s.active_controller_name = None;
         });
         self.snapshot()
+    }
+
+    fn is_agent_running(&self) -> bool {
+        self.shutdown_tx
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
     }
 
     fn send_command(&self, command: HostCommand) -> bool {
@@ -505,21 +520,11 @@ impl HostManager {
 #[derive(Debug, Clone, Serialize)]
 struct HostDataInfo {
     state_dir: String,
-    legacy_state_dir: Option<String>,
-    host_id: Option<String>,
-    trusted_controller_count: usize,
 }
 
-fn host_data_info(manager: &Arc<HostManager>) -> HostDataInfo {
+fn host_data_info() -> HostDataInfo {
     HostDataInfo {
-        state_dir: telekin_host::config::state_dir()
-            .display()
-            .to_string(),
-        legacy_state_dir: telekin_host::config::legacy_state_dir()
-            .filter(|legacy| *legacy != telekin_host::config::state_dir())
-            .map(|legacy| legacy.display().to_string()),
-        host_id: manager.snapshot().host_id,
-        trusted_controller_count: trusted_controllers().len(),
+        state_dir: telekin_host::config::state_dir().display().to_string(),
     }
 }
 
@@ -532,7 +537,6 @@ fn trusted_controllers() -> Vec<TrustedControllerDto> {
             fingerprint: public_key_fingerprint(&entry.controller_public_key).unwrap_or_default(),
             controller_id: entry.controller_id,
             controller_name: entry.controller_name,
-            controller_public_key: entry.controller_public_key,
             paired_at_ms: entry.paired_at_ms,
         })
         .collect()
@@ -580,42 +584,9 @@ fn service_worker_mode() -> bool {
 #[tauri::command]
 fn get_runtime_platform() -> RuntimePlatformInfo {
     RuntimePlatformInfo {
-        os: std::env::consts::OS.to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        can_embed_host: cfg!(target_os = "windows"),
         service_managed: service_worker_mode(),
     }
-}
-
-#[tauri::command]
-async fn probe_env(_ffmpeg_path: Option<String>) -> Result<EnvInfo, String> {
-    // 忽略 WebView 传入的可执行路径，只使用内置/系统解析的 FFmpeg。
-    let ffmpeg = "ffmpeg".to_string();
-    let prefer = EncoderPreference::Auto;
-    tokio::task::spawn_blocking(move || {
-        let monitors = enumerate_monitors(false)
-            .into_iter()
-            .map(MonitorDto::from)
-            .collect();
-        match probe_encoder(&ffmpeg, prefer) {
-            Ok(encoder) => EnvInfo {
-                supported: true,
-                ffmpeg_available: true,
-                detected_encoder: Some(encoder.label().to_string()),
-                error: None,
-                monitors,
-            },
-            Err(err) => EnvInfo {
-                supported: true,
-                ffmpeg_available: false,
-                detected_encoder: None,
-                error: Some(err),
-                monitors,
-            },
-        }
-    })
-    .await
-    .map_err(|err| format!("环境探测失败: {err}"))
 }
 
 #[tauri::command]
@@ -650,8 +621,8 @@ async fn start_host(
 }
 
 #[tauri::command]
-fn stop_host(manager: State<'_, Arc<HostManager>>) -> HostStatusSnapshot {
-    manager.stop()
+async fn stop_host(manager: State<'_, Arc<HostManager>>) -> Result<HostStatusSnapshot, String> {
+    Ok(manager.stop_and_wait().await)
 }
 
 #[tauri::command]
@@ -665,31 +636,43 @@ fn list_trusted_controllers() -> Vec<TrustedControllerDto> {
 }
 
 #[tauri::command]
-fn get_host_data_info(manager: State<'_, Arc<HostManager>>) -> HostDataInfo {
-    host_data_info(manager.inner())
+fn get_host_data_info() -> HostDataInfo {
+    host_data_info()
 }
 
 #[tauri::command]
-fn clear_host_identity_and_bindings(
+async fn clear_host_identity_and_bindings(
     manager: State<'_, Arc<HostManager>>,
 ) -> Result<HostDataInfo, String> {
-    let _ = manager.stop();
-    let dir = telekin_host::config::state_dir();
-    let mut targets = vec![dir];
-    if let Some(legacy) = telekin_host::config::legacy_state_dir()
-        && legacy != telekin_host::config::state_dir()
-    {
-        targets.push(legacy);
+    if service_worker_mode() || external_service_running() {
+        return Err("Windows 服务正在接管被控端，请先卸载或停止 Windows 服务后再清空本机身份与绑定".into());
     }
+    let _ = manager.stop_and_wait().await;
+
+    let current_dir = telekin_host::config::state_dir();
+    let mut targets = vec![current_dir.clone()];
+    for extra in [
+        telekin_host::config::legacy_state_dir(),
+        telekin_host::config::fallback_data_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !targets.contains(&extra) {
+            targets.push(extra);
+        }
+    }
+    let mut errors = Vec::new();
     for target in targets {
         for name in [
             telekin_host::config::HOST_IDENTITY_FILE,
             telekin_host::config::TRUSTED_CONTROLLERS_FILE,
         ] {
             let path = target.join(name);
-            if path.is_file() {
-                std::fs::remove_file(&path)
-                    .map_err(|err| format!("删除 {} 失败: {err}", path.display()))?;
+            if path.is_file()
+                && let Err(err) = std::fs::remove_file(&path)
+            {
+                errors.push(format!("删除 {} 失败: {err}", path.display()));
             }
         }
     }
@@ -701,40 +684,74 @@ fn clear_host_identity_and_bindings(
         status.expires_at_ms = None;
         status.trusted_controller_count = 0;
     });
-    Ok(host_data_info(manager.inner()))
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(host_data_info())
+}
+
+fn external_service_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        telekin_host::service::query_service_status().running
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn ensure_external_service_stopped() -> Result<(), String> {
+    if external_service_running() {
+        Err("Windows 服务正在接管被控端，请先在「系统与 Agent」中停止/卸载服务后再修改绑定".into())
+    } else {
+        Ok(())
+    }
 }
 
 #[tauri::command]
-fn revoke_controller(manager: State<'_, Arc<HostManager>>, controller_id: String) -> bool {
-    let sent = manager.send_command(HostCommand::RevokeController(controller_id.clone()));
-    if !sent {
-        let dir = telekin_host::config::state_dir();
-        let mut store = TrustedControllerStore::load(&dir);
-        if store.remove(&controller_id) {
-            let _ = store.save(&dir);
+fn revoke_controller(
+    manager: State<'_, Arc<HostManager>>,
+    controller_id: String,
+) -> Result<(), String> {
+    ensure_external_service_stopped()?;
+    if manager.is_agent_running() {
+        if manager.send_command(HostCommand::RevokeController(controller_id.clone())) {
+            return Ok(());
         }
-        manager.inner.update_status(|status| {
-            status.trusted_controller_count = trusted_controllers().len();
-        });
-        return true;
+        return Err("被控端命令队列繁忙，请稍后重试".into());
     }
-    sent
+    // 被控端未运行时直接落盘并校验保存结果。
+    let dir = telekin_host::config::state_dir();
+    let mut store = TrustedControllerStore::load(&dir);
+    if store.remove(&controller_id) {
+        store.save(&dir)?;
+    }
+    manager.inner.update_status(|status| {
+        status.trusted_controller_count = trusted_controllers().len();
+    });
+    Ok(())
 }
 
 #[tauri::command]
-fn revoke_all_controllers(manager: State<'_, Arc<HostManager>>) -> bool {
-    let sent = manager.send_command(HostCommand::RevokeAllControllers);
-    if !sent {
-        let dir = telekin_host::config::state_dir();
-        let mut store = TrustedControllerStore::load(&dir);
-        store.clear();
-        let _ = store.save(&dir);
-        manager.inner.update_status(|status| {
-            status.trusted_controller_count = 0;
-        });
-        return true;
+fn revoke_all_controllers(manager: State<'_, Arc<HostManager>>) -> Result<(), String> {
+    ensure_external_service_stopped()?;
+    if manager.is_agent_running() {
+        if manager.send_command(HostCommand::RevokeAllControllers) {
+            return Ok(());
+        }
+        return Err("被控端命令队列繁忙，请稍后重试".into());
     }
-    sent
+    let dir = telekin_host::config::state_dir();
+    let mut store = TrustedControllerStore::load(&dir);
+    if !store.controllers.is_empty() {
+        store.clear();
+        store.save(&dir)?;
+    }
+    manager.inner.update_status(|status| {
+        status.trusted_controller_count = 0;
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -819,7 +836,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_platform,
-            probe_env,
             get_host_settings,
             save_host_settings,
             get_host_status,

@@ -20,10 +20,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-private sealed interface AudioPacket {
-    class Opus(val data: ByteArray, val ptsUs: Long) : AudioPacket
-    class Pcm(val data: ByteArray) : AudioPacket
-}
+private class AudioPacket(val data: ByteArray, val ptsUs: Long)
 
 /**
  * Low-latency 48kHz stereo PCM/Opus audio player backed by [AudioTrack] and Android's
@@ -80,15 +77,7 @@ class AudioPlayer(
      */
     fun enqueueOpus(opusFrame: ByteArray, ptsUs: Long = -1L) {
         if (released.get() || muted || opusFrame.isEmpty()) return
-        offerPacket(AudioPacket.Opus(opusFrame.copyOf(), ptsUs))
-    }
-
-    /**
-     * Non-blocking enqueue of already-decoded 48kHz 16-bit stereo PCM bytes.
-     */
-    fun enqueuePcm(pcm: ByteArray) {
-        if (released.get() || muted || pcm.isEmpty()) return
-        offerPacket(AudioPacket.Pcm(pcm.copyOf()))
+        offerPacket(AudioPacket(opusFrame.copyOf(), ptsUs))
     }
 
     fun setMuted(muted: Boolean) {
@@ -101,16 +90,13 @@ class AudioPlayer(
         }
     }
 
-    fun isMuted(): Boolean = muted
-
-    fun setVolume(volume: Float) {
+        fun setVolume(volume: Float) {
         this.volume = if (volume.isFinite()) volume.coerceIn(0f, 1f) else 1.0f
         if (!released.get()) {
             audioHandler.sendEmptyMessage(MSG_APPLY_GAIN)
         }
     }
 
-    fun getVolume(): Float = volume
 
     /**
      * Toggles Android communication-mode AEC routing (`MODE_IN_COMMUNICATION` +
@@ -195,10 +181,7 @@ class AudioPlayer(
         if (released.get() || muted) return
         while (!released.get() && !muted) {
             val packet = pollPacket() ?: break
-            when (packet) {
-                is AudioPacket.Pcm -> writePcm(packet.data)
-                is AudioPacket.Opus -> decodeAndWriteOpus(packet.data, packet.ptsUs)
-            }
+            decodeAndWriteOpus(packet.data, packet.ptsUs)
         }
     }
 

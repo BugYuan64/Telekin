@@ -1,9 +1,13 @@
 ; Telekin NSIS 卸载清理钩子。
-; 状态数据默认随程序目录保存在 TelekinData；同时清理旧版 %APPDATA%\Telekin
-; 与 Program Files 只读安装场景的 %LOCALAPPDATA%\Telekin 兜底目录，
-; 确保卸载/删除程序后重新安装不会复用旧的主机身份与绑定手机列表。
+; 仅在不处于更新/覆盖安装（$UpdateMode <> 1）时删除绑定数据，避免升级导致重绑；
+; perMachine 卸载下 SetShellVarContext 可能是 all，这里显式切到 current 清理卸载账户的 LocalAppData。
 !macro NSIS_HOOK_POSTUNINSTALL
-  RMDir /r "$INSTDIR\TelekinData"
-  RMDir /r "$APPDATA\Telekin"
-  RMDir /r "$LOCALAPPDATA\Telekin"
+  ${If} $UpdateMode <> 1
+    RMDir /r "$INSTDIR\TelekinData"
+    SetShellVarContext current
+    RMDir /r "$APPDATA\Telekin"
+    RMDir /r "$LOCALAPPDATA\Telekin"
+    SetShellVarContext all
+  ${EndIf}
+  RMDir /REBOOTOK "$INSTDIR"
 !macroend

@@ -270,12 +270,6 @@ class CoreBridge(context: Context) {
     private val _activeBinding = MutableStateFlow<BoundHostInfo?>(null)
     val activeBinding: StateFlow<BoundHostInfo?> = _activeBinding.asStateFlow()
 
-    private val _signalingState = MutableStateFlow(FfiSignalingState.DISCONNECTED)
-    val signalingState: StateFlow<FfiSignalingState> = _signalingState.asStateFlow()
-
-    private val _signalingDetail = MutableStateFlow<String?>(null)
-    val signalingDetail: StateFlow<String?> = _signalingDetail.asStateFlow()
-
     private val _sessionState = MutableStateFlow(FfiSessionState.IDLE)
     val sessionState: StateFlow<FfiSessionState> = _sessionState.asStateFlow()
 
@@ -343,13 +337,10 @@ class CoreBridge(context: Context) {
     val agentRecentTasks: StateFlow<List<FfiAgentTaskReport>> = _agentRecentTasks.asStateFlow()
 
     private val _currentNetworkKind = MutableStateFlow(MobileNetworkKind.UNKNOWN)
-    val currentNetworkKind: StateFlow<MobileNetworkKind> = _currentNetworkKind.asStateFlow()
-
     private val _deviceCodecSummary = MutableStateFlow<SupportedCodecsSummary?>(null)
     val deviceCodecSummary: StateFlow<SupportedCodecsSummary?> = _deviceCodecSummary.asStateFlow()
 
     private val _deviceCodecSupport = MutableStateFlow<DeviceCodecSupportSummary?>(null)
-    val deviceCodecSupport: StateFlow<DeviceCodecSupportSummary?> = _deviceCodecSupport.asStateFlow()
 
     private val _streamClampNotice = MutableStateFlow<String?>(null)
     val streamClampNotice: StateFlow<String?> = _streamClampNotice.asStateFlow()
@@ -379,7 +370,7 @@ class CoreBridge(context: Context) {
         },
         onFrameAvailabilityChanged = { ready ->
             _frameReady.value = ready
-            if (ready) recordConnectionStage("first_frame")
+            if (ready && isSessionActive(_sessionState.value)) recordConnectionStage("first_frame")
         },
     )
 
@@ -394,10 +385,7 @@ class CoreBridge(context: Context) {
     }
 
     private val nativeListener = object : TelekinListener {
-        override fun onSignalingState(state: FfiSignalingState, detail: String?) {
-            _signalingState.value = state
-            _signalingDetail.value = detail
-        }
+        override fun onSignalingState(state: FfiSignalingState, detail: String?) = Unit
 
         override fun onSessionState(state: FfiSessionState, hostId: String?, detail: String?) {
             if (disconnectRequested) return
@@ -424,6 +412,7 @@ class CoreBridge(context: Context) {
                     bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
                 }
                 FfiSessionState.FAILED -> {
+                    resetConnectionTiming(clearSummary = false)
                     stopMicUplink()
                     videoDecoder.resetForSession()
                     audioPlayer.resetSession()
@@ -526,7 +515,7 @@ class CoreBridge(context: Context) {
                 BitmapFactory.decodeByteArray(asset.png, 0, asset.png.size)
             }.getOrNull() ?: return
             _cursorAsset.value = RemoteCursorAsset(
-                shape = _cursorShape.value,
+                shape = asset.shape,
                 image = bitmap.asImageBitmap(),
                 widthPx = asset.width.toInt().takeIf { it > 0 } ?: bitmap.width,
                 heightPx = asset.height.toInt().takeIf { it > 0 } ?: bitmap.height,
@@ -583,6 +572,14 @@ class CoreBridge(context: Context) {
             connectStartedAtMs = SystemClock.elapsedRealtime()
             connectStages.clear()
             _connectionTiming.value = null
+        }
+    }
+
+    private fun resetConnectionTiming(clearSummary: Boolean) {
+        synchronized(connectTimingLock) {
+            connectStartedAtMs = 0L
+            connectStages.clear()
+            if (clearSummary) _connectionTiming.value = null
         }
     }
 
@@ -729,24 +726,19 @@ class CoreBridge(context: Context) {
             if (existingByQr != null) {
                 // 本机已经绑定该电脑：不再向电脑端重复发起配对请求，直接提示已绑定。
                 _bindings.value = pairingStore.loadBindings()
-                _signalingState.value = FfiSignalingState.DISCONNECTED
                 return@withContext Result.success(PairWithQrOutcome(existingByQr, alreadyBound = true))
             }
-            _signalingState.value = FfiSignalingState.CONNECTING
             try {
                 val client = ensureClient()
                 applyIdentity(client)
                 val result: FfiPairingResult = client.pairWithQr(qrUri)
                 if (synchronized(pairingLock) { startedEpoch != pairingEpoch }) {
-                    _signalingState.value = FfiSignalingState.DISCONNECTED
                     return@withContext Result.failure(RuntimeException("配对已取消"))
                 }
-                _signalingState.value = FfiSignalingState.DISCONNECTED
                 val binding = pairingStore.addBinding(result)
                 _bindings.value = pairingStore.loadBindings()
                 Result.success(PairWithQrOutcome(binding, alreadyBound = false))
             } catch (t: Throwable) {
-                _signalingState.value = FfiSignalingState.ERROR
                 val msg = formatThrowable(t, "扫码配对失败")
                 _errorMessage.value = msg
                 Result.failure(RuntimeException(msg, t))
@@ -863,7 +855,7 @@ class CoreBridge(context: Context) {
         }
     }
 
-    fun applyStreamOptions(opts: FfiStreamOptions) {
+    private fun applyStreamOptions(opts: FfiStreamOptions) {
         val (effective, notice) = enforceLocalCapabilities(opts)
         _currentStreamOptions.value = effective
         if (!notice.isNullOrBlank()) {
@@ -1296,23 +1288,12 @@ class CoreBridge(context: Context) {
         }
     }
 
-    fun requestAgentSnapshot() {
-        bridgeScope.launch { runCatching { clientRef?.requestAgentSnapshot() } }
-    }
-
     fun sendPointerMove(x: Double, y: Double) {
         if (!_frameReady.value) return
         val client = clientRef ?: return
         inputScope.launch {
             runCatching { client.sendPointerMove(x.coerceIn(0.0, 1.0), y.coerceIn(0.0, 1.0)) }
         }
-    }
-
-    fun sendPointerRelative(dx: Double, dy: Double) {
-        if (!_frameReady.value) return
-        val client = clientRef ?: return
-        if (!dx.isFinite() || !dy.isFinite()) return
-        inputScope.launch { runCatching { client.sendPointerRelative(dx, dy) } }
     }
 
     fun sendMouseButton(
@@ -1351,13 +1332,6 @@ class CoreBridge(context: Context) {
         val client = clientRef ?: return
         if (code.isBlank()) return
         inputScope.launch { runCatching { client.sendKey(code, pressed) } }
-    }
-
-    fun sendShortcut(codes: List<String>) {
-        if (!_frameReady.value) return
-        val client = clientRef ?: return
-        if (codes.isEmpty()) return
-        inputScope.launch { runCatching { client.sendShortcut(codes) } }
     }
 
     fun sendText(text: String) {
@@ -1472,8 +1446,6 @@ class CoreBridge(context: Context) {
         _errorMessage.value = "无法启动后台会话保活服务（${cause.message ?: "未知错误"}），切到后台后连接可能会中断"
     }
 
-    fun currentHostSummary(): FfiHostSummary? = _hostInfo.value
-
     fun shutdown() {
         if (shutdownCalled) return
         shutdownCalled = true
@@ -1489,6 +1461,7 @@ class CoreBridge(context: Context) {
     }
 
     private fun resetSessionEphemeralState(clearHostId: Boolean) {
+        resetConnectionTiming(clearSummary = true)
         synchronized(decoderFallbackLock) {
             attemptedDecoderFallbackKeys.clear()
         }

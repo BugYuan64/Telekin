@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.12.14)'
+        description: 'Release tag name (e.g. v0.12.15)'
         required: true
-        default: 'v0.12.14'
+        default: 'v0.12.15'
 
 permissions:
   contents: write
@@ -362,15 +362,14 @@ jobs:
           | **Windows (x64)** | 被控端（MSI 安装包） | [下载 ${WIN_MSI}](https://github.com/${REPO}/releases/download/${TAG}/${WIN_MSI}) |
           | **Android (ARM64 + ARMv7)** | 控制端（已签名通用 APK） | [下载 ${AND_APK}](https://github.com/${REPO}/releases/download/${TAG}/${AND_APK}) |
 
-          ### v0.12.14 更新
-          - **Windows 本机数据位置与卸载清理**：主机身份、已绑定手机与设置优先保存在程序目录 \`TelekinData\` 子目录（目录不可写时回退 \`%LOCALAPPDATA%/Telekin/data\`），首次启动自动从旧版 \`%APPDATA%/Telekin\` 迁移并清理；NSIS 卸载钩子清除数据目录，设置页显示实际数据路径并支持「清空本机身份与绑定」。
-          - **Android 竖屏光标与横竖屏切换**：竖屏主页面顶部电脑窗口同步绘制主机真实光标位图/形状/热点/按键反馈，触摸板蓝点跟随主机光标；竖屏与横屏通过 \`MediaCodec.setOutputSurface\` 热切换解码输出，切换方向不再释放重建解码器或重新等待首帧。
-          - **连接加载与帧率稳定性**：主机等待控制端初始 StreamConfig 后再启动编码器，硬件编码器首帧超时缩短至 2 秒并跨会话记忆 libx264 回退；首个 IDR 前不因 REMB 重建编码器；静止画面补帧提升到 5~10 FPS，Android 解码队列深度/抖动阈值放宽到 350ms，连接阶段耗时显示在 HUD 诊断中。
-          - **此前版本修复（含 v0.12.13）**：修复安卓端中键/右键点击传递与反馈——按键按下时即使主机绝对定位失败也继续注入中键/右键事件，避免点击静默丢失；按下与抬起不再只在一帧内闪过后台图标来不及切换，新增按下外观最短可见时长（约 220ms）与轻触震动反馈，横屏中键/右键、悬浮 L/M/R、竖屏中键/右键与虚拟光标按下徽标共用统一视觉状态，图标先切换为点击形态再稳定变回。
-          - **增强输入可诊断性**：安卓端鼠标按键发送失败与首帧前丢弃会在 logcat 记录告警。
-          - **修复 HDR 桌面偏暗/偏色**：Windows HDR 桌面下 DXGI 桌面复制交付的是线性（scRGB）BGRA8 像素，直接编码会使 Android 画面明显偏暗；现按桌面模式自动识别并执行 linear->sRGB 校正（GPU 着色器路径，失败时自动回退 CPU 查表），编码侧写入完整 BT.709 有限范围 VUI 描述，Android 解码器显式声明 BT.709/SDR/limited 颜色元数据。
-          - **全屏状态栏可拖动/可隐藏**：横屏顶部 HUD 支持任意拖动并限制在屏幕范围内；新增隐藏按钮，隐藏后保留可拖动的小胶囊作为恢复入口，原有折叠工具栏与诊断信息保持可用。
-          - **默认信令服务器地址更新**：Windows 被控端与 Android 控制端内置默认信令地址改为 \`wss://remote.yuanhouse.icu/ws\`（信令服务已迁移至独立 Docker 部署：Caddy + telekin-signaling + coturn，协议仍为 v3，无需改动客户端协议）。
+          ### v0.12.15 更新
+          - **全栈代码审核与稳定性加固**：Rust workspace 与 Tauri 桌面壳 \`cargo clippy --all-targets\` 零告警；清理死代码、未调用 FFI/IPC 接口与重复 UI 组件（统一开关行/滑块行、加载动画、鼠标按住手势与首帧看门狗）。
+          - **Windows 数据与安装卸载**：默认状态目录进程内缓存并使用 \`%USERPROFILE%\` 兜底；身份文件增加公私钥一致性校验，损坏或串号时自动备份重建；清空身份同步清理回退目录并等待旧被控任务退出，吊销/解绑写盘失败不再假报成功；NSIS 卸载钩子在覆盖安装/更新（\`\$UpdateMode\`）时保留 \`TelekinData\`，非更新卸载才清理。
+          - **允许本次语义修正与信令非阻塞**：「允许本次」改为仅在当前远程会话期间放行，会话结束即失效（「始终信任」不受影响）；本机配对/重连确认弹窗改为后台并发等待，弹窗期间心跳、会话断开与吊销不再被阻塞。
+          - **音频与编码器修复**：音频 Opus 编码子进程统一解析随包内置 FFmpeg，修复桌面端非开发机系统音频无声问题；首帧超时保护改为直到首个关键帧真正送出才解除，硬件编码器回退结果在会话内保持并仅在相同输出尺寸/像素格式下跨会话限时（10 分钟）复用；\`force_initial\` 关键帧请求同样遵守 2 秒重建预热冷却，避免叠加重建。
+          - **Android 解码与光标稳定性**：修复延迟 Surface detach 与 reset/release 顺序导致的 Surface 泄漏与错位释放风险；光标位图 FFI 显式携带对应 shape，消除跨 DataChannel 乱序时把旧位图贴到新形状的问题；连接阶段计时在失败/断开时重置；移除未使用的 \`material-icons-extended\` 依赖与半死的沉浸直点模式字段。
+          - **此前版本更新（含 v0.12.14 / v0.12.13）**：Windows 本机数据默认存入程序目录 \`TelekinData\`；Android 竖屏同步显示主机真实光标，横竖屏通过 \`MediaCodec.setOutputSurface\` 热切换输出；修复安卓中键/右键点击传递与按下视觉反馈，修复 Windows HDR 桌面偏暗偏色。
+
           - **修复首帧卡加载**：RTP 成功发送关键帧后正确记录 IDR 时间；首个 IDR 未产出时先唤醒采集，超时升级为重建编码器，保留重建冷却，避免静态桌面持续停在“正在加载画面”。
           - **Android 解码恢复**：支持分别补齐缺失的 SPS/PPS；会话复位/强制恢复持续请求关键帧；加载满 5 秒后每 5 秒重试，直到首帧渲染。
           - **唯一签名与构建产物清理**：Android 所有 APK 打包任务（assemble/bundle/install/package）缺少签名配置即 fail-closed，配置后 debug/release 共用同一发布证书；CI 统一由 Gradle 签名并校验 \`apksigner verify --print-certs\`，移除手动二次签名；\`verifyUniffiBindings\` 改用系统临时目录并在校验后删除，\`.gitignore\` 增加 \`*.idsig\`。

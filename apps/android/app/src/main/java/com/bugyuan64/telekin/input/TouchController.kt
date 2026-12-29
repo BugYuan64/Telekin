@@ -4,7 +4,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
-import com.bugyuan64.telekin.data.MobileTouchMode
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -56,8 +55,7 @@ interface TouchActionListener {
 }
 
 /**
- * Native Android [MotionEvent] gesture state machine supporting exclusively
- * [MobileTouchMode.IMMERSIVE] and [MobileTouchMode.TRACKPAD].
+ * Native Android [MotionEvent] gesture state machine for fixed trackpad gestures.
  *
  * Trackpad gesture matrix（与桌面触控板一致）:
  * - 1-finger drag: relative cursor motion (with optional adaptive precision/flick curve).
@@ -80,7 +78,6 @@ class TouchController(
         SCROLL,
     }
 
-    var touchMode: MobileTouchMode = MobileTouchMode.TRACKPAD
     var sensitivity: Float = 1.0f
     var wheelSpeed: Float = 1.0f
     var naturalScroll: Boolean = false
@@ -105,7 +102,7 @@ class TouchController(
     var panY: Float = 0f
         private set
 
-    var isTapDragging: Boolean = false
+    private var isTapDragging: Boolean = false
         private set
 
     private var stageWidth: Float = 1f
@@ -673,8 +670,8 @@ class TouchController(
     }
 
     companion object {
-        const val MIN_ZOOM = 1.0f
-        const val MAX_ZOOM = 4.0f
+        private const val MIN_ZOOM = 1.0f
+        private const val MAX_ZOOM = 4.0f
         const val ZOOM_PAN_THRESHOLD = 1.05f
         private const val ZOOM_SNAP_RESET_THRESHOLD = 1.01f
 

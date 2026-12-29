@@ -40,26 +40,34 @@ pub struct TrustedControllerStore {
     pub controllers: Vec<TrustedController>,
 }
 
+/// 解析并校验身份 JSON：host_id/公钥格式合法，且私钥派生公钥与 `host_public_key` 完全一致。
+fn parse_valid_identity(raw: &str) -> Option<HostIdentity> {
+    let identity: HostIdentity = serde_json::from_str(raw).ok()?;
+    validate_device_id(&identity.host_id).ok()?;
+    telekin_protocol::validate_public_key_b64(&identity.host_public_key).ok()?;
+    let derived = telekin_protocol::ed25519_public_key_from_private(&identity.host_private_key).ok()?;
+    if derived != identity.host_public_key {
+        return None;
+    }
+    Some(identity)
+}
+
 impl HostIdentity {
     pub fn identity_path(state_dir: &Path) -> PathBuf {
-        state_dir.join("host-identity.json")
+        state_dir.join(crate::config::HOST_IDENTITY_FILE)
     }
 
     /// 加载本机身份；不存在时生成新的 Ed25519 身份并写入磁盘。
     pub fn load_or_create(state_dir: &Path, default_display_name: &str) -> Result<Self, String> {
         let path = Self::identity_path(state_dir);
         if path.is_file() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|err| format!("读取主机身份 {} 失败: {err}", path.display()))?;
-            let identity: Self = serde_json::from_str(&raw)
-                .map_err(|err| format!("解析主机身份 {} 失败: {err}", path.display()))?;
-            validate_device_id(&identity.host_id)
-                .map_err(|_| "主机身份 host_id 不合法".to_string())?;
-            telekin_protocol::validate_public_key_b64(&identity.host_public_key)
-                .map_err(|err| format!("主机身份公钥无效: {err}"))?;
-            telekin_protocol::ed25519_public_key_from_private(&identity.host_private_key)
-                .map_err(|err| format!("主机身份私钥无效: {err}"))?;
-            return Ok(identity);
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Some(identity) = parse_valid_identity(&raw) {
+                return Ok(identity);
+            }
+            // 身份文件损坏或公私钥不匹配会导致 HostHello 签名永久失败：备份损坏文件并重新生成。
+            let backup = path.with_extension(format!("corrupt.{}.json.bak", std::process::id()));
+            let _ = std::fs::rename(&path, &backup);
         }
         let (host_public_key, host_private_key) = generate_ed25519_keypair();
         // base64url 字符集（A-Za-z0-9-_）满足 device_id 规则
@@ -80,7 +88,7 @@ impl HostIdentity {
         std::fs::create_dir_all(state_dir)
             .map_err(|err| format!("创建状态目录 {} 失败: {err}", state_dir.display()))?;
         let path = Self::identity_path(state_dir);
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let raw = serde_json::to_vec_pretty(self)
             .map_err(|err| format!("序列化主机身份失败: {err}"))?;
         std::fs::write(&tmp, raw).map_err(|err| format!("写入主机身份失败: {err}"))?;
@@ -145,7 +153,7 @@ pub fn render_qr_svg(uri: &str) -> Result<String, String> {
 
 impl TrustedControllerStore {
     pub fn store_path(state_dir: &Path) -> PathBuf {
-        state_dir.join("trusted-controllers.json")
+        state_dir.join(crate::config::TRUSTED_CONTROLLERS_FILE)
     }
 
     pub fn load(state_dir: &Path) -> Self {
@@ -160,7 +168,7 @@ impl TrustedControllerStore {
         std::fs::create_dir_all(state_dir)
             .map_err(|err| format!("创建状态目录失败: {err}"))?;
         let path = Self::store_path(state_dir);
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let raw = serde_json::to_vec_pretty(self)
             .map_err(|err| format!("序列化受信任手机列表失败: {err}"))?;
         std::fs::write(&tmp, raw).map_err(|err| format!("写入受信任手机列表失败: {err}"))?;
@@ -201,5 +209,40 @@ impl TrustedControllerStore {
             .collect();
         self.controllers.clear();
         ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_or_create_regenerates_mismatched_or_corrupt_identity() {
+        let base = std::env::temp_dir().join(format!(
+            "telekin-identity-test-{}",
+            std::process::id()
+        ));
+        let dir = base.join("a");
+        let other_dir = base.join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let first = HostIdentity::load_or_create(&dir, "PC-A").unwrap();
+        let loaded = HostIdentity::load_or_create(&dir, "PC-A").unwrap();
+        assert_eq!(first.host_id, loaded.host_id);
+
+        let other = HostIdentity::load_or_create(&other_dir, "PC-B").unwrap();
+        let mut tampered = loaded;
+        tampered.host_public_key = other.host_public_key;
+        std::fs::write(HostIdentity::identity_path(&dir), serde_json::to_string(&tampered).unwrap()).unwrap();
+        let regenerated = HostIdentity::load_or_create(&dir, "PC-A").unwrap();
+        assert_ne!(regenerated.host_public_key, tampered.host_public_key);
+        let derived = telekin_protocol::ed25519_public_key_from_private(&regenerated.host_private_key).unwrap();
+        assert_eq!(derived, regenerated.host_public_key);
+
+        std::fs::write(HostIdentity::identity_path(&dir), b"{not valid json").unwrap();
+        let recovered = HostIdentity::load_or_create(&dir, "PC-A").unwrap();
+        assert_ne!(recovered.host_id, regenerated.host_id);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

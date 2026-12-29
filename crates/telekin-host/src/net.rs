@@ -90,7 +90,7 @@ fn blocked_adapter_ips() -> Vec<IpAddr> {
         return Vec::new();
     }
 
-    let mut buffer: Vec<u64> = vec![0; (size as usize + 7) / 8];
+    let mut buffer: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
     let ret = unsafe {
         GetAdaptersAddresses(
             0,

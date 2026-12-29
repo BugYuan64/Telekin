@@ -41,19 +41,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -76,7 +73,9 @@ import com.bugyuan64.telekin.ui.theme.InkButtonStyle
 import com.bugyuan64.telekin.ui.theme.InkDivider
 import com.bugyuan64.telekin.ui.theme.InkIcon
 import com.bugyuan64.telekin.ui.theme.InkIconButton
+import com.bugyuan64.telekin.ui.theme.InkSliderRow
 import com.bugyuan64.telekin.ui.theme.InkSwitch
+import com.bugyuan64.telekin.ui.theme.InkSwitchRow
 import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
@@ -375,43 +374,43 @@ private fun OpsTabContent(
 ) {
     val prefs by coreBridge.prefsStore.state.collectAsState()
 
-    DrawerSectionLabel(icon = LucideIcons.Touchpad, text = "触控板模式")
+    DrawerSectionLabel(icon = LucideIcons.Touchpad, text = "触控手感")
     InkHintCard(
         icon = LucideIcons.MousePointer2,
         text = "单指拖动移动指针 · 轻点左键单击 · 长按左键按住（可拖动） · 右下角按钮为右键/中键",
     )
 
-    SliderRow("指针灵敏度", prefs.pointerSensitivity, 0.25f..3.0f) {
+    InkSliderRow("指针灵敏度", prefs.pointerSensitivity, 0.25f..3.0f) {
         coreBridge.prefsStore.pointerSensitivity = it
     }
-    SliderRow("滚轮速度", prefs.wheelSpeed, 0.25f..3.0f) {
+    InkSliderRow("滚轮速度", prefs.wheelSpeed, 0.25f..3.0f) {
         coreBridge.prefsStore.wheelSpeed = it
     }
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "自然滚动",
         subtitle = "反向滚动方向",
         checked = prefs.naturalScroll,
         onCheckedChange = { coreBridge.prefsStore.naturalScroll = it },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "自适应指针曲线",
         subtitle = "慢速精细移动与快速滑动",
         checked = prefs.adaptivePointerCurve,
         onCheckedChange = { coreBridge.prefsStore.adaptivePointerCurve = it },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "惯性滚动",
         subtitle = "双指滑动松手继续滚动",
         checked = prefs.inertialScroll,
         onCheckedChange = { coreBridge.prefsStore.inertialScroll = it },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "触觉反馈",
         subtitle = "点击/长按轻微震动",
         checked = prefs.hapticFeedback,
         onCheckedChange = { coreBridge.prefsStore.hapticFeedback = it },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "悬浮鼠标按键",
         subtitle = "屏幕悬浮 L/M/R 与滚动条",
         checked = floatingMouseVisible,
@@ -505,19 +504,19 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
         InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
     }
 
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "接收远端声音",
         subtitle = "48kHz 立体声 Opus 低延迟音频",
         checked = prefs.audioEnabled,
         onCheckedChange = { coreBridge.setSessionAudioEnabled(it) },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "语音降噪 / AEC",
         subtitle = "开启语音降噪与动态限幅（非真 AEC）",
         checked = prefs.voiceAec,
         onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "麦克风上行",
         subtitle = if (prefs.micUplinkEnabled) {
             "手机麦克风 16kHz 单声道实时发送到电脑播放"
@@ -533,7 +532,7 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
             }
         },
     )
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "静音被控端扬声器",
         subtitle = "远端播放时不外放声音",
         checked = streamOpts.muteHostAudio,
@@ -544,7 +543,7 @@ private fun DisplayTabContent(coreBridge: CoreBridge) {
         it.isNotBlank() && !it.equals("off", ignoreCase = true)
     } == true
     val privacySupported = featureState?.privacySupported == true
-    DrawerSwitchRow(
+    InkSwitchRow(
         title = "隐私黑屏",
         subtitle = when {
             privacySupported -> "关闭被控端物理显示器画面"
@@ -1371,77 +1370,6 @@ private fun agentStepStatusLabel(status: String): String = when (status) {
     "interrupted" -> "被中断"
     "partially_injected" -> "部分注入"
     else -> status
-}
-
-@Composable
-private fun DrawerSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean = true,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    val tokens = TelekinTheme.tokens
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = if (enabled) tokens.textPrimary else tokens.textSecondary,
-            )
-            Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = tokens.textSecondary)
-        }
-        Box(
-            modifier = Modifier.width(58.dp),
-            contentAlignment = Alignment.CenterEnd,
-        ) {
-            InkSwitch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
-        }
-    }
-}
-
-@Composable
-private fun SliderRow(
-    title: String,
-    value: Float,
-    range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit,
-) {
-    val tokens = TelekinTheme.tokens
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = tokens.textPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = String.format(Locale.US, "%.2f", value),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = tokens.accentPrimary,
-            )
-        }
-        Slider(
-            value = value,
-            onValueChange = onChange,
-            valueRange = range,
-            colors = SliderDefaults.colors(
-                thumbColor = tokens.accentPrimary,
-                activeTrackColor = tokens.accentPrimary,
-                inactiveTrackColor = tokens.textPrimary.copy(alpha = 0.16f),
-                activeTickColor = Color.Transparent,
-                inactiveTickColor = Color.Transparent,
-            ),
-        )
-    }
 }
 
 @Composable

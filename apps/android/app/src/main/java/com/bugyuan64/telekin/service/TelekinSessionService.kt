@@ -12,7 +12,6 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -55,7 +54,6 @@ class TelekinSessionService : LifecycleService() {
     private var isForeground = false
     @Volatile
     private var latestStopStartId = -1
-    private var lastNetworkNotifyMs = 0L
     private var lastNotificationUpdateMs = 0L
     private var lastNotifiedSummary: String? = null
     private var observerJob: Job? = null

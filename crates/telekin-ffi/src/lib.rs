@@ -16,8 +16,7 @@ use telekin_core_impl::{
     FileTransferStatus, HostFeatureState, HostSummary, MediaTransportMode, MonitorInfo,
     MouseButtonKind, PairingResult, PrivacyScreenMode, QualityTier, SessionState, SessionStats,
     SignalingState, StreamOptions, TelekinCoreClient, TouchMode, VideoAccessUnit, VideoCodec,
-    VideoCodecCapability, VideoConfig, effective_bitrate_kbps,
-    normalize_touch_mode as core_normalize_touch_mode,
+    VideoCodecCapability, VideoConfig,
 };
 use telekin_protocol::{generate_ed25519_keypair, public_key_fingerprint};
 
@@ -277,6 +276,7 @@ pub struct FfiCursorState {
 /// 被控端真实光标位图：Kotlin 侧解码 PNG 后按热点与视频缩放绘制。
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiCursorAsset {
+    pub shape: FfiCursorShape,
     pub width: u16,
     pub height: u16,
     pub hotspot_x: i16,
@@ -379,16 +379,6 @@ pub struct FfiBuiltinAgentRequest {
     pub api_base_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
-pub struct FfiTouchPoint {
-    pub id: u32,
-    pub x: f64,
-    pub y: f64,
-    pub pressure: Option<f32>,
-    pub radius_x: Option<f32>,
-    pub radius_y: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -738,10 +728,11 @@ impl From<CursorSnapshot> for FfiCursorState {
     }
 }
 
-impl From<CursorAsset> for FfiCursorAsset {
-    fn from(asset: CursorAsset) -> Self {
+impl FfiCursorAsset {
+    fn from_cursor(shape: CursorShapeKind, asset: CursorAsset) -> Self {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         Self {
+            shape: FfiCursorShape::from(shape),
             width: asset.width,
             height: asset.height,
             hotspot_x: asset.hotspot_x,
@@ -1007,8 +998,8 @@ impl CoreListener for FfiListenerAdapter {
         self.dispatch("on_cursor", || self.listener.on_cursor(cursor));
     }
 
-    fn on_cursor_asset(&self, asset: CursorAsset) {
-        let asset = FfiCursorAsset::from(asset);
+    fn on_cursor_asset(&self, shape: CursorShapeKind, asset: CursorAsset) {
+        let asset = FfiCursorAsset::from_cursor(shape, asset);
         self.dispatch("on_cursor_asset", || self.listener.on_cursor_asset(asset));
     }
 
@@ -1216,21 +1207,6 @@ impl TelekinClient {
         guard_core_result("TelekinClient::cancel_file_transfer", || self.inner.cancel_file_transfer(transfer_id))
     }
 
-    pub fn send_touch_event(&self, phase: String, points: Vec<FfiTouchPoint>) -> Result<(), FfiError> {
-        guard_core_result("TelekinClient::send_touch_event", || {
-            let phase = match phase.trim().to_ascii_lowercase().as_str() {
-                "down" => telekin_protocol::TouchEventPhase::Down,
-                "move" => telekin_protocol::TouchEventPhase::Move,
-                "up" => telekin_protocol::TouchEventPhase::Up,
-                _ => telekin_protocol::TouchEventPhase::Cancel,
-            };
-            let points = points.into_iter().map(|p| telekin_protocol::TouchPoint {
-                id: p.id, x: p.x, y: p.y, pressure: p.pressure, radius_x: p.radius_x, radius_y: p.radius_y,
-            }).collect();
-            self.inner.send_touch_event(phase, points)
-        })
-    }
-
     pub fn request_human_takeover(&self) -> Result<(), FfiError> {
         guard_core_result("TelekinClient::request_human_takeover", || self.inner.request_human_takeover())
     }
@@ -1268,17 +1244,7 @@ impl TelekinClient {
         guard_core_result("TelekinClient::request_agent_snapshot", || self.inner.request_agent_snapshot())
     }
 
-    pub fn effective_stream_options(&self, opts: FfiStreamOptions) -> FfiStreamOptions {
-        guard_ffi_value(
-            "TelekinClient::effective_stream_options",
-            FfiStreamOptions::from(StreamOptions::default()),
-            || FfiStreamOptions::from(self.inner.effective_stream_options(&opts.into())),
-        )
-    }
 
-    pub fn default_mobile_stream_options(&self) -> FfiStreamOptions {
-        FfiStreamOptions::from(StreamOptions::default())
-    }
 
     pub fn shutdown(&self) {
         guard_ffi_value("TelekinClient::shutdown", (), || self.inner.shutdown());
@@ -1299,18 +1265,4 @@ pub fn generate_device_keypair() -> FfiDeviceKeypair {
 #[uniffi::export]
 pub fn device_key_fingerprint(public_key: String) -> String {
     public_key_fingerprint(&public_key).unwrap_or_default()
-}
-
-#[uniffi::export]
-pub fn normalize_touch_mode(raw: String) -> FfiTouchMode {
-    FfiTouchMode::from(core_normalize_touch_mode(&raw))
-}
-
-#[uniffi::export]
-pub fn compute_effective_bitrate_kbps(
-    tier: FfiQualityTier,
-    fps: u32,
-    custom_bitrate_kbps: Option<u32>,
-) -> u32 {
-    effective_bitrate_kbps(tier.into(), fps, custom_bitrate_kbps)
 }

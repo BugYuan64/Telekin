@@ -39,7 +39,8 @@ import com.bugyuan64.telekin.ui.theme.InkCard
 import com.bugyuan64.telekin.ui.theme.InkDivider
 import com.bugyuan64.telekin.ui.theme.InkIcon
 import com.bugyuan64.telekin.ui.theme.InkReveal
-import com.bugyuan64.telekin.ui.theme.InkSwitch
+import com.bugyuan64.telekin.ui.theme.InkSliderRow
+import com.bugyuan64.telekin.ui.theme.InkSwitchRow
 import com.bugyuan64.telekin.ui.theme.InkTitle
 import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
@@ -100,7 +101,7 @@ fun SettingsScreen(
 
         InkReveal(index = 1) {
             SettingsCard(title = "外观", icon = LucideIcons.Palette) {
-                SwitchRow(
+                InkSwitchRow(
                     title = "深色主题",
                     subtitle = "墨黑纸面反转，亮蓝强调保持不变",
                     icon = if (prefs.darkTheme) LucideIcons.Moon else LucideIcons.Sun,
@@ -140,19 +141,19 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
-                SliderSetting(
+                InkSliderRow(
                     title = "指针灵敏度",
                     value = prefs.pointerSensitivity,
                     range = 0.25f..3.0f,
                     onChange = { coreBridge.prefsStore.pointerSensitivity = it },
                 )
-                SliderSetting(
+                InkSliderRow(
                     title = "滚轮速度",
                     value = prefs.wheelSpeed,
                     range = 0.25f..3.0f,
                     onChange = { coreBridge.prefsStore.wheelSpeed = it },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "全屏串流保持高亮度",
                     subtitle = "避免纯黑舞台触发自适应亮度把画面压暗，退出全屏自动还原",
                     icon = LucideIcons.Sun,
@@ -160,7 +161,7 @@ fun SettingsScreen(
                     onCheckedChange = { coreBridge.prefsStore.keepScreenBright = it },
                 )
                 if (prefs.keepScreenBright) {
-                    SliderSetting(
+                    InkSliderRow(
                         title = "串流屏幕亮度",
                         value = prefs.screenBrightness,
                         range = 0.3f..1.0f,
@@ -168,49 +169,49 @@ fun SettingsScreen(
                     )
                 }
                 InkDivider(color = tokens.textPrimary.copy(alpha = 0.24f))
-                SwitchRow(
+                InkSwitchRow(
                     title = "自然滚动",
                     subtitle = "反向滚动方向",
                     icon = LucideIcons.Mouse,
                     checked = prefs.naturalScroll,
                     onCheckedChange = { coreBridge.prefsStore.naturalScroll = it },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "自适应指针曲线",
                     subtitle = "慢速精细移动与快速滑动",
                     icon = LucideIcons.Activity,
                     checked = prefs.adaptivePointerCurve,
                     onCheckedChange = { coreBridge.prefsStore.adaptivePointerCurve = it },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "惯性滚动",
                     subtitle = "双指滑动松手继续滚动",
                     icon = LucideIcons.ScrollText,
                     checked = prefs.inertialScroll,
                     onCheckedChange = { coreBridge.prefsStore.inertialScroll = it },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "触觉反馈",
                     subtitle = "点击/长按轻微震动",
                     icon = LucideIcons.Zap,
                     checked = prefs.hapticFeedback,
                     onCheckedChange = { coreBridge.prefsStore.hapticFeedback = it },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "接收远端声音",
                     subtitle = "48kHz 立体声 Opus 低延迟音频",
                     icon = if (prefs.audioEnabled) LucideIcons.Volume2 else LucideIcons.VolumeX,
                     checked = prefs.audioEnabled,
                     onCheckedChange = { coreBridge.setSessionAudioEnabled(it) },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "语音降噪 / AEC",
                     subtitle = "开启语音降噪与动态限幅（非真 AEC）",
                     icon = if (prefs.voiceAec) LucideIcons.Mic else LucideIcons.MicOff,
                     checked = prefs.voiceAec,
                     onCheckedChange = { coreBridge.setSessionVoiceAec(it) },
                 )
-                SwitchRow(
+                InkSwitchRow(
                     title = "麦克风上行",
                     subtitle = if (prefs.micUplinkEnabled) {
                         "手机麦克风 16kHz 单声道实时发送到电脑播放"
@@ -347,88 +348,6 @@ private fun SettingsCard(
         ) {
             content()
         }
-    }
-}
-
-@Composable
-private fun SwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    icon: ImageVector? = null,
-) {
-    val tokens = TelekinTheme.tokens
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (icon != null) {
-            InkIcon(
-                icon = icon,
-                contentDescription = null,
-                tint = if (checked) tokens.accentPrimary else tokens.textSecondary,
-                size = 18.dp,
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = tokens.textPrimary,
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.textSecondary,
-            )
-        }
-        Box(
-            modifier = Modifier.width(58.dp),
-            contentAlignment = Alignment.CenterEnd,
-        ) {
-            InkSwitch(checked = checked, onCheckedChange = onCheckedChange)
-        }
-    }
-}
-
-@Composable
-private fun SliderSetting(
-    title: String,
-    value: Float,
-    range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit,
-) {
-    val tokens = TelekinTheme.tokens
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = tokens.textPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = String.format(Locale.US, "%.2f", value),
-                style = MaterialTheme.typography.labelSmall,
-                color = tokens.accentPrimary,
-            )
-        }
-        Slider(
-            value = value,
-            onValueChange = onChange,
-            valueRange = range,
-            colors = SliderDefaults.colors(
-                thumbColor = tokens.accentPrimary,
-                activeTrackColor = tokens.accentPrimary,
-                inactiveTrackColor = tokens.textPrimary.copy(alpha = 0.16f),
-                activeTickColor = Color.Transparent,
-                inactiveTickColor = Color.Transparent,
-            ),
-        )
     }
 }
 

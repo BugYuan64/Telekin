@@ -10,7 +10,7 @@ fn main() {
         return;
     }
     #[cfg(target_os = "windows")]
-    if std::env::args_os().skip(1).next().as_deref()
+    if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--service-worker"))
     {
         // 由 Windows 服务在活动用户会话中启动，隐藏主窗口并在托盘/配对提示时显示。

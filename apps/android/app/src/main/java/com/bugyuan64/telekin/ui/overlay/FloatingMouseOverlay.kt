@@ -1,14 +1,10 @@
 package com.bugyuan64.telekin.ui.overlay
 
-import android.view.HapticFeedbackConstants
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,12 +18,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -207,7 +202,11 @@ private fun FloatingMouseButton(
     // 切到「点击」形态再变回；真实发送状态另用 signalPressed 单独跟踪，避免重复发送。
     val visualButtons by MouseController.visualButtons.collectAsState()
     val pressed = button in visualButtons
-    var signalPressed by remember { mutableStateOf(false) }
+    val holdModifier = com.bugyuan64.telekin.ui.session.rememberMouseHoldModifier(
+        button = button,
+        enabled = true,
+        onButton = { btn, down -> latestCallback(btn, down) },
+    )
     val scale by animateFloatAsState(
         targetValue = if (pressed) 0.92f else 1f,
         animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
@@ -224,15 +223,6 @@ private fun FloatingMouseButton(
         label = "mouse-button-fg",
     )
 
-    DisposableEffect(button) {
-        onDispose {
-            if (signalPressed) {
-                signalPressed = false
-                latestCallback(button, false)
-            }
-        }
-    }
-
     Box(
         modifier = Modifier
             .size(sizeDp.dp)
@@ -248,25 +238,7 @@ private fun FloatingMouseButton(
                 seed = label.hashCode(),
                 wobble = 0.9.dp,
             )
-            .pointerInput(button) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    if (!signalPressed) {
-                        signalPressed = true
-                        latestCallback(button, true)
-                        runCatching { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
-                    }
-                    try {
-                        waitForUpOrCancellation()
-                    } finally {
-                        if (signalPressed) {
-                            signalPressed = false
-                            latestCallback(button, false)
-                            runCatching { view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
-                        }
-                    }
-                }
-            }
+            .then(holdModifier)
             .semantics { contentDescription = "$label 鼠标按键" },
         contentAlignment = Alignment.Center,
     ) {

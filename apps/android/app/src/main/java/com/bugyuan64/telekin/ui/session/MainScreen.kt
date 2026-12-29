@@ -1,22 +1,11 @@
 package com.bugyuan64.telekin.ui.session
 
-import android.os.Build
-import android.os.SystemClock
-import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,12 +30,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -54,11 +42,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -70,11 +55,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bugyuan64.telekin.core.CoreBridge
-import com.bugyuan64.telekin.input.HapticCue
 import com.bugyuan64.telekin.input.MouseController
-import com.bugyuan64.telekin.input.NormalizedPoint
 import com.bugyuan64.telekin.input.PointerButton
-import com.bugyuan64.telekin.input.TouchActionListener
 import com.bugyuan64.telekin.input.TouchController
 import com.bugyuan64.telekin.input.computeContainedVideoRect
 import com.bugyuan64.telekin.ui.theme.InkBadge
@@ -89,8 +71,6 @@ import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme
 import com.bugyuan64.telekin.ui.theme.inkSurface
 import com.bugyuan64.telekin.ui.theme.paperDots
-import uniffi.telekin_core.FfiConsentStatus
-import uniffi.telekin_core.FfiQualityTier
 import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
 
@@ -129,17 +109,13 @@ fun MainScreen(
     val cursorHidden by coreBridge.cursorHidden.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
     val lastLocalCursorMoveAtMs = remember { mutableLongStateOf(0L) }
-    var loadingSeconds by remember { mutableStateOf(0) }
 
     val hostName = binding?.hostName ?: hostInfo?.displayName ?: "Windows 电脑"
     val connected = sessionState == FfiSessionState.CONNECTED
-    val pendingConsent = sessionState == FfiSessionState.PENDING_CONSENT ||
-        consentState?.status == FfiConsentStatus.PENDING
+    val pendingConsent = isPendingConsent(sessionState, consentState)
     val connecting = CoreBridge.isSessionActive(sessionState) && !connected
     val inputEnabled = connected && frameReady
-    val failed = sessionState == FfiSessionState.FAILED ||
-        sessionState == FfiSessionState.CLOSED ||
-        sessionState == FfiSessionState.IDLE
+    val failed = sessionState.isFailedOrIdle()
 
     var touchpadSize by remember { mutableStateOf(IntSize.Zero) }
     var previewSize by remember { mutableStateOf(IntSize.Zero) }
@@ -154,49 +130,7 @@ fun MainScreen(
 
     val touchController = remember(coreBridge, view) {
         TouchController(
-            listener = object : TouchActionListener {
-                override fun onCursorMoved(position: NormalizedPoint) {
-                    MouseController.setCursor(position.x, position.y)
-                    lastLocalCursorMoveAtMs.longValue = SystemClock.elapsedRealtime()
-                }
-
-                override fun onRemoteCursorMoved(position: NormalizedPoint) {
-                    MouseController.setCursor(position.x, position.y)
-                }
-
-                override fun onPointerMove(x: Float, y: Float) {
-                    MouseController.moveTo(x, y)
-                }
-
-                override fun onMouseButton(
-                    button: PointerButton,
-                    pressed: Boolean,
-                    x: Float,
-                    y: Float,
-                ) {
-                    MouseController.button(button, pressed, x, y)
-                }
-
-                override fun onMouseWheel(deltaX: Float, deltaY: Float) {
-                    MouseController.wheel(deltaX, deltaY)
-                }
-
-                override fun onViewportTransformChanged(zoom: Float, panX: Float, panY: Float) = Unit
-
-                override fun onHaptic(cue: HapticCue) {
-                    val constant = when (cue) {
-                        HapticCue.TAP -> HapticFeedbackConstants.CLOCK_TICK
-                        HapticCue.LONG_PRESS_LEFT_HOLD -> HapticFeedbackConstants.LONG_PRESS
-                        HapticCue.DRAG_START -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            HapticFeedbackConstants.GESTURE_START
-                        } else {
-                            HapticFeedbackConstants.VIRTUAL_KEY
-                        }
-                        HapticCue.MIDDLE_CLICK -> HapticFeedbackConstants.CONTEXT_CLICK
-                    }
-                    view.performHapticFeedback(constant)
-                }
-            },
+            listener = createTouchActionListener(view, lastLocalCursorMoveAtMs),
             density = density.density,
         )
     }
@@ -224,7 +158,6 @@ fun MainScreen(
 
     LaunchedEffect(prefs, density.density) {
         touchController.density = density.density
-        touchController.touchMode = prefs.touchMode
         touchController.sensitivity = prefs.pointerSensitivity
         touchController.wheelSpeed = prefs.wheelSpeed
         touchController.naturalScroll = prefs.naturalScroll
@@ -251,17 +184,8 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(connected, frameReady) {
-        loadingSeconds = 0
-        if (!connected || frameReady) return@LaunchedEffect
-        while (!coreBridge.frameReady.value) {
-            delay(1000)
-            loadingSeconds += 1
-            if (loadingSeconds >= 5 && loadingSeconds % 5 == 0) {
-                coreBridge.recoverVideoPipeline()
-            }
-        }
-    }
+    val loadingSeconds = FirstFrameWatchdogEffect(coreBridge, active = connected && !frameReady)
+
 
     BackHandler {
         coreBridge.leaveSession()
@@ -363,7 +287,7 @@ fun MainScreen(
                         ) {
                             if (connecting) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    HandSpinner()
+                                    HandLoadingSpinner(size = 30.dp)
                                     Spacer(modifier = Modifier.height(8.dp))
                                     Text(
                                         text = when {
@@ -448,12 +372,7 @@ fun MainScreen(
                                 compact = true,
                                 showCard = false,
                                 darkBackground = true,
-                                detail = when {
-                                    !errorMessage.isNullOrBlank() && loadingSeconds >= 3 -> errorMessage
-                                    loadingSeconds >= 5 -> "已等待 ${loadingSeconds}s · 正在自动重试解码器"
-                                    loadingSeconds >= 2 -> "正在接收首帧 · ${loadingSeconds}s"
-                                    else -> null
-                                },
+                                detail = frameLoadingDetail(errorMessage, loadingSeconds),
                             )
                         }
                     }
@@ -603,14 +522,7 @@ fun MainScreen(
                         CompactStatCell(
                             icon = LucideIcons.Network,
                             label = "码流",
-                            value = when (stats?.icePath?.lowercase(Locale.ROOT)) {
-                                "p2p" -> "P2P"
-                                "lan" -> "LAN"
-                                "ipv6" -> "IPv6"
-                                "relay", "turn" -> "TURN"
-                                null, "", "unknown" -> "--"
-                                else -> stats?.icePath?.uppercase(Locale.ROOT) ?: "--"
-                            },
+                            value = formatIcePathLabel(stats?.icePath, emptyText = "--"),
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -788,7 +700,14 @@ private fun TouchpadMouseButton(
     val view = LocalView.current
     val visualButtons by MouseController.visualButtons.collectAsState()
     val pressed = button in visualButtons
-    var signalPressed by remember { mutableStateOf(false) }
+    val holdModifier = rememberMouseHoldModifier(
+        button = button,
+        enabled = enabled,
+        onButton = { btn, down ->
+            val cur = MouseController.currentCursor
+            MouseController.button(btn, down, cur.x, cur.y)
+        },
+    )
     val fill by animateColorAsState(
         targetValue = if (pressed) tokens.accentPrimary else Color.Transparent,
         animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
@@ -799,43 +718,11 @@ private fun TouchpadMouseButton(
         animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
         label = "touchpad-btn-fg",
     )
-    DisposableEffect(button, enabled) {
-        onDispose {
-            if (signalPressed) {
-                signalPressed = false
-                if (enabled) {
-                    val cur = MouseController.currentCursor
-                    MouseController.button(button, false, cur.x, cur.y)
-                }
-            }
-        }
-    }
     Box(
         modifier = modifier
             .fillMaxHeight()
-            .background(fill)
-            .pointerInput(button, enabled) {
-                if (!enabled) return@pointerInput
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    if (!signalPressed) {
-                        signalPressed = true
-                        val cur = MouseController.currentCursor
-                        MouseController.button(button, true, cur.x, cur.y)
-                        runCatching { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
-                    }
-                    try {
-                        waitForUpOrCancellation()
-                    } finally {
-                        if (signalPressed) {
-                            signalPressed = false
-                            val end = MouseController.currentCursor
-                            MouseController.button(button, false, end.x, end.y)
-                            runCatching { view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK) }
-                        }
-                    }
-                }
-            },
+            .then(holdModifier)
+            .background(fill),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -904,40 +791,4 @@ private fun CompactStatCell(
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-private fun HandSpinner(modifier: Modifier = Modifier) {
-    val tokens = TelekinTheme.tokens
-    val transition = rememberInfiniteTransition(label = "hand-spinner")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "hand-spinner-angle",
-    )
-    Canvas(modifier = modifier.size(30.dp)) {
-        val stroke = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
-        drawCircle(color = tokens.accentPrimary.copy(alpha = 0.25f), style = stroke)
-        rotate(degrees = angle) {
-            drawArc(
-                color = tokens.accentPrimary,
-                startAngle = -80f,
-                sweepAngle = 220f,
-                useCenter = false,
-                style = stroke,
-            )
-        }
-    }
-}
-
-internal fun qualityTierLabel(tier: FfiQualityTier?): String = when (tier) {
-    FfiQualityTier.SMOOTH -> "流畅"
-    FfiQualityTier.HD -> "高清"
-    FfiQualityTier.QHD -> "超清"
-    FfiQualityTier.NATIVE -> "原画"
-    null -> "高清"
 }

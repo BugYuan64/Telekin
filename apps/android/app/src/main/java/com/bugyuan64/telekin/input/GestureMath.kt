@@ -38,11 +38,6 @@ private const val ADAPTIVE_MAX_SPEED_REF = 2.25f
 private const val ADAPTIVE_MIN_GAIN = 0.65f
 private const val ADAPTIVE_MAX_GAIN = 2.20f
 
-private const val CURSOR_HEIGHT_RATIO = 0.036f
-private const val CURSOR_MIN_HEIGHT_DP = 12f
-private const val CURSOR_MAX_HEIGHT_DP = 18f
-private const val CURSOR_ASPECT_WIDTH = 22f
-private const val CURSOR_ASPECT_HEIGHT = 26f
 
 private const val SCROLL_EMA_ALPHA = 0.45f
 private const val SCROLL_DT_MIN_MS = 4f
@@ -199,22 +194,6 @@ fun computeAnchoredPinchPan(
     val rawPanX = finiteOrZero(deltaX) + anchorX - (anchorX - finiteOrZero(currentPanX)) * ratio
     val rawPanY = finiteOrZero(deltaY) + anchorY - (anchorY - finiteOrZero(currentPanY)) * ratio
     return clampPanOffset(rawPanX, rawPanY, stageW, stageH, nextZoom)
-}
-
-/**
- * Computes compact, proportional virtual cursor dimensions `(widthDp, heightDp)` for mobile
- * screens so the cursor stays crisp and never oversized on phones.
- *
- * Formula: `height = clamp(videoHeightDp * 0.036, 12f, 18f)`, `width = height * 22 / 26`.
- */
-fun computeMobileCursorDp(videoHeightDp: Float): Pair<Float, Float> {
-    val heightDp = if (videoHeightDp.isFinite() && videoHeightDp > 0f) {
-        (videoHeightDp * CURSOR_HEIGHT_RATIO).coerceIn(CURSOR_MIN_HEIGHT_DP, CURSOR_MAX_HEIGHT_DP)
-    } else {
-        CURSOR_MIN_HEIGHT_DP
-    }
-    val widthDp = heightDp * CURSOR_ASPECT_WIDTH / CURSOR_ASPECT_HEIGHT
-    return widthDp to heightDp
 }
 
 /** 远端光标在屏幕上的绘制几何（dp），热点以光标位图左上角为原点。 */

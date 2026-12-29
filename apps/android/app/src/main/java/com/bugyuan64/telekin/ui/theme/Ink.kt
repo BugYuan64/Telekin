@@ -38,9 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -109,14 +107,14 @@ private fun roughRoundedRectPath(
     val rBL = (r * (1f + 0.055f * j(74))).coerceAtLeast(2f)
 
     p.moveTo(rTL, n(1))
-    p.quadraticBezierTo(w * 0.5f, -wobble * 0.55f + n(2), w - rTR, n(3))
-    p.quadraticBezierTo(w + n(4), n(5), w + n(6), rTR)
-    p.quadraticBezierTo(w + wobble * 0.6f + n(7), h * 0.5f, w + n(8), h - rBR)
-    p.quadraticBezierTo(w + n(9), h + n(10), w - rBR, h + n(11))
-    p.quadraticBezierTo(w * 0.5f, h + wobble * 0.55f + n(12), rBL, h + n(13))
-    p.quadraticBezierTo(n(14), h + n(15), n(16), h - rBL)
-    p.quadraticBezierTo(-wobble * 0.6f + n(17), h * 0.5f, n(18), rTL)
-    p.quadraticBezierTo(n(19), n(20), rTL, n(1))
+    p.quadraticTo(w * 0.5f, -wobble * 0.55f + n(2), w - rTR, n(3))
+    p.quadraticTo(w + n(4), n(5), w + n(6), rTR)
+    p.quadraticTo(w + wobble * 0.6f + n(7), h * 0.5f, w + n(8), h - rBR)
+    p.quadraticTo(w + n(9), h + n(10), w - rBR, h + n(11))
+    p.quadraticTo(w * 0.5f, h + wobble * 0.55f + n(12), rBL, h + n(13))
+    p.quadraticTo(n(14), h + n(15), n(16), h - rBL)
+    p.quadraticTo(-wobble * 0.6f + n(17), h * 0.5f, n(18), rTL)
+    p.quadraticTo(n(19), n(20), rTL, n(1))
     p.close()
     return p
 }

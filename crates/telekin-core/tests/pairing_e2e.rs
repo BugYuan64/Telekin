@@ -99,7 +99,6 @@ fn windows_host_android_core_qr_pair_and_connect_e2e() {
         std::env::set_var("TELEKIN_STATE_DIR", &temp_dir);
     }
 
-    let real_desktop = std::env::var("TELEKIN_E2E_REAL_DESKTOP").is_ok();
     let prompt_calls = Arc::new(AtomicUsize::new(0));
     let prompt_calls_host = Arc::clone(&prompt_calls);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");

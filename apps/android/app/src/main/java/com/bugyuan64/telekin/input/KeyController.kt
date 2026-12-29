@@ -168,27 +168,6 @@ class KeyController(
         }
     }
 
-    fun sendKey(webCode: String, pressed: Boolean) {
-        if (webCode.isBlank()) return
-        if (pressed) {
-            pressedCodes.add(webCode)
-        } else {
-            pressedCodes.remove(webCode)
-        }
-        listener.onKey(webCode, pressed)
-    }
-
-    fun tapKey(webCode: String) {
-        if (webCode.isBlank()) return
-        listener.onKey(webCode, pressed = true)
-        listener.onKey(webCode, pressed = false)
-    }
-
-    fun dispatchText(text: String) {
-        if (text.isEmpty()) return
-        listener.onTextCommit(text)
-    }
-
     /** Releases all locally tracked pressed keys in reverse order. */
     fun releaseAll() {
         if (pressedCodes.isEmpty()) return

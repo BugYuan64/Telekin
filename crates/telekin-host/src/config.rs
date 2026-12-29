@@ -563,21 +563,32 @@ fn resolve_state_dir_from(
 /// 3. `%LOCALAPPDATA%\Telekin\data`（Program Files 等只读目录的兜底）；
 /// 4. 非 Windows 保持 `~/.config/telekin`。
 pub fn state_dir() -> PathBuf {
+    // 环境变量显式指定时不缓存，确保测试或外部脚本改变量后立即生效。
     if let Some(dir) = non_empty_env(STATE_DIR_ENV) {
         return PathBuf::from(dir);
     }
+    // 默认路径做进程内缓存，避免每次读取设置都写探针磁盘文件，或杀软扫描导致两次返回不同目录。
+    static DEFAULT_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DEFAULT_DIR
+        .get_or_init(resolve_default_state_dir)
+        .clone()
+}
+
+fn resolve_default_state_dir() -> PathBuf {
     #[cfg(windows)]
     {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let local_appdata = non_empty_env("LOCALAPPDATA").map(PathBuf::from);
-        let home = non_empty_env("HOME").map(PathBuf::from);
-        return resolve_state_dir_from(
+        let home = non_empty_env("USERPROFILE")
+            .or_else(|| non_empty_env("HOME"))
+            .map(PathBuf::from);
+        resolve_state_dir_from(
             exe_dir.as_deref(),
             local_appdata.as_deref(),
             home.as_deref(),
-        );
+        )
     }
     #[cfg(not(windows))]
     {
@@ -593,6 +604,18 @@ pub fn legacy_state_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         non_empty_env("APPDATA").map(|dir| PathBuf::from(dir).join("Telekin"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 清空身份时可能需要一并清理的其他已知目录（当前目录与 `%APPDATA%` 之外的 LOCALAPPDATA 回退目录）。
+pub fn fallback_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        non_empty_env("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Telekin").join("data"))
     }
     #[cfg(not(windows))]
     {
@@ -659,11 +682,6 @@ fn migrate_legacy_state_dirs(legacy: &Path, target: &Path) -> Result<usize, Stri
     // 只有在旧目录为空时才移除它，不触碰用户其他文件。
     let _ = std::fs::remove_dir(legacy);
     Ok(migrated)
-}
-
-/// 从命令行构建配对/被控配置（用于新前端与测试）。
-pub fn default_pair_ttl_secs_value() -> u64 {
-    default_pair_ttl_secs()
 }
 
 

@@ -15,7 +15,7 @@ use telekin_protocol::{
 };
 
 use crate::capture::{CapturedFrame, create_frame_source, enumerate_monitors};
-use crate::clipboard::{ClipboardBridge, ClipboardPayload};
+use crate::clipboard::ClipboardBridge;
 use crate::input::{InputBackend, InputInjector, map_web_code_to_win_key};
 use crate::observation_image::{
     compute_scaled_dimensions, encode_observation_image, populate_element_image_rects,
@@ -601,41 +601,6 @@ impl DesktopController {
     /// 返回当前键鼠注入后端标识（如 `"virtual_hid"` 或 `"send_input"`）。
     pub fn input_backend_name(&self) -> &'static str {
         self.input.backend_name()
-    }
-
-    /// 将人类控制端的剪贴板变更交给统一的权限和回环管理。
-    pub fn human_clipboard_sync(&mut self, text: &str) -> Result<bool, String> {
-        if self.ownership.mode == ControlOwnershipMode::Human {
-            return self.clipboard.apply_remote_text(text);
-        }
-        Ok(false)
-    }
-
-    /// 将人类控制端的富剪贴板（文本 + HTML + PNG 图片）写入主机剪贴板。
-    pub fn human_clipboard_sync_payload(
-        &mut self,
-        payload: &ClipboardPayload,
-    ) -> Result<bool, String> {
-        if self.ownership.mode == ControlOwnershipMode::Human {
-            return self.clipboard.apply_remote_payload(payload);
-        }
-        Ok(false)
-    }
-
-    /// 轮询可同步给人类控制端的纯文本剪贴板变化（保留向后兼容），与 Agent 写入串行执行。
-    pub fn poll_human_clipboard(&self) -> Option<(u64, String)> {
-        if self.ownership.mode == ControlOwnershipMode::Human {
-            return self.clipboard.poll_local_change();
-        }
-        None
-    }
-
-    /// 轮询可同步给人类控制端的富剪贴板变化（文本 + HTML + PNG 图片）。
-    pub fn poll_human_clipboard_payload(&self) -> Option<(u64, ClipboardPayload)> {
-        if self.ownership.mode == ControlOwnershipMode::Human {
-            return self.clipboard.poll_local_payload_change();
-        }
-        None
     }
 
     /// 执行通过宿主授权的 Agent 请求。

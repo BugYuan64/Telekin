@@ -39,7 +39,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -70,7 +69,6 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -644,14 +642,14 @@ private fun QrScannerOverlay(
         val wobble = sin(scanProgress * 6.28318f) * jitter
         val roughFrame = Path().apply {
             moveTo(left + radius, top + wobble * 0.6f)
-            quadraticBezierTo(left + side * 0.5f, top - wobble, left + side - radius, top + wobble * 0.4f)
-            quadraticBezierTo(left + side + wobble, top + wobble * 0.3f, left + side + wobble * 0.5f, top + radius)
-            quadraticBezierTo(left + side + wobble, top + side * 0.5f, left + side - wobble * 0.4f, top + side - radius)
-            quadraticBezierTo(left + side + wobble * 0.3f, top + side + wobble * 0.5f, left + side - radius, top + side + wobble * 0.4f)
-            quadraticBezierTo(left + side * 0.5f, top + side + wobble, left + radius, top + side - wobble * 0.3f)
-            quadraticBezierTo(left - wobble, top + side - wobble * 0.3f, left - wobble * 0.4f, top + side - radius)
-            quadraticBezierTo(left - wobble * 0.8f, top + side * 0.5f, left + wobble * 0.4f, top + radius)
-            quadraticBezierTo(left - wobble * 0.2f, top - wobble * 0.4f, left + radius, top + wobble * 0.6f)
+            quadraticTo(left + side * 0.5f, top - wobble, left + side - radius, top + wobble * 0.4f)
+            quadraticTo(left + side + wobble, top + wobble * 0.3f, left + side + wobble * 0.5f, top + radius)
+            quadraticTo(left + side + wobble, top + side * 0.5f, left + side - wobble * 0.4f, top + side - radius)
+            quadraticTo(left + side + wobble * 0.3f, top + side + wobble * 0.5f, left + side - radius, top + side + wobble * 0.4f)
+            quadraticTo(left + side * 0.5f, top + side + wobble, left + radius, top + side - wobble * 0.3f)
+            quadraticTo(left - wobble, top + side - wobble * 0.3f, left - wobble * 0.4f, top + side - radius)
+            quadraticTo(left - wobble * 0.8f, top + side * 0.5f, left + wobble * 0.4f, top + radius)
+            quadraticTo(left - wobble * 0.2f, top - wobble * 0.4f, left + radius, top + wobble * 0.6f)
             close()
         }
         drawPath(
@@ -676,7 +674,7 @@ private fun QrScannerOverlay(
             val wob = sin(scanProgress * 6.28318f * 2f + seed) * 1.6f
             val p = Path().apply {
                 moveTo(cornerX + dx * radius, cornerY + wob * 0.5f)
-                quadraticBezierTo(
+                quadraticTo(
                     cornerX + dx * radius * 0.45f,
                     cornerY + dy * radius * 0.45f,
                     cornerX + wob * 0.4f,
@@ -729,7 +727,7 @@ private fun QrScannerOverlay(
                 )
                 val beam = Path().apply {
                     moveTo(beamLeft, beamY + sweep * 0.4f)
-                    quadraticBezierTo(
+                    quadraticTo(
                         (beamLeft + beamRight) / 2f,
                         beamY - 1.8.dp.toPx() + sweep,
                         beamRight,

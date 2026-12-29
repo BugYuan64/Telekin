@@ -38,7 +38,6 @@ struct Runtime {
 pub struct OnlineHost {
     pub conn_id: String,
     pub host_id: String,
-    pub public_key: String,
     pub display_name: String,
     pub monitors: Vec<MonitorInfo>,
     pub capabilities: HostCapabilities,
@@ -61,7 +60,6 @@ struct SessionRecord {
     host_conn_id: String,
     controller_conn_id: String,
     controller_id: String,
-    controller_name: String,
 }
 
 /// 主机上线参数。
@@ -130,7 +128,6 @@ impl SignalingState {
             OnlineHost {
                 conn_id: conn_id.to_string(),
                 host_id: reg.host_id,
-                public_key: reg.host_public_key,
                 display_name: reg.display_name,
                 monitors: reg.monitors,
                 capabilities: reg.capabilities,
@@ -492,7 +489,6 @@ impl SignalingState {
             host_conn_id: host.conn_id.clone(),
             controller_conn_id: conn_id.to_string(),
             controller_id: controller_id.clone(),
-            controller_name: controller_name.clone(),
         };
         if let Some(host) = runtime.hosts.get_mut(host_id) {
             host.active_session_id = Some(session_id.clone());
@@ -658,25 +654,7 @@ impl SignalingState {
             .retain(|_, cid| cid != conn_id);
     }
 
-    /// 转发主机侧对特定会话的关闭消息（主机发起的 SessionClose 由 `close_session` 处理，
-    /// 此方法仅用于主机在拒绝/失败时通知对端）。
-    pub async fn notify_controller_session_close(
-        &self,
-        host_conn_id: &str,
-        session_id: &str,
-        reason: Option<String>,
-    ) {
-        let mut runtime = self.runtime.write().await;
-        let Some(session) = runtime.sessions.get(session_id) else {
-            return;
-        };
-        if session.host_conn_id != host_conn_id {
-            return;
-        }
-        close_session_locked(&mut runtime, session_id, reason.as_deref());
-    }
 }
-
 fn send_to_controller(
     runtime: &Runtime,
     conn_id: &str,
@@ -709,26 +687,4 @@ fn close_session_locked(runtime: &mut Runtime, session_id: &str, reason: Option<
     if let Some(ctrl) = runtime.controllers.get(&session.controller_conn_id) {
         let _ = ctrl.tx.try_send(close);
     }
-}
-
-/// 控制端连接元数据校验辅助（供 ws 层检查）。
-impl SignalingState {
-    pub async fn controller_metadata(
-        &self,
-        conn_id: &str,
-    ) -> Option<(Option<String>, Option<String>, Option<String>)> {
-        let runtime = self.runtime.read().await;
-        runtime.controllers.get(conn_id).map(|c| {
-            (
-                c.host_id.clone(),
-                c.controller_id.clone(),
-                c.controller_name.clone(),
-            )
-        })
-    }
-}
-
-#[allow(dead_code)]
-fn _session_fields_used(session: &SessionRecord) -> (&str, &str) {
-    (&session.controller_name, &session.controller_id)
 }

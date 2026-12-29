@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use telekin_protocol::{
-    ErrorCode, HostCapabilities, HostSummary, IceServerConfig, MonitorInfo, PairingQrPayload,
+    ErrorCode, HostCapabilities, IceServerConfig, MonitorInfo,
     SignalingMessage, auth_proof_sig_message, ed25519_sign, ed25519_verify, host_authorized_sig_message,
     host_hello_sig_message, now_unix_ms, pair_accepted_sig_message, public_key_fingerprint,
     random_token_b64, validate_device_id, validate_public_key_b64,
@@ -28,19 +28,6 @@ use crate::encoder::ResolvedEncoder;
 use crate::identity::{HostIdentity, PairingQr, TrustedController, TrustedControllerStore};
 use crate::ipc_server::run_ipc_server;
 use crate::rtc::{HostRtcSession, select_monitor};
-
-/// 本机用户在收到控制端接入确认弹窗时作出的裁决（兼容 RTC 会话可选接入确认）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostConsentDecision {
-    Approve,
-    ApproveAndTrust,
-    Reject(Option<String>),
-}
-
-/// 异步接入确认回调：参数为 `(session_id, client_name, reply_tx)`。
-pub type ConsentHandler = Arc<
-    dyn Fn(String, String, oneshot::Sender<HostConsentDecision>) + Send + Sync,
->;
 
 /// 配对确认类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +75,6 @@ pub enum HostAgentStatus {
         signaling_url: String,
         qr_uri: String,
         qr_svg: String,
-        qr_payload: String,
         expires_at_ms: u64,
         fingerprint: String,
         trusted_controller_count: usize,
@@ -122,37 +108,6 @@ pub struct HostRunOptions {
     pub commands: Option<mpsc::Receiver<HostCommand>>,
     pub on_status: Arc<dyn Fn(HostAgentStatus) + Send + Sync>,
     pub on_prompt: Option<PairingPromptHandler>,
-}
-
-impl HostRunOptions {
-    /// CLI 默认选项：状态输出到日志，配对请求默认拒绝（由调用方覆盖）。
-    pub fn with_status_logger(shutdown: watch::Receiver<bool>) -> Self {
-        Self {
-            shutdown,
-            commands: None,
-            on_status: Arc::new(|status| match status {
-                HostAgentStatus::Online {
-                    host_id,
-                    display_name,
-                    signaling_url,
-                    qr_uri,
-                    ..
-                } => info!(%host_id, %display_name, %signaling_url, qr = %qr_uri, "等待手机扫码配对"),
-                HostAgentStatus::Controlling {
-                    host_id,
-                    controller_name,
-                    ..
-                } => info!(%host_id, %controller_name, "手机已连接控制"),
-                HostAgentStatus::AlreadyBound {
-                    controller_name, ..
-                } => info!(%controller_name, "已绑定手机重复请求配对，已复用现有绑定"),
-                HostAgentStatus::Connecting => info!("正在连接信令服务..."),
-                HostAgentStatus::Stopped => info!("被控端已停止"),
-                HostAgentStatus::Error { message } => error!(%message, "被控端异常"),
-            }),
-            on_prompt: None,
-        }
-    }
 }
 
 struct ActiveSession {
@@ -316,7 +271,6 @@ fn emit_online(
         signaling_url: config.signaling_url.clone(),
         qr_uri: qr.uri.clone(),
         qr_svg: qr.svg.clone(),
-        qr_payload: qr.uri.clone(),
         expires_at_ms: qr.payload.expires_at_ms,
         fingerprint: qr.fingerprint.clone(),
         trusted_controller_count: trusted.controllers.len(),
@@ -341,21 +295,57 @@ async fn wait_session_closed(closed: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
-async fn ask_prompt(
-    options: &mut HostRunOptions,
+struct CompletedPrompt {
+    kind: PairingPromptKind,
+    controller_id: String,
+    controller_name: String,
+    controller_public_key: String,
+    decision: PairingDecision,
+    session_meta: Option<SessionPromptMeta>,
+}
+
+struct SessionPromptMeta {
+    session_id: String,
+    session_ice: Vec<IceServerConfig>,
+}
+
+/// 启动不阻塞主信令循环的本机确认任务；无本机确认回调时直接回退为拒绝。
+fn spawn_prompt(
+    options: &HostRunOptions,
+    prompt_tx: &mpsc::UnboundedSender<CompletedPrompt>,
+    kind: PairingPromptKind,
     prompt: PairingPrompt,
-) -> PairingDecision {
-    let Some(handler) = options.on_prompt.clone() else {
-        return PairingDecision::Reject;
-    };
-    let (tx, rx) = oneshot::channel();
-    handler(prompt, tx);
-    tokio::select! {
-        _ = options.shutdown.changed() => PairingDecision::Reject,
-        res = tokio::time::timeout(Duration::from_secs(60), rx) => {
-            res.ok().and_then(Result::ok).unwrap_or(PairingDecision::Reject)
-        }
-    }
+    session_meta: Option<SessionPromptMeta>,
+) {
+    let controller_id = prompt.controller_id.clone();
+    let controller_name = prompt.controller_name.clone();
+    let controller_public_key = prompt.controller_public_key.clone();
+    let mut shutdown = options.shutdown.clone();
+    let tx = prompt_tx.clone();
+    let handler = options.on_prompt.clone();
+    tokio::spawn(async move {
+        let decision = match handler {
+            None => PairingDecision::Reject,
+            Some(handler) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                handler(prompt, reply_tx);
+                tokio::select! {
+                    _ = shutdown.changed() => PairingDecision::Reject,
+                    res = tokio::time::timeout(Duration::from_secs(60), reply_rx) => {
+                        res.ok().and_then(Result::ok).unwrap_or(PairingDecision::Reject)
+                    }
+                }
+            }
+        };
+        let _ = tx.send(CompletedPrompt {
+            kind,
+            controller_id,
+            controller_name,
+            controller_public_key,
+            decision,
+            session_meta,
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -428,6 +418,7 @@ async fn run_connection(
     let mut authorized_controller: Option<(String, String, String)> = None;
     let mut active_session: Option<ActiveSession> = None;
     let mut active_closed: Option<watch::Receiver<bool>> = None;
+    let (prompt_tx, mut prompt_rx) = mpsc::unbounded_channel::<CompletedPrompt>();
     let mut registered = false;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
     heartbeat.tick().await;
@@ -453,6 +444,7 @@ async fn run_connection(
                     trusted,
                     state_dir,
                     &mut session_allowed,
+                    &mut pending_challenges,
                     &mut authorized_controller,
                     &mut active_session,
                     &mut current_qr,
@@ -468,9 +460,33 @@ async fn run_connection(
                     active.session.shutdown().await;
                     info!(session_id = %active.session.session_id, "WebRTC 会话已结束");
                 }
+                expire_once_permission(&mut session_allowed, &*trusted, &mut authorized_controller);
                 if registered && let Some(qr) = current_qr.as_ref() {
                     emit_online(options, config, identity, qr, trusted);
                 }
+            }
+            Some(done) = prompt_rx.recv() => {
+                handle_prompt_decision(
+                    done,
+                    &SessionStartDeps {
+                        identity,
+                        config,
+                        monitors,
+                        resolved_encoder,
+                        out_tx: &out_tx,
+                        agent_hub: &agent_hub,
+                        options,
+                    },
+                    state_dir,
+                    ice_servers.clone(),
+                    trusted,
+                    &mut session_allowed,
+                    &mut pending_challenges,
+                    &mut current_qr,
+                    &mut active_session,
+                    &mut active_closed,
+                )
+                .await;
             }
             _ = heartbeat.tick() => {
                 if out_tx.try_send(SignalingMessage::Ping { ts_ms: now_unix_ms() }).is_err() {
@@ -611,63 +627,21 @@ async fn run_connection(
                             continue;
                         }
                         let fingerprint = public_key_fingerprint(&controller_public_key).unwrap_or_default();
-                        let decision = ask_prompt(
+                        spawn_prompt(
                             options,
+                            &prompt_tx,
+                            PairingPromptKind::NewPairing,
                             PairingPrompt {
                                 request_id: random_token_b64(12),
                                 kind: PairingPromptKind::NewPairing,
                                 host_id: identity.host_id.clone(),
-                                controller_id: controller_id.clone(),
-                                controller_name: controller_name.clone(),
-                                controller_public_key: controller_public_key.clone(),
+                                controller_id,
+                                controller_name,
+                                controller_public_key,
                                 fingerprint,
                             },
-                        )
-                        .await;
-                        match decision {
-                            PairingDecision::Reject => {
-                                let _ = out_tx.try_send(SignalingMessage::PairRejected {
-                                    host_id: identity.host_id.clone(),
-                                    controller_id,
-                                    code: ErrorCode::Unauthorized,
-                                    reason: "本机用户拒绝了配对请求".to_string(),
-                                });
-                            }
-                            PairingDecision::AllowOnce | PairingDecision::AlwaysTrust => {
-                                if matches!(decision, PairingDecision::AlwaysTrust) {
-                                    trusted.upsert(TrustedController {
-                                        controller_id: controller_id.clone(),
-                                        controller_name: controller_name.clone(),
-                                        controller_public_key: controller_public_key.clone(),
-                                        paired_at_ms: now,
-                                    });
-                                    if let Err(err) = trusted.save(state_dir) {
-                                        warn!(%err, "保存受信任手机列表失败");
-                                    }
-                                } else {
-                                    session_allowed.insert(
-                                        controller_id.clone(),
-                                        (controller_name.clone(), controller_public_key.clone()),
-                                    );
-                                }
-                                if !send_pair_accepted(
-                                    &out_tx,
-                                    identity,
-                                    &controller_id,
-                                    &controller_public_key,
-                                    monitors,
-                                    capabilities,
-                                    &ice_servers,
-                                ) {
-                                    continue;
-                                }
-                                // 配对码一次性消费后立即刷新，防止截图复用
-                                if let Ok(qr) = make_qr(identity, config) {
-                                    current_qr = Some(qr);
-                                    emit_online(options, config, identity, current_qr.as_ref().unwrap(), trusted);
-                                }
-                            }
-                        }
+                            None,
+                        );
                     }
                     SignalingMessage::ControllerHello {
                         host_id,
@@ -705,8 +679,10 @@ async fn run_connection(
                                     true
                                 } else {
                                     let fingerprint = public_key_fingerprint(&controller_public_key).unwrap_or_default();
-                                    let decision = ask_prompt(
+                                    spawn_prompt(
                                         options,
+                                        &prompt_tx,
+                                        PairingPromptKind::Reconnect,
                                         PairingPrompt {
                                             request_id: random_token_b64(12),
                                             kind: PairingPromptKind::Reconnect,
@@ -716,41 +692,9 @@ async fn run_connection(
                                             controller_public_key: controller_public_key.clone(),
                                             fingerprint,
                                         },
-                                    )
-                                    .await;
-                                    match decision {
-                                        PairingDecision::Reject => {
-                                            let _ = out_tx.try_send(SignalingMessage::PairRejected {
-                                                host_id: identity.host_id.clone(),
-                                                controller_id,
-                                                code: ErrorCode::Unauthorized,
-                                                reason: "本机用户拒绝了连接请求".to_string(),
-                                            });
-                                            continue;
-                                        }
-                                        PairingDecision::AllowOnce => {
-                                            session_allowed.insert(
-                                                controller_id.clone(),
-                                                (controller_name.clone(), controller_public_key.clone()),
-                                            );
-                                            true
-                                        }
-                                        PairingDecision::AlwaysTrust => {
-                                            trusted.upsert(TrustedController {
-                                                controller_id: controller_id.clone(),
-                                                controller_name: controller_name.clone(),
-                                                controller_public_key: controller_public_key.clone(),
-                                                paired_at_ms: now_unix_ms(),
-                                            });
-                                            if let Err(err) = trusted.save(state_dir) {
-                                                warn!(%err, "保存受信任手机列表失败");
-                                            }
-                                            if registered && let Some(qr) = current_qr.as_ref() {
-                                                emit_online(options, config, identity, qr, trusted);
-                                            }
-                                            true
-                                        }
-                                    }
+                                        None,
+                                    );
+                                    false
                                 }
                             }
                         };
@@ -842,8 +786,10 @@ async fn run_connection(
                         if config.require_consent && !trusted_device {
                             let fingerprint =
                                 public_key_fingerprint(&controller_public_key).unwrap_or_default();
-                            let decision = ask_prompt(
+                            spawn_prompt(
                                 options,
+                                &prompt_tx,
+                                PairingPromptKind::SessionConsent,
                                 PairingPrompt {
                                     request_id: random_token_b64(12),
                                     kind: PairingPromptKind::SessionConsent,
@@ -853,62 +799,32 @@ async fn run_connection(
                                     controller_public_key: controller_public_key.clone(),
                                     fingerprint,
                                 },
-                            )
-                            .await;
-                            match decision {
-                                PairingDecision::Reject => {
-                                    let _ = out_tx.try_send(SignalingMessage::SessionClose {
-                                        session_id,
-                                        reason: Some("consent_rejected".to_string()),
-                                    });
-                                    continue;
-                                }
-                                PairingDecision::AlwaysTrust => {
-                                    trusted.upsert(TrustedController {
-                                        controller_id: controller_id.clone(),
-                                        controller_name: controller_name.clone(),
-                                        controller_public_key: controller_public_key.clone(),
-                                        paired_at_ms: now_unix_ms(),
-                                    });
-                                    if let Err(err) = trusted.save(state_dir) {
-                                        warn!(%err, "保存受信任手机列表失败");
-                                    }
-                                }
-                                PairingDecision::AllowOnce => {}
-                            }
-                        }
-                        cleanup_session(&mut active_session).await;
-                        active_closed = None;
-                        match HostRtcSession::start(
-                            session_id.clone(),
-                            controller_name.clone(),
-                            session_ice,
-                            config.clone(),
-                            monitors.to_vec(),
-                            resolved_encoder,
-                            out_tx.clone(),
-                            Arc::clone(&agent_hub),
-                        )
-                        .await
-                        {
-                            Ok(session) => {
-                                let closed_rx = session.subscribe_closed();
-                                active_closed = Some(closed_rx.clone());
-                                active_session = Some(ActiveSession { session, closed_rx });
-                                (options.on_status)(HostAgentStatus::Controlling {
-                                    host_id: identity.host_id.clone(),
-                                    controller_id,
-                                    controller_name,
-                                });
-                            }
-                            Err(err) => {
-                                error!(session_id = %session_id, error = %err, "初始化 WebRTC 会话失败");
-                                let _ = out_tx.try_send(SignalingMessage::SessionClose {
+                                Some(SessionPromptMeta {
                                     session_id,
-                                    reason: Some(format!("host_init_failed: {err}")),
-                                });
-                            }
+                                    session_ice,
+                                }),
+                            );
+                            continue;
                         }
+                        active_closed = None;
+                        start_rtc_session(
+                            session_id,
+                            controller_name,
+                            controller_id,
+                            session_ice,
+                            &SessionStartDeps {
+                                identity,
+                                config,
+                                monitors,
+                                resolved_encoder,
+                                out_tx: &out_tx,
+                                agent_hub: &agent_hub,
+                                options,
+                            },
+                            &mut active_session,
+                            &mut active_closed,
+                        )
+                        .await;
                     }
                     SignalingMessage::RtcOffer {
                         session_id,
@@ -988,6 +904,7 @@ async fn run_connection(
                             info!(session_id = %session_id, reason = ?reason, "收到会话关闭通知");
                             cleanup_session(&mut active_session).await;
                             active_closed = None;
+                            expire_once_permission(&mut session_allowed, &*trusted, &mut authorized_controller);
                             if registered && let Some(qr) = current_qr.as_ref() {
                                 emit_online(options, config, identity, qr, trusted);
                             }
@@ -1041,6 +958,216 @@ async fn run_connection(
     }
 }
 
+
+struct SessionStartDeps<'a> {
+    identity: &'a HostIdentity,
+    config: &'a HostConfig,
+    monitors: &'a [MonitorInfo],
+    resolved_encoder: ResolvedEncoder,
+    out_tx: &'a mpsc::Sender<SignalingMessage>,
+    agent_hub: &'a Arc<AgentControlHub>,
+    options: &'a HostRunOptions,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_prompt_decision(
+    done: CompletedPrompt,
+    deps: &SessionStartDeps<'_>,
+    state_dir: &std::path::Path,
+    ice_servers: Vec<IceServerConfig>,
+    trusted: &mut TrustedControllerStore,
+    session_allowed: &mut HashMap<String, (String, String)>,
+    pending_challenges: &mut HashMap<String, (String, String, String)>,
+    current_qr: &mut Option<PairingQr>,
+    active_session: &mut Option<ActiveSession>,
+    active_closed: &mut Option<watch::Receiver<bool>>,
+) {
+    let CompletedPrompt {
+        kind,
+        controller_id,
+        controller_name,
+        controller_public_key,
+        decision,
+        session_meta,
+    } = done;
+    match kind {
+        PairingPromptKind::NewPairing => {
+            if decision == PairingDecision::Reject {
+                let _ = deps.out_tx.try_send(SignalingMessage::PairRejected {
+                    host_id: deps.identity.host_id.clone(),
+                    controller_id,
+                    code: ErrorCode::Unauthorized,
+                    reason: "本机用户拒绝了配对请求".to_string(),
+                });
+                return;
+            }
+            if decision == PairingDecision::AlwaysTrust {
+                deps.upsert_trust(trusted, state_dir, &controller_id, &controller_name, &controller_public_key).await;
+            } else {
+                session_allowed.insert(
+                    controller_id.clone(),
+                    (controller_name.clone(), controller_public_key.clone()),
+                );
+            }
+            if send_pair_accepted(
+                deps.out_tx,
+                deps.identity,
+                &controller_id,
+                &controller_public_key,
+                deps.monitors,
+                &HostCapabilities {
+                    video_codecs: vec!["H264".to_string()],
+                    audio: deps.config.audio_enabled,
+                    clipboard: deps.config.clipboard_enabled,
+                    max_fps: MAX_STREAM_FPS,
+                },
+                &ice_servers,
+            ) && let Ok(qr) = make_qr(deps.identity, deps.config)
+            {
+                *current_qr = Some(qr);
+                emit_online(deps.options, deps.config, deps.identity, current_qr.as_ref().unwrap(), trusted);
+            }
+        }
+        PairingPromptKind::Reconnect => {
+            if decision == PairingDecision::Reject {
+                let _ = deps.out_tx.try_send(SignalingMessage::PairRejected {
+                    host_id: deps.identity.host_id.clone(),
+                    controller_id,
+                    code: ErrorCode::Unauthorized,
+                    reason: "本机用户拒绝了连接请求".to_string(),
+                });
+                return;
+            }
+            if decision == PairingDecision::AlwaysTrust {
+                deps.upsert_trust(trusted, state_dir, &controller_id, &controller_name, &controller_public_key).await;
+            } else {
+                session_allowed.insert(
+                    controller_id.clone(),
+                    (controller_name.clone(), controller_public_key.clone()),
+                );
+            }
+            let nonce = random_token_b64(24);
+            pending_challenges.insert(
+                controller_id.clone(),
+                (nonce.clone(), controller_public_key, controller_name),
+            );
+            let _ = deps.out_tx.try_send(SignalingMessage::AuthChallenge {
+                host_id: deps.identity.host_id.clone(),
+                controller_id,
+                nonce,
+            });
+        }
+        PairingPromptKind::SessionConsent => {
+            let Some(meta) = session_meta else { return };
+            match decision {
+                PairingDecision::Reject => {
+                    let _ = deps.out_tx.try_send(SignalingMessage::SessionClose {
+                        session_id: meta.session_id,
+                        reason: Some("consent_rejected".to_string()),
+                    });
+                    return;
+                }
+                PairingDecision::AlwaysTrust => {
+                    deps.upsert_trust(trusted, state_dir, &controller_id, &controller_name, &controller_public_key).await;
+                }
+                PairingDecision::AllowOnce => {}
+            }
+            *active_closed = None;
+            start_rtc_session(
+                meta.session_id,
+                controller_name,
+                controller_id,
+                meta.session_ice,
+                deps,
+                active_session,
+                active_closed,
+            )
+            .await;
+        }
+    }
+}
+
+impl<'a> SessionStartDeps<'a> {
+    async fn upsert_trust(
+        &self,
+        trusted: &mut TrustedControllerStore,
+        state_dir: &std::path::Path,
+        controller_id: &str,
+        controller_name: &str,
+        controller_public_key: &str,
+    ) {
+        trusted.upsert(TrustedController {
+            controller_id: controller_id.to_string(),
+            controller_name: controller_name.to_string(),
+            controller_public_key: controller_public_key.to_string(),
+            paired_at_ms: now_unix_ms(),
+        });
+        if let Err(err) = trusted.save(state_dir) {
+            warn!(%err, "保存受信任手机列表失败");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_rtc_session(
+    session_id: String,
+    controller_name: String,
+    controller_id: String,
+    session_ice: Vec<IceServerConfig>,
+    deps: &SessionStartDeps<'_>,
+    active_session: &mut Option<ActiveSession>,
+    active_closed: &mut Option<watch::Receiver<bool>>,
+) {
+    cleanup_session(active_session).await;
+    *active_closed = None;
+    match HostRtcSession::start(
+        session_id.clone(),
+        controller_name.clone(),
+        session_ice,
+        deps.config.clone(),
+        deps.monitors.to_vec(),
+        deps.resolved_encoder,
+        deps.out_tx.clone(),
+        Arc::clone(deps.agent_hub),
+    )
+    .await
+    {
+        Ok(session) => {
+            let closed_rx = session.subscribe_closed();
+            *active_closed = Some(closed_rx.clone());
+            *active_session = Some(ActiveSession { session, closed_rx });
+            (deps.options.on_status)(HostAgentStatus::Controlling {
+                host_id: deps.identity.host_id.clone(),
+                controller_id,
+                controller_name,
+            });
+        }
+        Err(err) => {
+            error!(session_id = %session_id, error = %err, "初始化 WebRTC 会话失败");
+            let _ = deps.out_tx.try_send(SignalingMessage::SessionClose {
+                session_id,
+                reason: Some(format!("host_init_failed: {err}")),
+            });
+        }
+    }
+}
+
+/// 「允许本次」仅在当前远程会话期间有效；会话结束即清除临时放行（持久信任列表不受影响）。
+fn expire_once_permission(
+    session_allowed: &mut HashMap<String, (String, String)>,
+    trusted: &TrustedControllerStore,
+    authorized_controller: &mut Option<(String, String, String)>,
+) {
+    // 只保留「已写入持久信任列表」的设备；仅「允许本次」的设备在会话结束时失效。
+    session_allowed.retain(|id, _| trusted.find(id).is_some());
+    if let Some((id, _, _)) = authorized_controller.as_ref()
+        && !session_allowed.contains_key(id)
+        && trusted.find(id).is_none()
+    {
+        *authorized_controller = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_command(
     command: HostCommand,
@@ -1049,6 +1176,7 @@ async fn handle_command(
     trusted: &mut TrustedControllerStore,
     state_dir: &std::path::Path,
     session_allowed: &mut HashMap<String, (String, String)>,
+    pending_challenges: &mut HashMap<String, (String, String, String)>,
     authorized_controller: &mut Option<(String, String, String)>,
     active_session: &mut Option<ActiveSession>,
     current_qr: &mut Option<PairingQr>,
@@ -1071,6 +1199,7 @@ async fn handle_command(
                 warn!(%err, "保存受信任手机列表失败");
             }
             session_allowed.remove(&controller_id);
+            pending_challenges.remove(&controller_id);
             let _ = out_tx.try_send(SignalingMessage::HostRevokePairing {
                 controller_id: controller_id.clone(),
             });
@@ -1096,6 +1225,7 @@ async fn handle_command(
                 });
             }
             session_allowed.clear();
+            pending_challenges.clear();
             *authorized_controller = None;
             cleanup_session(active_session).await;
             if let Some(qr) = current_qr.as_ref() {
@@ -1111,9 +1241,28 @@ async fn cleanup_session(active: &mut Option<ActiveSession>) {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(monitors: &[MonitorInfo], config: &HostConfig) {
-    let _ = select_monitor(monitors, config.monitor_index);
-    let _: Option<HostSummary> = None;
-    let _: Option<PairingQrPayload> = None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_once_permission_expires_at_session_end_while_trusted_kept() {
+        let mut trusted = TrustedControllerStore::default();
+        trusted.upsert(TrustedController {
+            controller_id: "ctrl-trusted".into(),
+            controller_name: "A".into(),
+            controller_public_key: "pk-a".into(),
+            paired_at_ms: 1,
+        });
+        let mut session_allowed = HashMap::from([
+            ("ctrl-once".to_string(), ("B".to_string(), "pk-b".to_string())),
+            ("ctrl-trusted".to_string(), ("A".to_string(), "pk-a".to_string())),
+        ]);
+        let mut authorized = Some(("ctrl-once".into(), "B".into(), "pk-b".into()));
+
+        expire_once_permission(&mut session_allowed, &trusted, &mut authorized);
+        assert!(!session_allowed.contains_key("ctrl-once"));
+        assert!(session_allowed.contains_key("ctrl-trusted"));
+        assert!(authorized.is_none());
+    }
 }

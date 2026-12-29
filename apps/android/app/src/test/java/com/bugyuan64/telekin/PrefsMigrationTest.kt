@@ -1,6 +1,5 @@
 package com.bugyuan64.telekin
 
-import com.bugyuan64.telekin.data.MobileTouchMode
 import com.bugyuan64.telekin.media.StreamChromaPreference
 import com.bugyuan64.telekin.media.StreamCodecPreference
 import com.bugyuan64.telekin.media.StreamColorDepthPreference
@@ -11,32 +10,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PrefsMigrationTest {
-
-    @Test
-    fun mobileTouchModeContainsOnlyImmersiveAndTrackpad() {
-        assertEquals(2, MobileTouchMode.entries.size)
-        assertTrue(MobileTouchMode.entries.contains(MobileTouchMode.IMMERSIVE))
-        assertTrue(MobileTouchMode.entries.contains(MobileTouchMode.TRACKPAD))
-    }
-
-    @Test
-    fun fromPersistedMigratesLegacyModesToTrackpad() {
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted("direct"))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted("tablet_touch"))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted("DIRECT"))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted("TABLET_TOUCH"))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted(null))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted(""))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted("unknown_mode"))
-    }
-
-    @Test
-    fun fromPersistedPreservesValidMobileTouchModes() {
-        assertEquals(MobileTouchMode.IMMERSIVE, MobileTouchMode.fromPersisted("immersive"))
-        assertEquals(MobileTouchMode.IMMERSIVE, MobileTouchMode.fromPersisted(" IMMERSIVE "))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted("trackpad"))
-        assertEquals(MobileTouchMode.TRACKPAD, MobileTouchMode.fromPersisted(" Trackpad "))
-    }
 
     @Test
     fun qualityPreferenceEnumsMigratePersistedValuesSafely() {

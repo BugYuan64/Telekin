@@ -89,7 +89,7 @@ fun FrameLoadingOverlay(
             }
             Spacer(modifier = Modifier.height(if (compact) 6.dp else 10.dp))
             LoadingDots(
-                color = if (darkBackground) tokens.accentPrimary else tokens.accentPrimary,
+                color = tokens.accentPrimary,
                 dotSize = if (compact) 5.dp else 7.dp,
             )
         }
@@ -117,11 +117,13 @@ fun FrameLoadingOverlay(
     }
 }
 
+/** 手绘旋转加载弧线：首帧遮罩、连接状态卡与启动闪屏共用。 */
 @Composable
-private fun HandLoadingSpinner(
+internal fun HandLoadingSpinner(
     size: Dp,
-    color: Color,
-    trackColor: Color,
+    modifier: Modifier = Modifier,
+    color: Color = TelekinTheme.tokens.accentPrimary,
+    trackColor: Color = TelekinTheme.tokens.textPrimary.copy(alpha = 0.16f),
 ) {
     val transition = rememberInfiniteTransition(label = "frame-loading-spinner")
     val angle by transition.animateFloat(
@@ -133,7 +135,7 @@ private fun HandLoadingSpinner(
         ),
         label = "frame-loading-angle",
     )
-    Canvas(modifier = Modifier.size(size)) {
+    Canvas(modifier = modifier.size(size)) {
         val stroke = Stroke(width = (size.toPx() * 0.085f).coerceIn(2.2.dp.toPx(), 3.4.dp.toPx()), cap = StrokeCap.Round)
         drawCircle(color = trackColor, style = stroke)
         rotate(degrees = angle) {

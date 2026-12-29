@@ -342,7 +342,7 @@ pub trait CoreListener: Send + Sync + 'static {
     fn on_cursor(&self, _cursor: CursorSnapshot) {}
 
     /// 被控端下发的真实光标位图资产（形状或外观变化时触发一次）。
-    fn on_cursor_asset(&self, _asset: CursorAsset) {}
+    fn on_cursor_asset(&self, _shape: CursorShapeKind, _asset: CursorAsset) {}
 
     fn on_clipboard(&self, _clipboard: ClipboardSnapshot) {}
 

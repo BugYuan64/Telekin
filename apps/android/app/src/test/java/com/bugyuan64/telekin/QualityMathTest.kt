@@ -86,13 +86,13 @@ private object MiniJson {
 
 class QualityMathTest {
     private fun locatePresetFile(): File {
-        var dir: File? = File(System.getProperty("user.dir")).absoluteFile
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
         while (dir != null) {
             val candidate = File(dir, "crates/telekin-protocol/quality-presets.json")
             if (candidate.isFile) return candidate
             dir = dir.parentFile
         }
-        error("quality-presets.json not found from ${System.getProperty("user.dir")}")
+        error("quality-presets.json not found from ${System.getProperty("user.dir") ?: "."}")
     }
 
     @Test

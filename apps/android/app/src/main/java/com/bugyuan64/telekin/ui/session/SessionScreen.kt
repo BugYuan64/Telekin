@@ -1,33 +1,21 @@
 package com.bugyuan64.telekin.ui.session
 
-import android.os.Build
-import android.os.SystemClock
-import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -43,25 +31,17 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Fill
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
@@ -74,11 +54,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import com.bugyuan64.telekin.core.CoreBridge
-import com.bugyuan64.telekin.input.HapticCue
 import com.bugyuan64.telekin.input.MouseController
-import com.bugyuan64.telekin.input.NormalizedPoint
-import com.bugyuan64.telekin.input.PointerButton
-import com.bugyuan64.telekin.input.TouchActionListener
 import com.bugyuan64.telekin.input.TouchController
 import com.bugyuan64.telekin.input.computeContainedVideoRect
 import com.bugyuan64.telekin.ui.overlay.FloatingMouseOverlay
@@ -93,7 +69,6 @@ import com.bugyuan64.telekin.ui.theme.TelekinTheme
 import com.bugyuan64.telekin.ui.theme.inkSurface
 import uniffi.telekin_core.FfiAgentTaskReport
 import uniffi.telekin_core.FfiConsentState
-import uniffi.telekin_core.FfiConsentStatus
 import uniffi.telekin_core.FfiControlOwnershipState
 import uniffi.telekin_core.FfiSessionState
 import java.util.Locale
@@ -130,7 +105,6 @@ fun SessionScreen(
     val agentTask by coreBridge.agentTask.collectAsState()
     val frameReady by coreBridge.frameReady.collectAsState()
     val connectionTiming by coreBridge.connectionTiming.collectAsState()
-    var loadingSeconds by remember { mutableStateOf(0) }
     val cursorShape by coreBridge.cursorShape.collectAsState()
     val cursorAsset by coreBridge.cursorAsset.collectAsState()
     val pressedButtons by MouseController.visualButtons.collectAsState()
@@ -160,60 +134,21 @@ fun SessionScreen(
 
     val touchController = remember(coreBridge, view) {
         TouchController(
-            listener = object : TouchActionListener {
-                override fun onCursorMoved(position: NormalizedPoint) {
-                    MouseController.setCursor(position.x, position.y)
-                    lastLocalCursorMoveAtMs.longValue = SystemClock.elapsedRealtime()
-                }
-
-                override fun onRemoteCursorMoved(position: NormalizedPoint) {
-                    MouseController.setCursor(position.x, position.y)
-                }
-
-                override fun onPointerMove(x: Float, y: Float) {
-                    MouseController.moveTo(x, y)
-                }
-
-                override fun onMouseButton(
-                    button: PointerButton,
-                    pressed: Boolean,
-                    x: Float,
-                    y: Float,
-                ) {
-                    MouseController.button(button, pressed, x, y)
-                }
-
-                override fun onMouseWheel(deltaX: Float, deltaY: Float) {
-                    MouseController.wheel(deltaX, deltaY)
-                }
-
-                override fun onViewportTransformChanged(zoom: Float, panX: Float, panY: Float) {
+            listener = createTouchActionListener(
+                view = view,
+                lastLocalCursorMoveAtMs = lastLocalCursorMoveAtMs,
+                onViewportTransform = { zoom, panX, panY ->
                     zoomState.floatValue = zoom
                     panXState.floatValue = panX
                     panYState.floatValue = panY
-                }
-
-                override fun onHaptic(cue: HapticCue) {
-                    val constant = when (cue) {
-                        HapticCue.TAP -> HapticFeedbackConstants.CLOCK_TICK
-                        HapticCue.LONG_PRESS_LEFT_HOLD -> HapticFeedbackConstants.LONG_PRESS
-                        HapticCue.DRAG_START -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            HapticFeedbackConstants.GESTURE_START
-                        } else {
-                            HapticFeedbackConstants.VIRTUAL_KEY
-                        }
-                        HapticCue.MIDDLE_CLICK -> HapticFeedbackConstants.CONTEXT_CLICK
-                    }
-                    view.performHapticFeedback(constant)
-                }
-            },
+                },
+            ),
             density = density.density,
         )
     }
 
     LaunchedEffect(prefs, density.density) {
         touchController.density = density.density
-        touchController.touchMode = prefs.touchMode
         touchController.sensitivity = prefs.pointerSensitivity
         touchController.wheelSpeed = prefs.wheelSpeed
         touchController.naturalScroll = prefs.naturalScroll
@@ -258,17 +193,7 @@ fun SessionScreen(
         onSuppressHardwareKeyboardChanged(drawerOpen || keyboardOpen)
     }
 
-    LaunchedEffect(sessionState, frameReady) {
-        loadingSeconds = 0
-        if (sessionState != FfiSessionState.CONNECTED || frameReady) return@LaunchedEffect
-        while (!coreBridge.frameReady.value) {
-            delay(1000)
-            loadingSeconds += 1
-            if (loadingSeconds >= 5 && loadingSeconds % 5 == 0) {
-                coreBridge.recoverVideoPipeline()
-            }
-        }
-    }
+
 
     LaunchedEffect(inputEnabled) {
         if (!inputEnabled) {
@@ -277,6 +202,8 @@ fun SessionScreen(
             MouseController.releaseAll()
         }
     }
+
+    val loadingSeconds = FirstFrameWatchdogEffect(coreBridge, active = sessionState == FfiSessionState.CONNECTED && !frameReady)
 
     BackHandler {
         when {
@@ -354,12 +281,7 @@ fun SessionScreen(
             ) {
                 FrameLoadingOverlay(
                     showCard = true,
-                    detail = when {
-                        !errorMessage.isNullOrBlank() && loadingSeconds >= 3 -> errorMessage
-                        loadingSeconds >= 5 -> "已等待 ${loadingSeconds}s · 正在自动重试解码器"
-                        loadingSeconds >= 2 -> "正在接收首帧 · ${loadingSeconds}s"
-                        else -> null
-                    },
+                    detail = frameLoadingDetail(errorMessage, loadingSeconds),
                 )
             }
         }
@@ -636,34 +558,6 @@ private fun Modifier.clickableReset(onClick: () -> Unit): Modifier =
     })
 
 @Composable
-private fun HandProgressSpinner(modifier: Modifier = Modifier) {
-    val tokens = TelekinTheme.tokens
-    val transition = rememberInfiniteTransition(label = "session-spinner")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "session-spinner-angle",
-    )
-    Canvas(modifier = modifier.size(36.dp)) {
-        val stroke = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
-        drawCircle(color = tokens.textPrimary.copy(alpha = 0.16f), style = stroke)
-        rotate(degrees = angle) {
-            drawArc(
-                color = tokens.accentPrimary,
-                startAngle = -80f,
-                sweepAngle = 220f,
-                useCenter = false,
-                style = stroke,
-            )
-        }
-    }
-}
-
-@Composable
 private fun SessionStateOverlayCard(
     sessionState: FfiSessionState,
     hostName: String,
@@ -695,9 +589,7 @@ private fun SessionStateOverlayCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            val failed = sessionState == FfiSessionState.FAILED ||
-                sessionState == FfiSessionState.CLOSED ||
-                sessionState == FfiSessionState.IDLE
+            val failed = sessionState.isFailedOrIdle()
             if (failed) {
                 InkIcon(
                     icon = LucideIcons.TriangleExclamationPoint,
@@ -736,9 +628,8 @@ private fun SessionStateOverlayCard(
                     )
                 }
             } else {
-                val pendingConsent = sessionState == FfiSessionState.PENDING_CONSENT ||
-                    consentState?.status == FfiConsentStatus.PENDING
-                HandProgressSpinner()
+                val pendingConsent = isPendingConsent(sessionState, consentState)
+                HandLoadingSpinner(size = 36.dp)
                 Text(
                     text = when {
                         pendingConsent -> "等待电脑端确认"
@@ -788,7 +679,7 @@ private fun AgentTakeoverBanner(
         "external_agent" -> "外部 MCP Agent 操控中"
         else -> return
     }
-    val showProgress = agentTask?.status == "running" && agentTask.source == mode &&
+    val showProgress = agentTask?.status == "running" &&
         (ownership.activeTaskId.isNullOrBlank() || agentTask.taskId == ownership.activeTaskId)
     Row(
         modifier = modifier
@@ -816,9 +707,10 @@ private fun AgentTakeoverBanner(
                 fontWeight = FontWeight.Bold,
                 color = tokens.textPrimary,
             )
-            if (showProgress && agentTask != null) {
-                val pct = agentTask.progressPercent.toInt().coerceIn(0, 100)
-                val phase = agentTask.currentPhase.takeIf { it.isNotBlank() }
+            if (showProgress) {
+                val task = agentTask!!
+                val pct = task.progressPercent.toInt().coerceIn(0, 100)
+                val phase = task.currentPhase.takeIf { it.isNotBlank() }
                 Text(
                     text = "$pct%" + (phase?.let { " · $it" } ?: ""),
                     style = MaterialTheme.typography.labelSmall,

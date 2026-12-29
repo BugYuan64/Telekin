@@ -11,25 +11,10 @@ import com.bugyuan64.telekin.media.StreamColorDepthPreference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.Locale
-
-/** 触控交互模式：沉浸直点 / 触控板。 */
-enum class MobileTouchMode(val persistedValue: String) {
-    IMMERSIVE("immersive"),
-    TRACKPAD("trackpad");
-
-    companion object {
-        fun fromPersisted(raw: String?): MobileTouchMode = when (raw?.trim()?.lowercase(Locale.ROOT)) {
-            "immersive" -> IMMERSIVE
-            else -> TRACKPAD
-        }
-    }
-}
 
 /** 持久化偏好快照（无账号、无服务器地址；信令地址随二维码绑定保存）。 */
 data class PrefsSnapshot(
     val darkTheme: Boolean,
-    val touchMode: MobileTouchMode,
     val defaultFps: Int,
     val defaultBitrateKbps: Int,
     val defaultMaxWidth: Int,
@@ -77,13 +62,6 @@ class PrefsStore(context: Context) {
         get() = prefs.getBoolean(KEY_DARK_THEME, DEFAULT_DARK_THEME)
         set(value) {
             prefs.edit().putBoolean(KEY_DARK_THEME, value).apply()
-            publish()
-        }
-
-    var touchMode: MobileTouchMode
-        get() = MobileTouchMode.fromPersisted(prefs.getString(KEY_TOUCH_MODE, null))
-        set(value) {
-            prefs.edit().putString(KEY_TOUCH_MODE, value.persistedValue).apply()
             publish()
         }
 
@@ -305,7 +283,6 @@ class PrefsStore(context: Context) {
 
     private fun readSnapshot(): PrefsSnapshot = PrefsSnapshot(
         darkTheme = darkTheme,
-        touchMode = touchMode,
         defaultFps = defaultFps,
         defaultBitrateKbps = defaultBitrateKbps,
         defaultMaxWidth = defaultMaxWidth,
@@ -351,7 +328,6 @@ class PrefsStore(context: Context) {
         const val MIN_SCREEN_BRIGHTNESS = 0.3f
 
         private const val KEY_DARK_THEME = "ui.dark_theme"
-        private const val KEY_TOUCH_MODE = "input.touch_mode"
         private const val KEY_QUALITY_TIER = "stream.quality_tier"
         private const val KEY_DEFAULT_FPS = "stream.default_fps"
         private const val KEY_CUSTOM_BITRATE_KBPS = "stream.custom_bitrate_kbps"

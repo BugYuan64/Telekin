@@ -158,11 +158,6 @@ fn cursor_snapshot() -> Option<(i32, i32, CursorShapeKind, bool, isize)> {
     None
 }
 
-/// 查询当前 Windows 光标形状，系统查询失败时使用默认形状。
-pub fn detect_windows_cursor_shape() -> CursorShapeKind {
-    cursor_snapshot().map_or(CursorShapeKind::Default, |(_, _, shape, _, _)| shape)
-}
-
 pub fn detect_windows_cursor_state(monitor: &MonitorInfo) -> HostCursorState {
     if let Some((x, y, shape, visible, icon_handle)) = cursor_snapshot() {
         let (x, y) = normalize_cursor_position(x, y, monitor);
@@ -374,7 +369,7 @@ fn apply_linear_to_srgb_bgra(frame: &mut [u8]) {
         }
         lut
     });
-    for px in frame.chunks_exact_mut(4) {
+    for px in frame.as_chunks_mut::<4>().0 {
         px[0] = LUT[usize::from(px[0])];
         px[1] = LUT[usize::from(px[1])];
         px[2] = LUT[usize::from(px[2])];
@@ -1617,7 +1612,7 @@ float4 PSMain(VSOut i) : SV_Target0 {
                     D3DCompile(
                         SHADER_SOURCE.as_ptr().cast(),
                         SHADER_SOURCE.len(),
-                        windows::core::PCSTR::from_raw(b"telekin_srgb_encode\0".as_ptr()),
+                        windows::core::PCSTR(c"telekin_srgb_encode".as_ptr().cast()),
                         None,
                         None,
                         windows::core::PCSTR::from_raw(entry.as_ptr()),
@@ -2988,7 +2983,8 @@ mod tests {
         assert_eq!(nv12_len(2, 2), Some(6));
         assert_eq!(nv12_len(4, 4), Some(24));
         assert_eq!(nv12_len(1920, 1080), Some(1920 * 1080 * 3 / 2));
-        assert_eq!(nv12_len(u32::MAX & !1, u32::MAX & !1), None);
+        let even_max = u32::MAX - 1;
+        assert_eq!(nv12_len(even_max, even_max), None);
     }
 
     #[test]

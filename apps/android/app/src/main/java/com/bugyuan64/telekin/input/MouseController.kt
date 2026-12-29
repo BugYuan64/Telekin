@@ -32,13 +32,9 @@ object MouseController {
     private val _cursor = MutableStateFlow(NormalizedPoint(0.5f, 0.5f))
     val cursor: StateFlow<NormalizedPoint> = _cursor.asStateFlow()
 
-    private val _buttons = MutableStateFlow<Set<PointerButton>>(emptySet())
-    /** 当前真实处于按下状态的鼠标按键（按下已发送、抬起也已发送）。 */
-    val buttons: StateFlow<Set<PointerButton>> = _buttons.asStateFlow()
-
     private val _visualButtons = MutableStateFlow<Set<PointerButton>>(emptySet())
     /**
-     * 界面「按下外观」使用的按键集合：真实按下期间与 [buttons] 一致，抬起后至少再保持
+     * 界面「按下外观」使用的按键集合：真实按下期间与按键状态一致，抬起后至少再保持
      * [MouseClickFeedback.MIN_VISIBLE_PRESS_MS]，让中键/右键的图标切换看得见并稳定变回，
      * 接近真实鼠标滚轮点击的反馈。
      */
@@ -55,7 +51,6 @@ object MouseController {
         activeToken = tokenCounter
         bridge = coreBridge
         heldButtons.clear()
-        _buttons.value = emptySet()
         clearVisualState()
         tokenCounter
     }
@@ -66,7 +61,6 @@ object MouseController {
             activeToken = null
             bridge = null
             heldButtons.clear()
-            _buttons.value = emptySet()
             clearVisualState()
         }
     }
@@ -77,23 +71,11 @@ object MouseController {
         return next
     }
 
-    fun syncCursorFromRemote(x: Float, y: Float) {
-        if (!x.isFinite() || !y.isFinite()) return
-        setCursor(x, y)
-    }
-
     /** 发送绝对归一化指针位置（同时更新本地光标显示）。 */
     fun moveTo(x: Float, y: Float) {
         if (!x.isFinite() || !y.isFinite()) return
         val next = setCursor(x, y)
         bridge?.sendPointerMove(next.x.toDouble(), next.y.toDouble())
-    }
-
-    /** 按相对归一化位移移动指针。 */
-    fun moveBy(dx: Float, dy: Float) {
-        if (!dx.isFinite() || !dy.isFinite()) return
-        val cur = currentCursor
-        moveTo(cur.x + dx, cur.y + dy)
     }
 
     fun button(
@@ -130,7 +112,6 @@ object MouseController {
             }
             heldButtons.toSet() to (heldButtons.toSet() + visualHeld)
         }
-        _buttons.value = snapshot
         _visualButtons.value = visualSnapshot
         bridge?.sendMouseButton(
             button = button.toFfi(),
@@ -139,19 +120,6 @@ object MouseController {
             y = y.coerceIn(0f, 1f).toDouble(),
         )
     }
-
-    fun click(
-        button: PointerButton,
-        x: Float = currentCursor.x,
-        y: Float = currentCursor.y,
-    ) {
-        button(button, pressed = true, x = x, y = y)
-        button(button, pressed = false, x = x, y = y)
-    }
-
-    fun leftClick() = click(PointerButton.LEFT)
-    fun rightClick() = click(PointerButton.RIGHT)
-    fun middleClick() = click(PointerButton.MIDDLE)
 
     fun wheel(deltaX: Float, deltaY: Float) {
         if (!deltaX.isFinite() || !deltaY.isFinite()) return
@@ -165,7 +133,6 @@ object MouseController {
             clearVisualState()
             heldButtons.toList().also { heldButtons.clear() }
         }
-        _buttons.value = emptySet()
         if (toRelease.isEmpty()) return
         val cur = currentCursor
         val target = bridge ?: return

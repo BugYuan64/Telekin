@@ -59,11 +59,6 @@ data class SupportedCodecsSummary(
     val displaySupportsHdr10: Boolean = false,
     val displayLabel: String,
 ) {
-    fun bestForMime(mimeType: String): LocalVideoCodecCap? =
-        caps.firstOrNull { it.mimeType.equals(mimeType, ignoreCase = true) }
-
-    fun supportsMime(mimeType: String): Boolean = bestForMime(mimeType) != null
-
     fun supports10BitForMime(mimeType: String): Boolean =
         caps.any { it.mimeType.equals(mimeType, ignoreCase = true) && it.supports10Bit }
 

@@ -916,7 +916,8 @@ pub fn profile_supports_nv12_input(profile: VideoEncodeProfile) -> bool {
 }
 
 /// 选择编码器、像素格式和输出封装（默认速度优先 preset）。
-pub fn build_profile_ffmpeg_args(
+#[cfg(test)]
+pub(crate) fn build_profile_ffmpeg_args(
     profile: VideoEncodeProfile,
     fallback_h264: ResolvedEncoder,
     caps: &HostCodecCapabilities,
@@ -1679,7 +1680,7 @@ mod tests {
         }
         let frames = split(&avi_chunk(b"00dc", &p));
         assert_eq!(frames.len(), 1, "multi-slice P frame must stay one access unit");
-        assert!(h264_is_keyframe(&frames[0]) == false);
+        assert!(!h264_is_keyframe(&frames[0]));
         assert_eq!(frames[0].windows(2).filter(|w| **w == [0x41, 0x9A]).count(), 3);
     }
 

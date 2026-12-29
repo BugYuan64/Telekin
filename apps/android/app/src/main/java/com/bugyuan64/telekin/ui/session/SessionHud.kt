@@ -17,10 +17,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,7 +78,7 @@ fun SessionHud(
 
     val rttMs = stats?.rttMs?.toInt()
     val effectiveFps = if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0)
-    val iceBadge = formatIcePathBadge(stats?.icePath)
+    val iceBadge = formatIcePathLabel(stats?.icePath)
     val healthColor = when {
         sessionState != FfiSessionState.CONNECTED -> tokens.statusWarn
         rttMs == null -> tokens.statusOk
@@ -310,16 +310,5 @@ private fun DiagRow(label: String, value: String) {
             fontWeight = FontWeight.SemiBold,
             color = tokens.textPrimary,
         )
-    }
-}
-
-private fun formatIcePathBadge(raw: String?): String {
-    return when (raw?.lowercase()) {
-        "p2p" -> "P2P"
-        "lan" -> "LAN"
-        "ipv6" -> "IPv6"
-        "relay", "turn" -> "TURN"
-        null, "", "unknown" -> ""
-        else -> raw
     }
 }

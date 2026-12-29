@@ -171,7 +171,7 @@ pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
 /// `"basic render"`、`"virtual display"`、`"gameviewer"`、`"mumu"`、`"parsec"`、`"idd"`、`"telekin"`），
 /// 并优先选取专用显存最大的硬件 GPU；若仅有软件渲染器则返回 `None`。
 pub fn primary_hardware_gpu(adapters: &[GpuAdapterInfo]) -> Option<&GpuAdapterInfo> {
-    fn pick_highest_vram<'a>(candidates: Vec<&'a GpuAdapterInfo>) -> Option<&'a GpuAdapterInfo> {
+    fn pick_highest_vram(candidates: Vec<&GpuAdapterInfo>) -> Option<&GpuAdapterInfo> {
         candidates.into_iter().reduce(|best, cand| {
             if cand.dedicated_vram_mb > best.dedicated_vram_mb {
                 cand

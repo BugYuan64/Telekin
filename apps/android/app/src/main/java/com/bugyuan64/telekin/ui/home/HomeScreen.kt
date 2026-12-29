@@ -40,7 +40,6 @@ import com.bugyuan64.telekin.ui.theme.InkDivider
 import com.bugyuan64.telekin.ui.theme.InkIcon
 import com.bugyuan64.telekin.ui.theme.InkIconButton
 import com.bugyuan64.telekin.ui.theme.InkReveal
-import com.bugyuan64.telekin.ui.theme.InkTitle
 import com.bugyuan64.telekin.ui.theme.LucideIcons
 import com.bugyuan64.telekin.ui.theme.SquiggleLine
 import com.bugyuan64.telekin.ui.theme.TelekinTheme

@@ -23,7 +23,7 @@ use telekin_protocol::{
     encode_control_message_frames,
     FileConflictPolicy, IceServerConfig, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL,
     MIC_UPLINK_CHANNEL_LABEL, MIC_UPLINK_MAX_FRAME_BYTES, MouseButtonKind,
-    POINTER_CHANNEL_LABEL, PointerMessage, StreamConfig, TouchEventPhase, TouchPoint, VideoCodec,
+    POINTER_CHANNEL_LABEL, PointerMessage, TouchEventPhase, TouchPoint, VideoCodec,
     clamp_normalized_coord, sanitize_touch_points,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
@@ -398,6 +398,9 @@ impl FileTransferRegistry {
 }
 
 /// 控制端 WebRTC Offerer 连接实例。
+/// ICE Restart 期间缓存的本地候选列表。
+type RestartCandidateBuffer = Arc<SyncMutex<Option<Vec<(String, Option<String>, Option<u16>)>>>>;
+
 pub struct ControllerPeer {
     session_id: String,
     pc: Arc<RTCPeerConnection>,
@@ -411,7 +414,7 @@ pub struct ControllerPeer {
     listener: Arc<dyn CoreListener>,
     remote_ice: Arc<Mutex<RemoteIceState>>,
     /// ICE Restart 期间暂存本地候选，确保新 Offer 先于对应候选发出。
-    restart_candidate_buffer: Arc<SyncMutex<Option<Vec<(String, Option<String>, Option<u16>)>>>>,
+    restart_candidate_buffer: RestartCandidateBuffer,
     restart_in_progress: Arc<AtomicBool>,
     control_tx: SyncMutex<mpsc::UnboundedSender<String>>,
     pli_notify: Arc<Notify>,
@@ -627,7 +630,7 @@ impl ControllerPeer {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let input = Arc::new(InputEncoder::new());
         let remote_ice = Arc::new(Mutex::new(RemoteIceState::default()));
-        let restart_candidate_buffer: Arc<SyncMutex<Option<Vec<(String, Option<String>, Option<u16>)>>>> =
+        let restart_candidate_buffer: RestartCandidateBuffer =
             Arc::new(SyncMutex::new(None));
         let restart_in_progress = Arc::new(AtomicBool::new(false));
         let (control_tx, control_rx) = mpsc::unbounded_channel::<String>();
@@ -1185,7 +1188,7 @@ impl ControllerPeer {
                             };
                             listener_ref.on_cursor(snapshot);
                             if let Some(asset) = asset {
-                                listener_ref.on_cursor_asset(asset);
+                                listener_ref.on_cursor_asset(shape, asset);
                             }
                         }
                         ControlMessage::HostFeatureState(state) => {
@@ -1631,8 +1634,7 @@ impl ControllerPeer {
 
     /// 同步非阻塞入队完整画质/编码/帧率/显示器流配置。
     pub fn enqueue_stream_config(&self, opts: &StreamOptions) -> CoreResult<()> {
-        let config = StreamConfig::from(opts);
-        self.enqueue_control_with(|_| serde_json::to_string(&ControlMessage::StreamConfig(config)).ok())
+        self.enqueue_control_with(|input| Some(input.encode_stream_config(opts)))
     }
 
     fn enqueue_control_message(&self, message: ControlMessage) -> CoreResult<()> {
@@ -1875,11 +1877,8 @@ impl ControllerPeer {
             let outcome = tokio::select! {
                 biased;
                 changed = sd_rx.changed() => {
-                    if changed.is_err() || *sd_rx.borrow() {
-                        FileOfferOutcome::Cancelled
-                    } else {
-                        FileOfferOutcome::Cancelled
-                    }
+                    let _ = changed;
+                    FileOfferOutcome::Cancelled
                 }
                 res = tokio::time::timeout(FILE_OFFER_TIMEOUT, offer_rx) => {
                     match res {
