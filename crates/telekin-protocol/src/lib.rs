@@ -70,8 +70,9 @@ pub use quality::{
     QUALITY_BITRATE_MAX_KBPS, QUALITY_BITRATE_MIN_KBPS, QUALITY_BITRATE_ROUND_STEP_KBPS,
     QUALITY_FPS_EXPONENT, QUALITY_FPS_MAX, QUALITY_FPS_MIN, QUALITY_FPS_STEP, QUALITY_HIGH_FPS_MAX,
     QUALITY_MAX_FACTOR, QUALITY_MIN_FACTOR, QUALITY_PRESETS_JSON, QUALITY_PROTOCOL_FPS_MAX,
-    QUALITY_PROTOCOL_FPS_MIN, QUALITY_REFERENCE_FPS, QUALITY_SCHEMA_VERSION, QualityTier,
-    effective_bitrate_kbps, quality_fps_factor,
+    QUALITY_PROTOCOL_FPS_MIN, QUALITY_REFERENCE_FPS, QUALITY_SCHEMA_VERSION,
+    STATIC_INTERACTION_TAIL_MS, QualityTier, capture_wait_timeout_ms, effective_bitrate_kbps,
+    idle_repeat_fps, quality_fps_factor, static_keepalive_fps,
 };
 pub use signaling::{
     ErrorCode, HostCapabilities, HostSummary, MonitorInfo, SignalingMessage,

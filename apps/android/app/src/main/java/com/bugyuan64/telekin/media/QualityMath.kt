@@ -79,6 +79,54 @@ object QualityMath {
         return String.format(Locale.US, "%.1f Mbps", mbps)
     }
 
+    /**
+     * 判断主机是否处于「静止省电喂帧」：采集与编码帧率一致且明显低于用户目标帧率。
+     * 该场景下主机只发送保活帧，并非编码或网络阻塞；反之采集正常而接收/编码掉帧才是链路问题。
+     */
+    fun isHostIdlePace(
+        captureFps: Float?,
+        encodeFps: Float?,
+        targetFps: Int,
+    ): Boolean {
+        if (captureFps == null || encodeFps == null || targetFps <= 0) return false
+        if (captureFps <= 0f) return false
+        val captureMatchesEncode = kotlin.math.abs(captureFps - encodeFps) <= 3f
+        return captureMatchesEncode && captureFps < targetFps * 0.75f
+    }
+
+    data class FpsDisplaySpec(val label: String, val denominator: Int)
+
+    /**
+     * 计算主界面「渲染/目标」卡片标签与分母：
+     * - 主机静止省电时以主机实际保活帧率为分母，标签改为「渲染/省电」，避免误显示为掉帧故障；
+     * - 正常或链路异常掉帧时仍以用户目标帧率为分母，暴露真实丢帧。
+     */
+    fun resolveFpsDisplay(
+        captureFps: Float?,
+        encodeFps: Float?,
+        targetFps: Int,
+    ): FpsDisplaySpec {
+        return if (isHostIdlePace(captureFps, encodeFps, targetFps)) {
+            val idleTarget = captureFps!!.toInt().coerceIn(1, targetFps)
+            FpsDisplaySpec(label = "渲染/省电", denominator = idleTarget)
+        } else {
+            FpsDisplaySpec(label = "渲染/目标", denominator = targetFps)
+        }
+    }
+
+    /**
+     * 渲染帧率平滑：0 帧窗口同样参与 EMA 衰减，仅在结果极低（<0.5）时归零，
+     * 避免静止保活或偶发空窗时帧率数字在 0 与当前帧率之间跳变。
+     */
+    fun smoothRenderedFps(prevSmoothed: Float, instantFps: Int): Float {
+        val instant = instantFps.coerceAtLeast(0).toFloat()
+        if (prevSmoothed <= 0f) {
+            return instant
+        }
+        val next = prevSmoothed * 0.75f + instant * 0.25f
+        return if (next < 0.5f) 0f else next
+    }
+
     data class EffectiveStreamClampResult(
         val effectiveWidth: Int,
         val effectiveFps: Int,

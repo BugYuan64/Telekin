@@ -332,7 +332,7 @@ class TelekinSessionService : LifecycleService() {
                     state = state,
                     hostName = hostName,
                     rttMs = stats?.rttMs?.toInt(),
-                    fps = if (renderedFps > 0) renderedFps else (stats?.videoFps?.toInt() ?: 0),
+                    fps = renderedFps,
                 )
             }.collect { snap ->
                 if (!CoreBridge.isSessionActive(snap.state)) {

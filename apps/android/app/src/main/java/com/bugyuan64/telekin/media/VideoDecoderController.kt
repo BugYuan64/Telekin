@@ -1536,12 +1536,8 @@ class VideoDecoderController(
             val instantFps = ((renderedFramesInWindow * 1000L) / elapsedMs.coerceAtLeast(1L)).toInt()
             renderedFramesInWindow = 0
             fpsWindowStartMs = now
-            // 平滑 1 秒瞬时窗口，避免静止画面省流补帧与动态画面之间出现 2↔60 的显示跳变。
-            smoothedRenderedFps = when {
-                instantFps <= 0 -> 0f
-                smoothedRenderedFps <= 0f -> instantFps.toFloat()
-                else -> smoothedRenderedFps * 0.75f + instantFps * 0.25f
-            }
+            // 平滑 1 秒瞬时窗口：0 帧窗口同样走 EMA 衰减而非直接归零，避免省流保活下 0↔N 跳变。
+            smoothedRenderedFps = QualityMath.smoothRenderedFps(smoothedRenderedFps, instantFps)
             onRenderedFps(smoothedRenderedFps.roundToInt())
         }
     }

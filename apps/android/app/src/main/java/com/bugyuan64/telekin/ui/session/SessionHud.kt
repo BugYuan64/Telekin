@@ -246,6 +246,7 @@ fun SessionHud(
                 DiagRow("分辨率", "${videoSize.first}×${videoSize.second}")
                 DiagRow("渲染帧率", "${effectiveFps} FPS")
                 DiagRow("接收帧率", "${stats?.videoFps?.toInt() ?: 0} FPS")
+                DiagRow("网络 RTT", "${stats?.rttMs?.toInt() ?: 0} ms")
                 DiagRow("目标/流参数", qualitySummary.ifBlank { "--" })
                 DiagRow("主机采集/编码", "${stats?.captureFps?.toInt() ?: 0} / ${stats?.encodeFps?.toInt() ?: 0} FPS")
                 DiagRow("连接阶段", connectTiming ?: "--")

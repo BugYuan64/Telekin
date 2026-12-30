@@ -12,7 +12,7 @@
 //! 通过 Tokio 调度采集、编码和数据通道任务。上层信令负责账号认证、会话路由和重连。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use telekin_protocol::{
     MAX_VIRTUAL_MONITORS, MEDIA_CHANNEL_LABEL, MEDIA_KEYFRAME_CHANNEL_LABEL, MediaTransportMode,
     MonitorInfo, POINTER_CHANNEL_LABEL, PointerMessage, PrivilegeLevel, QualityTier,
     SignalingMessage, StreamConfig, TouchEventPhase, TouchPoint, VideoCodec, VirtualDisplayCommand,
+    capture_wait_timeout_ms, idle_repeat_fps,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
@@ -370,6 +371,8 @@ struct CaptureControl {
     force_capture_wake: Arc<AtomicBool>,
     live_fps: Arc<AtomicU32>,
     live_embed_cursor: Arc<AtomicBool>,
+    input_clock_epoch: Arc<Instant>,
+    last_input_at_ms: Arc<AtomicU64>,
 }
 
 impl CaptureControl {
@@ -383,7 +386,20 @@ impl CaptureControl {
             force_capture_wake: Arc::new(AtomicBool::new(false)),
             live_fps: Arc::new(AtomicU32::new(fps)),
             live_embed_cursor: Arc::new(AtomicBool::new(true)),
+            input_clock_epoch: Arc::new(Instant::now()),
+            last_input_at_ms: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 记录一次远端键鼠/触控输入到达时间，供采集线程判断交互余韵窗口。
+    fn record_input_activity(&self) {
+        let elapsed_ms = self.input_clock_epoch.elapsed().as_millis() as u64;
+        self.last_input_at_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    fn ms_since_input(&self) -> u64 {
+        let now_ms = self.input_clock_epoch.elapsed().as_millis() as u64;
+        now_ms.saturating_sub(self.last_input_at_ms.load(Ordering::Relaxed))
     }
 
     fn record_idr(&self) {
@@ -454,6 +470,24 @@ impl CaptureControl {
                 tx.send_modify(|s| s.generation = s.generation.wrapping_add(1));
             }
         }
+    }
+}
+
+/// 参考链门控：仅当参考链完整（`!needs_keyframe`）或当前单元为关键帧时才允许发送。
+fn should_send_video_unit(needs_keyframe: bool, is_keyframe: bool) -> bool {
+    is_keyframe || !needs_keyframe
+}
+
+/// 一次发送尝试后的参考链状态迁移：发送失败保持/进入待关键帧状态；关键帧成功发出即恢复参考链。
+fn next_needs_keyframe_state(
+    needs_keyframe: bool,
+    is_keyframe: bool,
+    sent_ok: bool,
+) -> bool {
+    if !sent_ok {
+        true
+    } else {
+        needs_keyframe && !is_keyframe
     }
 }
 
@@ -1782,15 +1816,20 @@ impl HostRtcSession {
                         *features.pointer_dc_slot.lock().await = Some(Arc::clone(&dc));
                         let slot = Arc::clone(&features.pointer_slot);
                         let notify = Arc::clone(&features.pointer_notify);
+                        let capture_control = features.capture.clone();
                         dc.on_message(Box::new(move |msg: DataChannelMessage| {
                             let slot = Arc::clone(&slot);
                             let notify = Arc::clone(&notify);
+                            let capture_control = capture_control.clone();
                             Box::pin(async move {
                                 let Ok(parsed) =
                                     serde_json::from_slice::<PointerMessage>(&msg.data)
                                 else {
                                     return;
                                 };
+                                if !matches!(parsed, PointerMessage::CursorState { .. }) {
+                                    capture_control.record_input_activity();
+                                }
                                 let should_notify = {
                                     let mut slot = slot.lock().unwrap();
                                     match parsed {
@@ -1900,6 +1939,7 @@ impl HostRtcSession {
                                         y,
                                         seq,
                                     } => {
+                                        features.capture.record_input_activity();
                                         let rel = features
                                             .pointer_slot
                                             .lock()
@@ -1918,6 +1958,7 @@ impl HostRtcSession {
                                         input.human_mouse_button(button, pressed, x, y);
                                     }
                                     ControlMessage::TouchEvent { seq, phase, points } => {
+                                        features.capture.record_input_activity();
                                         features
                                             .pointer_slot
                                             .lock()
@@ -1937,6 +1978,7 @@ impl HostRtcSession {
                                             .human_touch_event(phase, &points);
                                     }
                                     ControlMessage::KeyEvent { code, pressed } => {
+                                        features.capture.record_input_activity();
                                         preempt_agent_if_human_input(
                                             &hub_for_msg,
                                             &builtin_started_at,
@@ -1960,6 +2002,7 @@ impl HostRtcSession {
                                         input_for_msg.lock().await.human_release_all();
                                     }
                                     ControlMessage::Shortcut { codes } => {
+                                        features.capture.record_input_activity();
                                         preempt_agent_if_human_input(
                                             &hub_for_msg,
                                             &builtin_started_at,
@@ -1969,6 +2012,7 @@ impl HostRtcSession {
                                         input_for_msg.lock().await.human_shortcut(&codes);
                                     }
                                     ControlMessage::TextInput { text } => {
+                                        features.capture.record_input_activity();
                                         preempt_agent_if_human_input(
                                             &hub_for_msg,
                                             &builtin_started_at,
@@ -2857,12 +2901,6 @@ impl VideoRouting {
     }
 }
 
-/// 静止桌面最小保活帧率：目标帧率的 1/4，限制在 5~10 FPS。
-/// 避免画面静止时每 500ms 仅补 1 帧（2 FPS）造成帧率显示与关键帧恢复大幅抖动。
-fn static_keepalive_fps(target_fps: u32) -> u32 {
-    (target_fps / 4).clamp(5, 10)
-}
-
 /// 将采集器实际像素格式和后端名映射为控制端展示标签。
 fn capture_pixel_format_label(format: FramePixelFormat, backend: &str) -> &'static str {
     match format {
@@ -3044,6 +3082,7 @@ fn run_capture_thread(
     let mut frames_in_window = 0u32;
     let mut desktop_check = 0u32;
     let mut last_frame_written_at = Instant::now();
+    let mut next_repeat_due = Instant::now();
     let mut warmup_frames = 0u8;
     let mut wake_burst_until: Option<Instant> = None;
     while !*shutdown.borrow() {
@@ -3122,6 +3161,7 @@ fn run_capture_thread(
                     warmup_frames = 4;
                     wake_burst_until = None;
                     last_frame_written_at = Instant::now();
+                    next_repeat_due = last_frame_written_at;
                     control.force_capture_wake.store(true, Ordering::Relaxed);
                     continue;
                 }
@@ -3162,8 +3202,14 @@ fn run_capture_thread(
             .clamp(5, MAX_STREAM_FPS);
         let embed = control.live_embed_cursor.load(Ordering::Relaxed);
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        let idle_interval = Duration::from_secs_f64(1.0 / f64::from(static_keepalive_fps(fps)));
-        let wait_ms = (interval.as_millis() as u32).clamp(4, 33);
+        // 保活调度以「下一次到期绝对时刻」驱动：等待超时取帧间隔与保活剩余时间的最小值，
+        // 避免 142ms 保活间隔被 33ms 阻塞粒度量化成 165ms（约 6fps）的漂移。
+        let now = Instant::now();
+        let since_frame_ms = now.saturating_duration_since(last_frame_written_at).as_millis() as u64;
+        let repeat_fps = idle_repeat_fps(fps, control.ms_since_input(), since_frame_ms);
+        let repeat_interval = Duration::from_secs_f64(1.0 / f64::from(repeat_fps));
+        let remaining_to_repeat_ms = next_repeat_due.saturating_duration_since(now).as_millis() as u32;
+        let wait_ms = capture_wait_timeout_ms(interval.as_millis() as u32, remaining_to_repeat_ms);
         desktop_check = desktop_check.wrapping_add(1);
         if follow_input_desktop && desktop_check.is_multiple_of(30) {
             let _ = ensure_thread_on_input_desktop();
@@ -3198,9 +3244,10 @@ fn run_capture_thread(
                 } else {
                     wake_burst_until = None;
                 }
+                let now_after = Instant::now();
                 let need_repeat = warmup_frames > 0
                     || wake_burst_until.is_some()
-                    || last_frame_written_at.elapsed() >= idle_interval;
+                    || now_after >= next_repeat_due;
                 if !need_repeat {
                     if source.pixel_format() != expected_fmt {
                         info!(
@@ -3210,6 +3257,11 @@ fn run_capture_thread(
                             "采集像素格式变化，重建编码器管线"
                         );
                         active_pipe = None;
+                    } else if next_repeat_due.saturating_duration_since(now_after)
+                        < Duration::from_millis(2)
+                    {
+                        // 非阻塞采集源在保活到期前最后 1~2ms 避免空转 CPU。
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     continue;
                 }
@@ -3244,8 +3296,15 @@ fn run_capture_thread(
             Ok(Some((w, h, bgra))) if (w, h) == (src_w, src_h) => {
                 // 仅投递原始帧到容量 1 槽位（O(1) 内存拷贝后立刻返回，不阻塞 FFmpeg stdin 反压）。
                 pipe.slot.offer(bgra);
-                last_frame_written_at = Instant::now();
+                let delivered_at = Instant::now();
+                last_frame_written_at = delivered_at;
                 warmup_frames = warmup_frames.saturating_sub(1);
+                next_repeat_due = delivered_at
+                    + if warmup_frames > 0 || wake_burst_until.is_some() {
+                        interval
+                    } else {
+                        repeat_interval
+                    };
                 frames_in_window += 1;
             }
             Ok(None) => continue,
@@ -3451,6 +3510,7 @@ async fn run_video_pipeline(
         );
         counters.set_encoder(label);
 
+        let encoder_dropped_frame = encoder_pipe.dropped_frame_flag();
         if commands
             .send(CaptureCommand::AttachEncoder {
                 src_width: src_w,
@@ -3498,6 +3558,13 @@ async fn run_video_pipeline(
                         encoder_ended = true;
                         break;
                     };
+                    // 编码输出队列若发生过丢弃（P 帧或关键帧），后续 P 帧参考链已断裂：
+                    // 置位 `raw_needs_keyframe` 并请求 IDR（不 continue，当前单元本身可能就是恢复用 IDR）。
+                    if encoder_dropped_frame.swap(false, Ordering::Relaxed) {
+                        debug!("检测到编码输出队列丢弃访问单元，门控非关键帧并请求 IDR");
+                        raw_needs_keyframe = true;
+                        routing.features.capture.request_keyframe(&routing.cfg_tx, false);
+                    }
                     if !unit.is_keyframe && unit.produced_at.elapsed() > MAX_DELTA_FRAME_AGE {
                         // 输出侧丢弃非关键帧会破坏后续 P 帧参考链，立即标记需要刷新关键帧并请求快速恢复。
                         raw_needs_keyframe = true;
@@ -3514,7 +3581,7 @@ async fn run_video_pipeline(
                     }
                     let mut sent_keyframe = false;
                     if let Some(dc) = dc.filter(|dc| dc.ready_state() == RTCDataChannelState::Open) {
-                        if !raw_needs_keyframe || unit.is_keyframe {
+                        if should_send_video_unit(raw_needs_keyframe, unit.is_keyframe) {
                             let frame = EncodedVideoFrame {
                                 data: unit.data, keyframe: unit.is_keyframe, codec: state.codec,
                                 chroma: state.chroma, color_depth: state.color_depth, width: out_w,
@@ -3523,8 +3590,11 @@ async fn run_video_pipeline(
                             frame_id = frame_id.wrapping_add(1);
                             match send_frame_over_data_channel(&dc, frame_id, &frame).await {
                                 Ok(count) => {
-                                    raw_needs_keyframe = count == 0;
-                                    sent_keyframe = frame.keyframe && count > 0;
+                                    let sent_ok = count > 0;
+                                    raw_needs_keyframe = next_needs_keyframe_state(
+                                        raw_needs_keyframe, unit.is_keyframe, sent_ok,
+                                    );
+                                    sent_keyframe = frame.keyframe && sent_ok;
                                 }
                                 Err(err) => {
                                     raw_needs_keyframe = true;
@@ -3533,17 +3603,16 @@ async fn run_video_pipeline(
                             }
                         }
                     } else {
-                        raw_needs_keyframe = true;
                         let fps = routing.features.capture.live_fps.load(Ordering::Relaxed).clamp(5, MAX_STREAM_FPS);
-                        // 使用真实相邻发送墙钟间隔作为 RTP Sample.duration，避免实际只发 ~19fps 时
-                        // RTP 时间戳仍按目标 60fps 虚增、导致解码端 PTS 与实际到达节奏脱节。
-                        let now_send = Instant::now();
-                        let frame_duration = last_rtp_sample_at
-                            .map(|prev| now_send.saturating_duration_since(prev).min(Duration::from_millis(250)).max(Duration::from_millis(1)))
-                            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(fps)));
-                        last_rtp_sample_at = Some(now_send);
-                        let mut wrote_sample = false;
-                        if profile == VideoEncodeProfile::default() {
+                        if should_send_video_unit(raw_needs_keyframe, unit.is_keyframe)
+                            && profile == VideoEncodeProfile::default()
+                        {
+                            // 使用真实相邻发送墙钟间隔作为 RTP Sample.duration，避免实际只发 ~19fps 时
+                            // RTP 时间戳仍按目标 60fps 虚增、导致解码端 PTS 与实际到达节奏脱节。
+                            let now_send = Instant::now();
+                            let frame_duration = last_rtp_sample_at
+                                .map(|prev| now_send.saturating_duration_since(prev).min(Duration::from_millis(250)).max(Duration::from_millis(1)))
+                                .unwrap_or_else(|| Duration::from_secs_f64(1.0 / f64::from(fps)));
                             if let Err(err) = video_track.write_sample(&Sample {
                                 data: unit.data, duration: frame_duration, ..Default::default()
                             }).await
@@ -3551,12 +3620,12 @@ async fn run_video_pipeline(
                                 debug!(error = %err, "写入 WebRTC 视频轨失败");
                                 break;
                             }
-                            wrote_sample = true;
+                            last_rtp_sample_at = Some(now_send);
+                            raw_needs_keyframe = next_needs_keyframe_state(
+                                raw_needs_keyframe, unit.is_keyframe, true,
+                            );
+                            sent_keyframe = unit.is_keyframe;
                         }
-                        // RTP 路径必须同样记录已发送的关键帧：否则 `last_idr_at` 永远为空，
-                        // 控制端后续的关键帧请求只会唤醒采集而不会升级为编码器重建，
-                        // 静态桌面就会长期停在“正在加载画面”。
-                        sent_keyframe = unit.is_keyframe && wrote_sample;
                     }
                     if unit.is_keyframe && sent_keyframe {
                         sent_first_keyframe = true;
@@ -3792,13 +3861,45 @@ mod tests {
     }
 
     #[test]
-    fn static_keepalive_fps_stays_inside_5_to_10_band() {
-        assert_eq!(static_keepalive_fps(5), 5);
-        assert_eq!(static_keepalive_fps(15), 5);
-        assert_eq!(static_keepalive_fps(20), 5);
-        assert_eq!(static_keepalive_fps(30), 7);
-        assert_eq!(static_keepalive_fps(60), 10);
-        assert_eq!(static_keepalive_fps(120), 10);
+    fn keyframe_gate_suppresses_deltas_until_keyframe_sent_successfully() {
+        // 参考链完整时 P 帧可发；队列丢帧后（needs_keyframe=true）P 帧一律被抑制，直到 IDR 发出。
+        assert!(should_send_video_unit(false, false));
+        assert!(!should_send_video_unit(true, false));
+        assert!(should_send_video_unit(true, true));
+
+        // 门控期间遇到 P 帧且未发送：状态保持 needs_keyframe=true。
+        let mut needs = true;
+        for _ in 0..5 {
+            if should_send_video_unit(needs, false) {
+                needs = next_needs_keyframe_state(needs, false, true);
+            }
+        }
+        assert!(needs);
+
+        // IDR 发送失败（如 DataChannel 返回 0 片或写失败）仍不能解锁后续 P 帧。
+        needs = next_needs_keyframe_state(needs, true, false);
+        assert!(needs);
+        assert!(!should_send_video_unit(needs, false));
+
+        // IDR 成功发出后解锁参考链，后续 P 帧恢复发送。
+        needs = next_needs_keyframe_state(needs, true, true);
+        assert!(!needs);
+        assert!(should_send_video_unit(needs, false));
+
+        // 正常链路上若遇到发送失败，下一帧起同样进入关键帧保护。
+        needs = next_needs_keyframe_state(needs, false, false);
+        assert!(needs);
+    }
+
+    #[test]
+    fn capture_control_input_activity_updates_ms_since_input() {
+        let control = CaptureControl::new(30);
+        control.record_input_activity();
+        assert!(control.ms_since_input() < 50);
+        // 其余克隆句柄共享同一输入时钟（模拟 pointer / control 两个 DataChannel 回调）。
+        let clone = control.clone();
+        clone.record_input_activity();
+        assert!(control.ms_since_input() < 50);
     }
 
     #[test]

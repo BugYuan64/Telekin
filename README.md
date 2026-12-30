@@ -152,7 +152,7 @@ cargo build --release -p telekin-signaling --target x86_64-unknown-linux-musl
 ## 说明
 
 - Windows 本机数据（`host-identity.json`、`trusted-controllers.json`、`host-settings.json`）优先随程序目录保存在 `TelekinData\`，目录不可写时回退 `%LOCALAPPDATA%\Telekin\data`（进程内缓存目录解析结果，Windows 回退优先 `USERPROFILE`）；首次启动会从旧版 `%APPDATA%\Telekin` 一次性迁移（设置 `TELEKIN_STATE_DIR` 时不触发旧目录迁移）。NSIS 非更新卸载会清理程序目录 `TelekinData` 及卸载账户的 LocalAppData 数据；覆盖安装/更新保留 `TelekinData`。设置「高级 → 本机数据目录」可查看实际路径并手动清空身份与绑定（Windows 服务接管时需先停止/卸载服务）。
-近期 v0.12.16 起支持首连 ICE/编码探测预热与快速候选检查、RTP 重排与自适应 TURN 码率、Agent 断连自动停止与输入抢占、采集/写管道容量 1 槽解耦及 UIA 交互优先标注；详见 [项目最终架构.md](项目最终架构.md)。
+近期 v0.12.16 起支持首连 ICE/编码探测预热与快速候选检查、RTP 重排与自适应 TURN 码率、Agent 断连自动停止与输入抢占、采集/写管道容量 1 槽解耦及 UIA 交互优先标注；v0.12.17 起优化静止桌面保活（深度保活 10~20 FPS + 400ms 交互余韵满帧率 + 到期精度调度）与编码输出队列丢帧参考链恢复（门控 P 帧直至 IDR 发出），主界面区分「渲染/省电」与「网络 RTT」；详见 [项目最终架构.md](项目最终架构.md)。
 - 协议版本 v3 为二维码配对/设备签名版本，与旧 v2 账号版不兼容；升级后需重新扫码绑定。
 - 已移除：旧版网页控制端 `apps/web`、账号注册/登录/在线设备目录、服务端数据库/邮件/数据卷、Android 键位映射/虚拟摇杆/技能轮盘/宏/快捷指令等按确认精简的交互功能。
 - 已保留并恢复：Agent 辅助远控栈（主机 `AgentControlHub`/`desktop_controller`/`builtin_agent`/`observation_image`/`ui_tree`/`ipc_server` + `telekin-mcp` + Android Agent 面板）、Windows 服务/SAS、虚拟显示器/隐私屏、文件传输、剪贴板富文本/图片、WASAPI 高级音频、游戏手柄/虚拟 HID、驱动与 GPU 策略、HEVC/AV1/4:4:4/HDR10 高级媒体通道（`media_raw`/`media_key` 二进制分片）。

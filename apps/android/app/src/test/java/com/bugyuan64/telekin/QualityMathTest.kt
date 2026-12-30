@@ -267,4 +267,39 @@ class QualityMathTest {
         assertEquals(QualityTier.HD, v2.tier)
         assertEquals(60, v2.fps)
     }
+
+    @Test
+    fun fpsDisplayDistinguishesHostIdleKeepaliveFromLinkDrop() {
+        // 截图场景：主机只发 7/15 帧保活，编码与采集一致 -> 显示省电分母，不误报为相对 30 掉帧。
+        val oldKeepalive = QualityMath.resolveFpsDisplay(7f, 7f, 30)
+        assertEquals("渲染/省电", oldKeepalive.label)
+        assertEquals(7, oldKeepalive.denominator)
+
+        val newKeepalive = QualityMath.resolveFpsDisplay(15f, 15f, 30)
+        assertEquals("渲染/省电", newKeepalive.label)
+        assertEquals(15, newKeepalive.denominator)
+
+        // 链路异常掉帧：主机采集满 30，但编码/输出掉到 12 -> 仍以目标 30 为分母暴露丢帧。
+        val linkDrop = QualityMath.resolveFpsDisplay(30f, 12f, 30)
+        assertEquals("渲染/目标", linkDrop.label)
+        assertEquals(30, linkDrop.denominator)
+
+        // 正常满帧率或未拿到遥测：显示目标 30。
+        assertEquals("渲染/目标", QualityMath.resolveFpsDisplay(29f, 29f, 30).label)
+        assertEquals("渲染/目标", QualityMath.resolveFpsDisplay(null, null, 30).label)
+        assertEquals("渲染/目标", QualityMath.resolveFpsDisplay(0f, 0f, 30).label)
+    }
+
+    @Test
+    fun smoothRenderedFpsDecaysZeroWindowsInsteadOfImmediateZeroReset() {
+        val first = QualityMath.smoothRenderedFps(0f, 15)
+        assertEquals(15f, first)
+        // 单个 0 帧窗口不会从 15 直接跳到 0。
+        val afterOneZero = QualityMath.smoothRenderedFps(first, 0)
+        assertEquals(11.25f, afterOneZero, 0.001f)
+        // 连续空窗最终平滑收敛到 0。
+        var value = afterOneZero
+        repeat(20) { value = QualityMath.smoothRenderedFps(value, 0) }
+        assertEquals(0f, value)
+    }
 }

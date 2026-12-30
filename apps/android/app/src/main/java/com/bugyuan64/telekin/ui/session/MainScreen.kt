@@ -59,6 +59,7 @@ import com.bugyuan64.telekin.input.MouseController
 import com.bugyuan64.telekin.input.PointerButton
 import com.bugyuan64.telekin.input.TouchController
 import com.bugyuan64.telekin.input.computeContainedVideoRect
+import com.bugyuan64.telekin.media.QualityMath
 import com.bugyuan64.telekin.ui.theme.InkBadge
 import com.bugyuan64.telekin.ui.theme.InkButton
 import com.bugyuan64.telekin.ui.theme.InkButtonStyle
@@ -475,6 +476,11 @@ fun MainScreen(
                 radius = 18.dp,
                 borderWidth = 1.9.dp,
             ) {
+                val fpsDisplay = QualityMath.resolveFpsDisplay(
+                    captureFps = stats?.captureFps,
+                    encodeFps = stats?.encodeFps,
+                    targetFps = streamOpts.fps.toInt(),
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -482,14 +488,14 @@ fun MainScreen(
                     ) {
                         CompactStatCell(
                             icon = LucideIcons.Activity,
-                            label = "延迟",
+                            label = "网络 RTT",
                             value = stats?.rttMs?.let { "${it}ms" } ?: "--",
                             modifier = Modifier.weight(1f),
                         )
                         CompactStatCell(
                             icon = LucideIcons.Zap,
-                            label = "渲染/目标",
-                            value = "${renderedFps}/${streamOpts.fps.toInt()} FPS",
+                            label = fpsDisplay.label,
+                            value = "${renderedFps}/${fpsDisplay.denominator} FPS",
                             modifier = Modifier.weight(1f),
                         )
                         CompactStatCell(

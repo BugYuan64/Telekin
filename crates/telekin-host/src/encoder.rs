@@ -490,9 +490,15 @@ pub struct H264EncoderPipe {
     stdin: Option<ChildStdin>,
     reader_handle: Option<thread::JoinHandle<()>>,
     reader_stop: Arc<AtomicBool>,
+    dropped_frame: Arc<AtomicBool>,
     params: EncoderParams,
     encoder: ResolvedEncoder,
     input_format: InputPixelFormat,
+}
+
+/// 编码输出队列满时允许的最大重试次数（每次 sleep 1ms）：关键帧 50ms，非关键帧 15ms。
+fn output_queue_retry_budget(is_keyframe: bool) -> u32 {
+    if is_keyframe { 50 } else { 15 }
 }
 
 impl H264EncoderPipe {
@@ -572,6 +578,8 @@ impl H264EncoderPipe {
         };
         let reader_stop = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&reader_stop);
+        let dropped_frame = Arc::new(AtomicBool::new(false));
+        let reader_dropped = Arc::clone(&dropped_frame);
         // 输出缓冲从 2 扩大到 8，吸收编码微突发抖动，减少非关键帧队列满丢弃；
         // 原始帧采集侧已由容量 1 最新帧槽做背压丢帧（不会破坏参考链）。
         let (tx, rx) = mpsc::channel(8);
@@ -587,7 +595,9 @@ impl H264EncoderPipe {
                     }
                 };
                 for mut unit in split(chunk) {
-                    // 满队列直接丢弃增量帧。关键帧短暂重试，停机时立即退出。
+                    // 输出队列满时短暂重试（P 帧 15ms、关键帧 50ms）吸收微抖动；重试预算耗尽仍满
+                    // 才丢弃并置 `dropped_frame`，由会话层触发 IDR 并在其发出前抑制后续 P 帧。
+                    let retry_budget = output_queue_retry_budget(is_keyframe(&unit));
                     let mut retries = 0;
                     loop {
                         match tx.try_send(unit) {
@@ -597,7 +607,8 @@ impl H264EncoderPipe {
                                 if stop.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                if retries == 50 || (retries == 0 && !is_keyframe(&pending)) {
+                                if retries >= retry_budget {
+                                    reader_dropped.store(true, Ordering::Relaxed);
                                     break;
                                 }
                                 retries += 1;
@@ -616,6 +627,7 @@ impl H264EncoderPipe {
                 stdin: Some(stdin),
                 reader_handle: Some(reader_handle),
                 reader_stop,
+                dropped_frame,
                 params,
                 encoder,
                 input_format,
@@ -666,6 +678,11 @@ impl H264EncoderPipe {
     /// 返回当前编码管道期望的原始输入像素格式。
     pub fn input_format(&self) -> InputPixelFormat {
         self.input_format
+    }
+
+    /// 返回「编码输出队列曾丢弃访问单元」共享标志；置位意味着后续 P 帧参考链已不可信，需刷新 IDR。
+    pub fn dropped_frame_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dropped_frame)
     }
 }
 
@@ -1397,6 +1414,11 @@ impl VideoEncoder {
     pub fn input_format(&self) -> InputPixelFormat {
         self.0.input_format()
     }
+
+    /// 返回「编码输出队列曾丢弃访问单元」共享标志（供上层触发关键帧恢复并门控 P 帧）。
+    pub fn dropped_frame_flag(&self) -> Arc<AtomicBool> {
+        self.0.dropped_frame_flag()
+    }
 }
 
 /// 缓存 HEVC 参数集，将多切片图像合并为一个 Annex-B 访问单元。
@@ -1594,6 +1616,13 @@ fn read_obu_size(data: &[u8]) -> Option<(usize, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_queue_retry_budget_gives_deltas_a_grace_window() {
+        // P 帧从「0 重试立即丢弃」改为 15ms 宽限，吸收微突发；关键帧仍保留更长 50ms 预算。
+        assert_eq!(output_queue_retry_budget(false), 15);
+        assert_eq!(output_queue_retry_budget(true), 50);
+    }
 
     fn avi_chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut chunk = id.to_vec();
